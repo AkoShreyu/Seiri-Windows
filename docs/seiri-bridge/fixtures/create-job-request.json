@@ -1,0 +1,41 @@
+{
+  "clientJobId": "6f1c0e4a-1234-4abc-9def-0123456789ab",
+  "source": {
+    "albumPath": "Pictures/Reddit",
+    "albumName": "Reddit"
+  },
+  "options": {
+    "profile": "android",
+    "backup": false,
+    "policy": "merge"
+  },
+  "items": [
+    {
+      "itemKey": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "ext": "jpg",
+      "origName": "IMG_0001.jpg",
+      "origBytes": 3412211,
+      "proxyBytes": 48211,
+      "width": 448,
+      "height": 336
+    },
+    {
+      "itemKey": "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0",
+      "ext": "png",
+      "origName": "IMG_0002.png",
+      "origBytes": 1284500,
+      "proxyBytes": 62100,
+      "width": 336,
+      "height": 448
+    },
+    {
+      "itemKey": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+      "ext": "jxl",
+      "origName": "IMG_0003.jxl",
+      "origBytes": 912000,
+      "proxyBytes": 40120,
+      "width": 448,
+      "height": 448
+    }
+  ]
+}

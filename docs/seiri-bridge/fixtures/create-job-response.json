@@ -1,0 +1,20 @@
+{
+  "jobId": "b0b01234-5678-4abc-9def-0123456789ab",
+  "state": "uploading",
+  "uploadChunkBytes": 1048576,
+  "items": [
+    {
+      "itemKey": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "state": "needUpload"
+    },
+    {
+      "itemKey": "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0",
+      "state": "haveResult"
+    },
+    {
+      "itemKey": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+      "state": "rejected",
+      "error": "unsupported_type"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "jobId": "b0b01234-5678-4abc-9def-0123456789ab",
+  "state": "running",
+  "counts": {
+    "total": 1300,
+    "uploaded": 1300,
+    "tagged": 412,
+    "failed": 3,
+    "skipped": 0
+  },
+  "queue": {
+    "position": 0,
+    "waitingFor": null
+  },
+  "lastSeq": 415,
+  "modelSig": "wd-eva02-large-tagger-v3@9e768793:g0.35:c0.85:max128",
+  "message": null
+}

@@ -1,0 +1,23 @@
+{
+  "lastSeq": 415,
+  "done": false,
+  "results": [
+    {
+      "seq": 413,
+      "itemKey": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "status": "tagged",
+      "sidecar": "rating: general\ncharacter: hatsune miku\n1girl, solo, long hair, smile\n",
+      "tagCount": 4,
+      "rating": "general",
+      "modelSig": "wd-eva02-large-tagger-v3@9e768793:g0.35:c0.85:max128"
+    },
+    {
+      "seq": 414,
+      "itemKey": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+      "status": "failed",
+      "error": "decode_failed",
+      "message": "Could not decode image",
+      "retryable": false
+    }
+  ]
+}

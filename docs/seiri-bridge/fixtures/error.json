@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "hash_mismatch",
+    "message": "Uploaded proxy SHA-256 did not match declared itemKey",
+    "retryAfterSec": null
+  }
+}
