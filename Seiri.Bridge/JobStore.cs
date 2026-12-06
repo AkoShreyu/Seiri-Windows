@@ -9,7 +9,7 @@ namespace Seiri.Bridge;
 /// <summary>
 /// SQLite persistence for devices, jobs, job_items, and the content-addressed result cache.
 /// </summary>
-public sealed class JobStore : IAsyncDisposable
+public sealed partial class JobStore : IAsyncDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -49,6 +49,11 @@ public sealed class JobStore : IAsyncDisposable
                 PRAGMA journal_mode = WAL;
                 PRAGMA busy_timeout = 5000;
                 PRAGMA foreign_keys = ON;
+
+                CREATE TABLE IF NOT EXISTS bridge_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
 
                 CREATE TABLE IF NOT EXISTS devices (
                     device_id TEXT PRIMARY KEY,

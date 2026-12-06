@@ -14,6 +14,7 @@ public sealed class JobEngine : IAsyncDisposable
     private readonly JobStore _store;
     private readonly SpoolManager _spool;
     private readonly BridgeTaggerHost _taggerHost;
+    private readonly GpuGate _gpuGate;
     private readonly SemaphoreSlim _signal = new(0);
     private readonly CancellationTokenSource _cts = new();
 
@@ -26,16 +27,22 @@ public sealed class JobEngine : IAsyncDisposable
         BridgeSettingsStore bridgeSettingsStore,
         JobStore store,
         SpoolManager spool,
-        BridgeTaggerHost taggerHost)
+        BridgeTaggerHost taggerHost,
+        GpuGate? gpuGate = null)
     {
         _home = home;
         _bridgeSettingsStore = bridgeSettingsStore;
         _store = store;
         _spool = spool;
         _taggerHost = taggerHost;
+        _gpuGate = gpuGate ?? new GpuGate(bridgeSettingsStore);
     }
 
     public BridgeTaggerHost TaggerHost => _taggerHost;
+    public GpuGate GpuGate => _gpuGate;
+    public event Action? StateChanged;
+    public event Action<JobStatusInfo>? JobFinished;
+    public event Action<string>? ModelMissing;
 
     public async Task StartAsync(CancellationToken ct = default)
     {
@@ -128,10 +135,18 @@ public sealed class JobEngine : IAsyncDisposable
         return acked;
     }
 
+    public async Task ApproveJobAsync(string jobId, CancellationToken ct = default)
+    {
+        await _store.ApproveJobAsync(jobId, ct).ConfigureAwait(false);
+        NotifyWorkAvailable();
+        StateChanged?.Invoke();
+    }
+
     public async Task CancelJobAsync(string jobId, CancellationToken ct = default)
     {
         await _store.CancelJobAsync(jobId, ct).ConfigureAwait(false);
         _spool.DeleteJobFolder(jobId);
+        StateChanged?.Invoke();
     }
 
     public async Task<bool> DeleteJobAsync(string jobId, CancellationToken ct = default)
@@ -166,13 +181,21 @@ public sealed class JobEngine : IAsyncDisposable
                 var item = await _store.TryDequeueNextWorkItemAsync(_lastDeviceId, ct).ConfigureAwait(false);
                 if (item is null)
                 {
+                    var pending = await _store.CountPendingJobsAsync(ct).ConfigureAwait(false);
+                    _gpuGate.SetKeepAwake(pending > 0);
                     await _taggerHost.YieldLeaseIfNeededAsync(queueEmpty: true).ConfigureAwait(false);
                     await _taggerHost.UnloadIfIdleAsync().ConfigureAwait(false);
                     await WaitForSignalOrIdleCheckAsync(ct).ConfigureAwait(false);
                     continue;
                 }
 
+                _gpuGate.SetKeepAwake(true);
                 _lastDeviceId = item.DeviceId;
+                await _gpuGate.WaitBeforeItemAsync(reason =>
+                {
+                    _taggerHost.SetGateWaitingFor(reason);
+                    StateChanged?.Invoke();
+                }, ct).ConfigureAwait(false);
                 await ProcessItemAsync(item, ct).ConfigureAwait(false);
                 await _taggerHost.YieldLeaseIfNeededAsync(queueEmpty: false).ConfigureAwait(false);
             }
@@ -208,6 +231,8 @@ public sealed class JobEngine : IAsyncDisposable
                     "Download and enable a model in Seiri → Settings → Models.",
                     ct).ConfigureAwait(false);
                 _spool.DeleteSpoolFile(item.SpoolPath);
+                ModelMissing?.Invoke("Download a model in Seiri → Settings → Models.");
+                StateChanged?.Invoke();
                 return;
             }
 
@@ -232,6 +257,7 @@ public sealed class JobEngine : IAsyncDisposable
         catch (ModelMissingException ex)
         {
             await _store.FailJobAsync(item.JobId, "model_missing", ex.Message, ct).ConfigureAwait(false);
+            ModelMissing?.Invoke(ex.Message);
         }
         catch (TaggerFailException ex)
         {
@@ -252,6 +278,13 @@ public sealed class JobEngine : IAsyncDisposable
         finally
         {
             _spool.DeleteSpoolFile(item.SpoolPath);
+            var status = await _store.GetJobStatusAsync(item.JobId, ct: CancellationToken.None).ConfigureAwait(false);
+            if (status is not null && JobStates.IsTerminal(status.State))
+            {
+                JobFinished?.Invoke(status);
+            }
+
+            StateChanged?.Invoke();
         }
     }
 
@@ -288,6 +321,7 @@ public sealed class JobEngine : IAsyncDisposable
         }
 
         await _taggerHost.DisposeAsync().ConfigureAwait(false);
+        _gpuGate.Dispose();
         await _store.DisposeAsync().ConfigureAwait(false);
         _cts.Dispose();
         _signal.Dispose();

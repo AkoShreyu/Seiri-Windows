@@ -42,8 +42,11 @@ public sealed class BridgeTaggerHost : IAsyncDisposable
         _leaseYieldBatch = Math.Max(1, leaseYieldBatch);
     }
 
-    public string? WaitingFor => Volatile.Read(ref _waitingFor);
+    public string? WaitingFor => Volatile.Read(ref _gateWaitingFor) ?? Volatile.Read(ref _waitingFor);
     public bool IsWorkerRunning => _session.IsRunning;
+
+    private string? _gateWaitingFor;
+    public void SetGateWaitingFor(string? reason) => Volatile.Write(ref _gateWaitingFor, reason);
 
     public ResolvedTaggerConfig ResolveCurrentConfig()
     {

@@ -278,6 +278,20 @@
                 HeaderIcon="{ui:FontIcon Glyph=&#xE8EC;}">
                 <TextBlock Text="Union, max score" />
             </controls:SettingsCard>
+
+            <TextBlock Margin="0,16,0,4" Style="{StaticResource SubtitleTextBlockStyle}" Text="Phone tagging" />
+            <controls:SettingsCard
+                Description="{x:Bind BridgeStatusText}"
+                Header="Seiri Bridge (LAN tray app)"
+                HeaderIcon="{ui:FontIcon Glyph=&#xE8EA;}">
+                <StackPanel
+                    Orientation="Horizontal"
+                    Spacing="8"
+                    Visibility="{x:Bind local:SettingsPage.BoolVis(IsBridgeInstalled)}">
+                    <Button Click="OnOpenBridgeSettings" Content="Open Bridge settings…" Style="{StaticResource AccentButtonStyle}" />
+                    <Button Click="OnOpenBridge" Content="Open Seiri Bridge" />
+                </StackPanel>
+            </controls:SettingsCard>
         </StackPanel>
     </ScrollViewer>
 </Page>

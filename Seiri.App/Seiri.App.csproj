@@ -50,6 +50,10 @@
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
       <PrivateAssets>all</PrivateAssets>
     </ProjectReference>
+    <ProjectReference Include="..\Seiri.Bridge\Seiri.Bridge.csproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <PrivateAssets>all</PrivateAssets>
+    </ProjectReference>
   </ItemGroup>
 
   <PropertyGroup>
@@ -116,5 +120,24 @@
           Condition="'@(_TaggerWorkerPublishFiles)' != ''" />
     <Error Text="Publish is missing $(PublishDir)Seiri.TaggerWorker.exe — tagging cannot start."
            Condition="!Exists('$(PublishDir)Seiri.TaggerWorker.exe')" />
+  </Target>
+
+  <Target Name="CopyBridge" AfterTargets="Build" Condition="'$(DesignTimeBuild)' != 'true'">
+    <MSBuild Projects="$(MSBuildThisFileDirectory)..\Seiri.Bridge\Seiri.Bridge.csproj"
+             Targets="GetTargetPath"
+             Properties="Configuration=$(Configuration);RuntimeIdentifier=$(RuntimeIdentifier);Platform=$(Platform)">
+      <Output TaskParameter="TargetOutputs" ItemName="_BridgeExe" />
+    </MSBuild>
+    <PropertyGroup>
+      <_BridgeExePath>@(_BridgeExe)</_BridgeExePath>
+      <_BridgeDir>$([System.IO.Path]::GetDirectoryName($(_BridgeExePath)))</_BridgeDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <_BridgeFiles Include="$(_BridgeDir)\Seiri.Bridge.*" Condition="'$(_BridgeDir)' != ''" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_BridgeFiles)"
+          DestinationFolder="$(OutDir)"
+          SkipUnchangedFiles="true"
+          Condition="'@(_BridgeFiles)' != ''" />
   </Target>
 </Project>

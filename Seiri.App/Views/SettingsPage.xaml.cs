@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Seiri.Core;
@@ -21,8 +24,150 @@ public sealed partial class SettingsPage : Page
             var hex = NormalizeHex(ViewModel.Settings.CanvasBackground);
             _canvasCustom = hex is not "" and not "#272727" and not "#191919" and not "#1C1C1C";
             SyncCanvasPicker();
+            RefreshBridgeStatus();
             Bindings.Update();
         };
+    }
+
+    public bool IsBridgeInstalled => ResolveBridgeExePath() is not null;
+
+    public string BridgeStatusText { get; private set; } = "Checking Seiri Bridge status…";
+
+    private string? ResolveBridgeExePath()
+    {
+        var nextToExe = Path.Combine(AppContext.BaseDirectory, "Seiri.Bridge.exe");
+        if (File.Exists(nextToExe))
+        {
+            return nextToExe;
+        }
+
+        var inHome = Path.Combine(ViewModel.AppHome.Root, "Seiri.Bridge.exe");
+        return File.Exists(inHome) ? inHome : null;
+    }
+
+    private void RefreshBridgeStatus()
+    {
+        var exe = ResolveBridgeExePath();
+        if (exe is null)
+        {
+            BridgeStatusText = "Install Seiri Bridge next to Seiri.exe to pair your phone and accept LAN tagging jobs.";
+            return;
+        }
+
+        var isRunning = false;
+        try
+        {
+            if (Mutex.TryOpenExisting(@"Local\Seiri.Bridge.SingleInstance", out var existing))
+            {
+                existing.Dispose();
+                isRunning = true;
+            }
+        }
+        catch
+        {
+        }
+
+        var enabled = false;
+        var port = 47821;
+        try
+        {
+            var bridgeJson = Path.Combine(ViewModel.AppHome.Root, "bridge.json");
+            if (File.Exists(bridgeJson))
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(bridgeJson));
+                if (doc.RootElement.TryGetProperty("enabled", out var en) && en.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    enabled = en.GetBoolean();
+                }
+
+                if (doc.RootElement.TryGetProperty("port", out var p) && p.TryGetInt32(out var parsedPort))
+                {
+                    port = parsedPort;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        var pairedCount = 0;
+        var lastJobText = "no jobs yet";
+        try
+        {
+            var dbPath = Path.Combine(ViewModel.AppHome.Root, "bridge", "bridge.db");
+            if (File.Exists(dbPath))
+            {
+                using var conn = new SqliteConnection(new SqliteConnectionStringBuilder
+                {
+                    DataSource = dbPath,
+                    Mode = SqliteOpenMode.ReadOnly,
+                    Pooling = false,
+                    DefaultTimeout = 2
+                }.ToString());
+                conn.Open();
+
+                using (var devCmd = conn.CreateCommand())
+                {
+                    devCmd.CommandText = "SELECT COUNT(*) FROM devices WHERE revoked_at IS NULL;";
+                    pairedCount = Convert.ToInt32(devCmd.ExecuteScalar());
+                }
+
+                using (var jobCmd = conn.CreateCommand())
+                {
+                    jobCmd.CommandText = "SELECT state, COALESCE(album_name, '') FROM jobs ORDER BY created_at DESC LIMIT 1;";
+                    using var reader = jobCmd.ExecuteReader();
+                    if (reader.Read())
+                    {
+                        var st = reader.GetString(0);
+                        var album = reader.GetString(1);
+                        lastJobText = string.IsNullOrEmpty(album) ? $"last job: {st}" : $"last job: {album} ({st})";
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        var runState = isRunning ? "Running" : "Stopped";
+        var listenState = isRunning && enabled ? $"listening on port {port}" : (enabled ? $"enabled (port {port})" : "disabled");
+        BridgeStatusText = $"{runState} · {listenState} · {pairedCount} paired phone{(pairedCount == 1 ? "" : "s")} · {lastJobText}";
+    }
+
+    private void OnOpenBridgeSettings(object sender, RoutedEventArgs e) => LaunchBridge("--settings");
+
+    private void OnOpenBridge(object sender, RoutedEventArgs e) => LaunchBridge("--show");
+
+    private void LaunchBridge(string flag)
+    {
+        var exe = ResolveBridgeExePath();
+        if (exe is null)
+        {
+            RefreshBridgeStatus();
+            Bindings.Update();
+            return;
+        }
+
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = exe,
+                WorkingDirectory = Path.GetDirectoryName(exe) ?? AppContext.BaseDirectory,
+                UseShellExecute = false
+            };
+            psi.ArgumentList.Add(flag);
+            psi.ArgumentList.Add("--home");
+            psi.ArgumentList.Add(ViewModel.AppHome.Root);
+            Process.Start(psi);
+            RefreshBridgeStatus();
+            Bindings.Update();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("LaunchBridge", ex);
+            ViewModel.ErrorMessage = $"Could not open Seiri Bridge: {ex.Message}";
+        }
     }
 
     public string Theme

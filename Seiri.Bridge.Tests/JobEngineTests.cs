@@ -74,6 +74,8 @@ public class JobEngineTests : IDisposable
         var bridgeStore = new BridgeSettingsStore(home);
         var appReader = new BridgeAppSettingsReader(home);
         var settings = bridgeStore.Load();
+        settings.PauseOnFullscreen = false;
+        bridgeStore.Save(settings);
         var spool = new SpoolManager(home.ResolveSpoolDirectory(settings));
         var jobStore = new JobStore(home.BridgeDbPath);
         var host = new BridgeTaggerHost(home, bridgeStore, appReader, FakeWorkerPath());
@@ -140,6 +142,8 @@ public class JobEngineTests : IDisposable
         var bridgeStore = new BridgeSettingsStore(home);
         var appReader = new BridgeAppSettingsReader(home);
         var settings = bridgeStore.Load();
+        settings.PauseOnFullscreen = false;
+        bridgeStore.Save(settings);
         var spool = new SpoolManager(home.ResolveSpoolDirectory(settings));
 
         var srcDir = Path.Combine(_tempDir, "src");
@@ -189,6 +193,8 @@ public class JobEngineTests : IDisposable
         var bridgeStore = new BridgeSettingsStore(home);
         var appReader = new BridgeAppSettingsReader(home);
         var settings = bridgeStore.Load();
+        settings.PauseOnFullscreen = false;
+        bridgeStore.Save(settings);
         var spool = new SpoolManager(home.ResolveSpoolDirectory(settings));
         var jobStore = new JobStore(home.BridgeDbPath);
         var host = new BridgeTaggerHost(home, bridgeStore, appReader, FakeWorkerPath());

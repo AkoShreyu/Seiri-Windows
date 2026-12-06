@@ -5,7 +5,7 @@ namespace Seiri.Bridge;
 
 internal static class Program
 {
-    private const string SingleInstanceMutexName = @"Local\Seiri.Bridge.SingleInstance";
+    public const string SingleInstanceMutexName = @"Local\Seiri.Bridge.SingleInstance";
     private const int AttachParentProcess = -1;
 
     [STAThread]
@@ -24,31 +24,27 @@ internal static class Program
             return exitCode;
         }
 
+        var openSettings = HasArg(args, "--settings");
+        var openShow = HasArg(args, "--show");
+
         using var instanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out var createdNew);
         if (!createdNew)
         {
-            AppLog.Write("Seiri.Bridge already running; exiting second instance.");
+            SignalExistingInstance(openSettings, openShow);
             return 0;
         }
 
         try
         {
             AppLog.Write($"Seiri.Bridge tray starting home={home.Root}");
-            var bridgeStore = new BridgeSettingsStore(home);
-            var appReader = new BridgeAppSettingsReader(home);
-            var settings = bridgeStore.Load();
-            var spool = new SpoolManager(home.ResolveSpoolDirectory(settings));
-            var jobStore = new JobStore(home.BridgeDbPath);
-            var taggerHost = new BridgeTaggerHost(home, bridgeStore, appReader);
-            var engine = new JobEngine(home, bridgeStore, jobStore, spool, taggerHost);
-
-            engine.StartAsync().GetAwaiter().GetResult();
+            var controller = new BridgeController(home);
+            controller.StartAsync().GetAwaiter().GetResult();
 
             ApplicationConfiguration.Initialize();
-            using var context = new TrayApplicationContext(home, engine);
+            using var context = new TrayApplicationContext(controller, openSettingsOnStart: openSettings);
             Application.Run(context);
 
-            engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            controller.DisposeAsync().AsTask().GetAwaiter().GetResult();
             AppLog.Write("Seiri.Bridge exiting cleanly");
             AppLog.Flush();
             return 0;
@@ -70,6 +66,29 @@ internal static class Program
             }
         }
     }
+
+    private static void SignalExistingInstance(bool openSettings, bool openShow)
+    {
+        try
+        {
+            var eventName = openSettings || !openShow
+                ? TrayApplicationContext.ShowSettingsEventName
+                : TrayApplicationContext.ShowQueueEventName;
+            if (EventWaitHandle.TryOpenExisting(eventName, out var handle))
+            {
+                using (handle)
+                {
+                    handle.Set();
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static bool HasArg(string[] args, string flag) =>
+        args.Any(a => a.Equals(flag, StringComparison.OrdinalIgnoreCase));
 
     private static bool HasCliCommand(string[] args) =>
         args.Any(a =>

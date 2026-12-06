@@ -98,4 +98,50 @@ public sealed record QueuedWorkItem(
     string Profile,
     string SpoolPath);
 
+public sealed record DeviceRecord(
+    string DeviceId,
+    string Name,
+    string Platform,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? LastSeenAt,
+    string? LastIp,
+    DateTimeOffset? RevokedAt,
+    bool AllowBackup,
+    bool RequireApproval);
+
+public enum AuthFailureKind
+{
+    None,
+    MissingOrMalformed,
+    InvalidCredentials,
+    DeviceRevoked
+}
+
+public sealed record AuthResult(
+    bool Succeeded,
+    AuthFailureKind FailureKind,
+    DeviceRecord? Device);
+
+public sealed record JobSummaryRow(
+    string JobId,
+    string DeviceId,
+    string DeviceName,
+    string AlbumName,
+    string State,
+    int Total,
+    int Tagged,
+    int Failed,
+    int Skipped,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt,
+    string? Message);
+
+public sealed record UploadItemInfo(
+    string JobId,
+    string DeviceId,
+    string State,
+    string Ext,
+    long ProxyBytes,
+    string? SpoolPath);
+
 public sealed class ModelMissingException(string message) : Exception(message);
