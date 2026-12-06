@@ -3,6 +3,7 @@ using Seiri.Core.Contracts;
 using Seiri.Core.Models;
 using Seiri.Core.Tagging;
 using Seiri.Infrastructure;
+using Seiri.Tagging;
 
 namespace Seiri.Services;
 
@@ -11,7 +12,8 @@ public sealed class TaggingService : IAsyncDisposable
     private readonly IAppHome _home;
     private readonly LibraryService _libraries;
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private TaggerWorkerClient? _client;
+    private readonly CancellationTokenSource _disposeCts = new();
+    private readonly TaggerRunner _runner = new();
 
     public TaggingService(IAppHome home, LibraryService libraries)
     {
@@ -39,129 +41,63 @@ public sealed class TaggingService : IAsyncDisposable
             throw new InvalidOperationException("Enable at least one installed model in Settings → Models.");
         }
 
-        TaggerWorkerClient.ResolveExePath();
-        progress?.Report(new TaggingProgress { Total = items.Count, Phase = "loading", CurrentFile = "Loading models…" });
+        var workerExePath = TaggerWorkerClient.ResolveExePath();
+        var hello = TaggerHelloFactory.Create(_home, settings, models);
 
-        var hello = new TaggerHello
+        var workItems = new List<TagWorkItem>(items.Count);
+        var itemMap = new Dictionary<string, MediaItem>(items.Count, StringComparer.Ordinal);
+        for (var i = 0; i < items.Count; i++)
         {
-            AppHome = _home.Root,
-            Provider = settings.ExecutionProvider,
-            MaxTags = Math.Clamp(settings.MaxTags, 1, 128),
-            Models = [.. models.Select(entry =>
-            {
-                var preset = settings.ModelPresets.TryGetValue(entry.Id, out var p) ? p : ThresholdPreset.Balanced;
-                var (general, character) = entry.Thresholds(preset);
-                return new TaggerHelloModel
-                {
-                    Id = entry.Id,
-                    Preprocess = entry.Preprocess,
-                    General = general,
-                    Character = character
-                };
-            })]
-        };
+            var item = items[i];
+            var workId = i.ToString();
+            workItems.Add(new TagWorkItem(workId, item.FullPath, item.FileName));
+            itemMap[workId] = item;
+        }
 
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        TaggerWorkerClient? client = null;
-        var restarts = 0;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+        await _gate.WaitAsync(linked.Token).ConfigureAwait(false);
         try
         {
-            client = new TaggerWorkerClient();
-            _client = client;
-            await client.StartAsync(hello, cancellationToken).ConfigureAwait(false);
-            LogProvider(settings.ExecutionProvider, client.Models);
-
-            var tagged = 0;
-            var failed = 0;
-            var skipped = 0;
-            var done = 0;
-
-            foreach (var item in items)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                progress?.Report(new TaggingProgress
+            await using var lease = await TaggerLease.AcquireAsync(
+                _home,
+                "app",
+                linked.Token,
+                onContended: () => progress?.Report(new TaggingProgress
                 {
-                    Done = done,
                     Total = items.Count,
-                    CurrentFile = item.FileName,
-                    Tagged = tagged,
-                    Failed = failed,
-                    Skipped = skipped,
-                    Phase = "tagging"
-                });
+                    Phase = "loading",
+                    CurrentFile = "Seiri Bridge is tagging — waiting…"
+                })).ConfigureAwait(false);
 
-                if (item.Kind != MediaKind.Image)
+            return await _runner.RunAsync(
+                hello,
+                workItems,
+                onTagged: (workItem, ok, ct) =>
                 {
-                    skipped++;
-                    done++;
-                    continue;
-                }
-
-                var sidecarRel = item.SidecarRel ?? SidecarFormat.SidecarRelative(item.RelPath);
-                var sidecarPath = GeneratedLayout.ToFullPath(item.LibraryRoot, sidecarRel);
-                if (!overwrite && item.TagCount == 0 && File.Exists(sidecarPath) && item.TagError is null)
+                    var media = itemMap[workItem.Id];
+                    return _libraries.ApplyAutoTagsAsync(media, ok.Tags, ok.Rating?.Name, settings, ct);
+                },
+                onFailed: (workItem, message, _, ct) =>
                 {
-                    skipped++;
-                    done++;
-                    continue;
-                }
-
-                var retried = false;
-                while (true)
+                    var media = itemMap[workItem.Id];
+                    return _libraries.SetTagErrorAsync(media, message, ct);
+                },
+                progress,
+                workerExePath,
+                linked.Token,
+                shouldSkip: workItem =>
                 {
-                    var outcome = await TagItemAsync(
-                        client,
-                        item,
-                        settings,
-                        items.Count,
-                        done,
-                        cancellationToken).ConfigureAwait(false);
-                    if (outcome == ItemOutcome.Tagged)
+                    var item = itemMap[workItem.Id];
+                    if (item.Kind != MediaKind.Image)
                     {
-                        tagged++;
-                        break;
+                        return true;
                     }
 
-                    if (outcome == ItemOutcome.Failed)
-                    {
-                        failed++;
-                        break;
-                    }
-
-                    restarts++;
-                    if (restarts > TaggerWorkerClient.MaxRestartsPerJob)
-                    {
-                        throw new InvalidOperationException(
-                            "Tagger worker crashed repeatedly. Tagging stopped.");
-                    }
-
-                    AppLog.Write($"Restarting tagger worker ({restarts}/{TaggerWorkerClient.MaxRestartsPerJob}).");
-                    await client.RestartAsync(cancellationToken).ConfigureAwait(false);
-                    LogProvider(settings.ExecutionProvider, client.Models);
-                    if (retried)
-                    {
-                        failed++;
-                        break;
-                    }
-
-                    retried = true;
-                }
-
-                done++;
-            }
-
-            progress?.Report(new TaggingProgress
-            {
-                Done = done,
-                Total = items.Count,
-                CurrentFile = string.Empty,
-                Tagged = tagged,
-                Failed = failed,
-                Skipped = skipped,
-                Phase = "done"
-            });
-
-            return new TaggingRunResult { Tagged = tagged, Failed = failed, Skipped = skipped, Total = items.Count };
+                    var sidecarRel = item.SidecarRel ?? SidecarFormat.SidecarRelative(item.RelPath);
+                    var sidecarPath = GeneratedLayout.ToFullPath(item.LibraryRoot, sidecarRel);
+                    return !overwrite && item.TagCount == 0 && File.Exists(sidecarPath) && item.TagError is null;
+                },
+                onReady: ready => LogProvider(settings.ExecutionProvider, ready.Models)).ConfigureAwait(false);
         }
         finally
         {
@@ -174,12 +110,6 @@ public sealed class TaggingService : IAsyncDisposable
                 AppLog.Error("recalc use counts after tagging", ex);
             }
 
-            _client = null;
-            if (client is not null)
-            {
-                await client.DisposeAsync().ConfigureAwait(false);
-            }
-
             _gate.Release();
         }
     }
@@ -188,84 +118,17 @@ public sealed class TaggingService : IAsyncDisposable
     {
         try
         {
+            await _disposeCts.CancelAsync().ConfigureAwait(false);
             await _gate.WaitAsync().ConfigureAwait(false);
+            _gate.Release();
         }
         catch (ObjectDisposedException)
         {
-            return;
-        }
-
-        try
-        {
-            var client = _client;
-            _client = null;
-            if (client is not null)
-            {
-                await client.DisposeAsync().ConfigureAwait(false);
-            }
         }
         finally
         {
-            _gate.Release();
             _gate.Dispose();
-        }
-    }
-
-    private async Task<ItemOutcome> TagItemAsync(
-        TaggerWorkerClient client,
-        MediaItem item,
-        AppSettings settings,
-        int total,
-        int done,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            AppLog.Heartbeat($"tag {done + 1}/{total} {item.FileName}");
-            var ok = await client.TagAsync(
-                item.FullPath,
-                item.FullPath,
-                decoded => AppLog.Heartbeat($"decoded {item.FileName} {decoded.Width}x{decoded.Height}"),
-                cancellationToken).ConfigureAwait(false);
-
-            await _libraries.ApplyAutoTagsAsync(item, ok.Tags, ok.Rating?.Name, settings, cancellationToken)
-                .ConfigureAwait(false);
-            AppLog.Heartbeat($"tagged {item.FileName}");
-            return ItemOutcome.Tagged;
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (TaggerWorkerCrashException ex)
-        {
-            AppLog.Error($"tag worker crash {item.FullPath}", ex);
-            await TryMarkFailedAsync(item, ex.Message, cancellationToken).ConfigureAwait(false);
-            return ItemOutcome.RestartAndRetry;
-        }
-        catch (TaggerFailException ex)
-        {
-            AppLog.Error($"tag {item.FullPath}", ex);
-            await TryMarkFailedAsync(item, ex.Message, cancellationToken).ConfigureAwait(false);
-            return ex.Retryable ? ItemOutcome.RestartAndRetry : ItemOutcome.Failed;
-        }
-        catch (Exception ex)
-        {
-            AppLog.Error($"tag {item.FullPath}", ex);
-            await TryMarkFailedAsync(item, ex.Message, cancellationToken).ConfigureAwait(false);
-            return ItemOutcome.Failed;
-        }
-    }
-
-    private async Task TryMarkFailedAsync(MediaItem item, string message, CancellationToken cancellationToken)
-    {
-        try
-        {
-            await _libraries.SetTagErrorAsync(item, message, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception markEx)
-        {
-            AppLog.Error($"tag error mark {item.FileName}", markEx);
+            _disposeCts.Dispose();
         }
     }
 
@@ -280,12 +143,5 @@ public sealed class TaggingService : IAsyncDisposable
         {
             AppLog.Write($"Tagging on DirectML with {models.Count} model(s).");
         }
-    }
-
-    private enum ItemOutcome
-    {
-        Tagged,
-        Failed,
-        RestartAndRetry
     }
 }

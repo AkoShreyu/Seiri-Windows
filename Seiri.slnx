@@ -23,6 +23,14 @@
     <Platform Solution="*|x64" Project="x64" />
     <Platform Solution="*|ARM64" Project="ARM64" />
   </Project>
+  <Project Path="Seiri.Tagging/Seiri.Tagging.csproj">
+    <Platform Solution="*|x64" Project="Any CPU" />
+    <Platform Solution="*|ARM64" Project="Any CPU" />
+  </Project>
+  <Project Path="Seiri.Tagging.Tests/Seiri.Tagging.Tests.csproj">
+    <Platform Solution="*|x64" Project="Any CPU" />
+    <Platform Solution="*|ARM64" Project="Any CPU" />
+  </Project>
   <Project Path="Seiri.Tests/Seiri.Tests.csproj">
     <Platform Solution="*|x64" Project="Any CPU" />
     <Platform Solution="*|ARM64" Project="Any CPU" />

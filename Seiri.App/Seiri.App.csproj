@@ -45,6 +45,7 @@
     <ProjectReference Include="..\Seiri.Core\Seiri.Core.csproj" />
     <ProjectReference Include="..\Seiri.Infrastructure\Seiri.Infrastructure.csproj" />
     <ProjectReference Include="..\Seiri.Onnx\Seiri.Onnx.csproj" />
+    <ProjectReference Include="..\Seiri.Tagging\Seiri.Tagging.csproj" />
     <ProjectReference Include="..\Seiri.TaggerWorker\Seiri.TaggerWorker.csproj">
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
       <PrivateAssets>all</PrivateAssets>

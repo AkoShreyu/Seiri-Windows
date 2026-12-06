@@ -4,7 +4,7 @@ using System.Text;
 using Seiri.Core;
 using Seiri.Core.Tagging;
 
-namespace Seiri.Services;
+namespace Seiri.Tagging;
 
 public sealed class TaggerWorkerCrashException : Exception
 {
@@ -34,15 +34,18 @@ public sealed class TaggerWorkerClient : IAsyncDisposable
     private Process? _process;
     private nint _job;
     private TaggerHello? _hello;
+    private string? _workerExePath;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private bool _disposed;
 
     public int ProcessId => _process?.Id ?? 0;
+    public bool IsRunning => _process is { HasExited: false };
     public IReadOnlyList<TaggerReadyModel> Models { get; private set; } = [];
 
-    public static string ResolveExePath()
+    public static string ResolveExePath(string? baseDirectory = null)
     {
-        var path = Path.Combine(AppContext.BaseDirectory, "Seiri.TaggerWorker.exe");
+        var root = string.IsNullOrWhiteSpace(baseDirectory) ? AppContext.BaseDirectory : baseDirectory;
+        var path = Path.Combine(root, "Seiri.TaggerWorker.exe");
         if (!File.Exists(path))
         {
             throw new FileNotFoundException(
@@ -53,18 +56,37 @@ public sealed class TaggerWorkerClient : IAsyncDisposable
         return path;
     }
 
-    public async Task StartAsync(TaggerHello hello, CancellationToken cancellationToken)
+    public Task StartAsync(TaggerHello hello, CancellationToken cancellationToken) =>
+        StartAsync(hello, ResolveExePath(), cancellationToken);
+
+    public async Task StartAsync(TaggerHello hello, string workerExePath, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(hello);
+        if (string.IsNullOrWhiteSpace(workerExePath))
+        {
+            workerExePath = ResolveExePath();
+        }
+        else if (!File.Exists(workerExePath))
+        {
+            throw new FileNotFoundException($"Tagger worker executable not found: {workerExePath}", workerExePath);
+        }
+
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             await StopCoreAsync(sendBye: false).ConfigureAwait(false);
             _hello = hello;
-            var exe = ResolveExePath();
+            _workerExePath = workerExePath;
+            var workingDir = Path.GetDirectoryName(workerExePath);
+            if (string.IsNullOrWhiteSpace(workingDir))
+            {
+                workingDir = AppContext.BaseDirectory;
+            }
+
             var start = new ProcessStartInfo
             {
-                FileName = exe,
-                WorkingDirectory = AppContext.BaseDirectory,
+                FileName = workerExePath,
+                WorkingDirectory = workingDir,
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 WindowStyle = ProcessWindowStyle.Hidden,
@@ -85,11 +107,11 @@ public sealed class TaggerWorkerClient : IAsyncDisposable
             if (!process.Start())
             {
                 process.Dispose();
-                throw new InvalidOperationException("Could not start Seiri.TaggerWorker.exe.");
+                throw new InvalidOperationException($"Could not start {Path.GetFileName(workerExePath)}.");
             }
 
             _process = process;
-            _job = AssignKillOnClose(process);
+            _job = OperatingSystem.IsWindows() ? AssignKillOnClose(process) : 0;
             _ = DrainStderrAsync(process);
             AppLog.Heartbeat($"worker start pid={process.Id} provider={hello.Provider}");
             await SendLineAsync(process, TaggerProtocol.Write(hello)).ConfigureAwait(false);
@@ -112,7 +134,26 @@ public sealed class TaggerWorkerClient : IAsyncDisposable
     public async Task RestartAsync(CancellationToken cancellationToken)
     {
         var hello = _hello ?? throw new InvalidOperationException("Worker has not been started.");
-        await StartAsync(hello, cancellationToken).ConfigureAwait(false);
+        var exe = _workerExePath ?? ResolveExePath();
+        await StartAsync(hello, exe, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task StopAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await StopCoreAsync(sendBye: true).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     public async Task<TaggerOk> TagAsync(
@@ -258,8 +299,16 @@ public sealed class TaggerWorkerClient : IAsyncDisposable
 
             if (!process.HasExited)
             {
-                var exited = await WaitForExitAsync(process, 3000).ConfigureAwait(false);
-                if (!exited)
+                if (sendBye)
+                {
+                    var exited = await WaitForExitAsync(process, 3000).ConfigureAwait(false);
+                    if (!exited)
+                    {
+                        process.Kill(entireProcessTree: true);
+                        await WaitForExitAsync(process, 2000).ConfigureAwait(false);
+                    }
+                }
+                else
                 {
                     process.Kill(entireProcessTree: true);
                     await WaitForExitAsync(process, 2000).ConfigureAwait(false);
