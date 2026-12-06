@@ -72,6 +72,14 @@ internal static class Program
             {
                 var tag = TaggerProtocol.Deserialize<TaggerTag>(json);
                 var action = Path.GetFileName(tag.Path);
+                if (File.Exists(tag.Path) && new FileInfo(tag.Path).Length <= 256)
+                {
+                    var content = (await File.ReadAllTextAsync(tag.Path)).Trim();
+                    if (!string.IsNullOrEmpty(content))
+                    {
+                        action = content;
+                    }
+                }
 
                 if (action.StartsWith("crash-always", StringComparison.OrdinalIgnoreCase))
                 {

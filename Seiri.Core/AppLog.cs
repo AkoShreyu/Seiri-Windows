@@ -15,19 +15,21 @@ public static class AppLog
     public static string? FilePath { get; private set; }
     public static string? CrashFilePath { get; private set; }
 
-    public static void Initialize(string logsDirectory)
+    public static void Initialize(string logsDirectory, string fileName = "seiri.log")
     {
         if (string.IsNullOrWhiteSpace(logsDirectory))
         {
             return;
         }
 
+        var safeFileName = string.IsNullOrWhiteSpace(fileName) ? "seiri.log" : Path.GetFileName(fileName);
+
         lock (Gate)
         {
             try
             {
                 Directory.CreateDirectory(logsDirectory);
-                var logPath = Path.Combine(logsDirectory, "seiri.log");
+                var logPath = Path.Combine(logsDirectory, safeFileName);
                 var crashPath = Path.Combine(logsDirectory, "crash.log");
                 if (string.Equals(FilePath, logPath, StringComparison.OrdinalIgnoreCase) && _log is not null)
                 {

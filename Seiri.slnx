@@ -7,6 +7,14 @@
     <Platform Solution="*|x64" Project="x64" />
     <Platform Solution="*|ARM64" Project="ARM64" />
   </Project>
+  <Project Path="Seiri.Bridge/Seiri.Bridge.csproj">
+    <Platform Solution="*|x64" Project="x64" />
+    <Platform Solution="*|ARM64" Project="ARM64" />
+  </Project>
+  <Project Path="Seiri.Bridge.Tests/Seiri.Bridge.Tests.csproj">
+    <Platform Solution="*|x64" Project="Any CPU" />
+    <Platform Solution="*|ARM64" Project="Any CPU" />
+  </Project>
   <Project Path="Seiri.Core/Seiri.Core.csproj">
     <Platform Solution="*|x64" Project="Any CPU" />
     <Platform Solution="*|ARM64" Project="Any CPU" />

@@ -1,0 +1,56 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <WindowsPackageType>None</WindowsPackageType>
+    <EnableMsixTooling>false</EnableMsixTooling>
+    <_HostBridgePlatform Condition="'$([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture)' == 'Arm64'">ARM64</_HostBridgePlatform>
+    <_HostBridgePlatform Condition="'$(_HostBridgePlatform)' == ''">x64</_HostBridgePlatform>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="coverlet.collector" Version="6.0.4" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Seiri.Bridge\Seiri.Bridge.csproj">
+      <Properties>Platform=$(_HostBridgePlatform)</Properties>
+    </ProjectReference>
+    <ProjectReference Include="..\Seiri.Core\Seiri.Core.csproj" />
+    <ProjectReference Include="..\Seiri.Infrastructure\Seiri.Infrastructure.csproj" />
+    <ProjectReference Include="..\Seiri.Tagging\Seiri.Tagging.csproj" />
+    <ProjectReference Include="..\Seiri.Tagging.Tests\FakeWorker\Seiri.Tagging.FakeWorker.csproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <PrivateAssets>all</PrivateAssets>
+    </ProjectReference>
+  </ItemGroup>
+
+  <Target Name="CopyFakeWorker" AfterTargets="Build" Condition="'$(DesignTimeBuild)' != 'true'">
+    <MSBuild Projects="$(MSBuildThisFileDirectory)..\Seiri.Tagging.Tests\FakeWorker\Seiri.Tagging.FakeWorker.csproj"
+             Targets="Build"
+             Properties="Configuration=$(Configuration)"
+             RemoveProperties="RuntimeIdentifier;Platform" />
+    <PropertyGroup>
+      <_FakeWorkerOut>$(MSBuildThisFileDirectory)..\Seiri.Tagging.Tests\FakeWorker\bin\$(Configuration)\net10.0\</_FakeWorkerOut>
+    </PropertyGroup>
+    <ItemGroup>
+      <_FakeWorkerFiles Include="$(_FakeWorkerOut)**\*.*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_FakeWorkerFiles)"
+          DestinationFiles="@(_FakeWorkerFiles->'$(OutDir)%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true"
+          Condition="'@(_FakeWorkerFiles)' != ''" />
+  </Target>
+
+</Project>

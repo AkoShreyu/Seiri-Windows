@@ -1,0 +1,295 @@
+using Seiri.Core;
+using Seiri.Tagging;
+
+namespace Seiri.Bridge;
+
+/// <summary>
+/// Headless job processing engine: FIFO per device, round-robin across devices,
+/// pipeline execution as uploads finish, crash recovery, and result caching.
+/// </summary>
+public sealed class JobEngine : IAsyncDisposable
+{
+    private readonly HomeResolver _home;
+    private readonly BridgeSettingsStore _bridgeSettingsStore;
+    private readonly JobStore _store;
+    private readonly SpoolManager _spool;
+    private readonly BridgeTaggerHost _taggerHost;
+    private readonly SemaphoreSlim _signal = new(0);
+    private readonly CancellationTokenSource _cts = new();
+
+    private Task? _workerLoop;
+    private string? _lastDeviceId;
+    private bool _disposed;
+
+    public JobEngine(
+        HomeResolver home,
+        BridgeSettingsStore bridgeSettingsStore,
+        JobStore store,
+        SpoolManager spool,
+        BridgeTaggerHost taggerHost)
+    {
+        _home = home;
+        _bridgeSettingsStore = bridgeSettingsStore;
+        _store = store;
+        _spool = spool;
+        _taggerHost = taggerHost;
+    }
+
+    public BridgeTaggerHost TaggerHost => _taggerHost;
+
+    public async Task StartAsync(CancellationToken ct = default)
+    {
+        await _store.InitializeAsync(ct).ConfigureAwait(false);
+        var settings = _bridgeSettingsStore.Load();
+        var activeJobs = await _store.RecoverOnStartupAsync(
+            settings.ExpireJobsAfterDays,
+            settings.ResultCacheDays,
+            ct).ConfigureAwait(false);
+        _spool.SweepOrphans(activeJobs, TimeSpan.FromHours(24));
+
+        _workerLoop = Task.Run(() => RunLoopAsync(_cts.Token), CancellationToken.None);
+        NotifyWorkAvailable();
+    }
+
+    public void NotifyWorkAvailable()
+    {
+        try
+        {
+            _signal.Release();
+        }
+        catch (SemaphoreFullException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    public async Task<CreateJobOutcome> CreateJobAsync(
+        string deviceId,
+        string clientJobId,
+        JobSourceSpec source,
+        JobOptionsSpec options,
+        IReadOnlyList<JobItemInput> items,
+        int uploadChunkBytes = 1_048_576,
+        bool requireApproval = false,
+        CancellationToken ct = default)
+    {
+        var bridgeSettings = _bridgeSettingsStore.Load();
+        var config = _taggerHost.ResolveCurrentConfig();
+
+        var outcome = await _store.CreateOrGetJobAsync(
+            deviceId,
+            clientJobId,
+            source,
+            options,
+            items,
+            config.AppSettings,
+            config.ModelSig,
+            bridgeSettings.ResultCacheDays,
+            uploadChunkBytes,
+            requireApproval,
+            _spool,
+            ct).ConfigureAwait(false);
+
+        if (outcome.Items.Any(i => i.State == "queued"))
+        {
+            NotifyWorkAvailable();
+        }
+
+        return outcome;
+    }
+
+    public async Task MarkItemUploadedAsync(string jobId, string itemKey, string spoolPath, CancellationToken ct = default)
+    {
+        await _store.MarkItemQueuedAsync(jobId, itemKey, spoolPath, ct).ConfigureAwait(false);
+        NotifyWorkAvailable();
+    }
+
+    public Task<JobStatusInfo?> GetJobStatusAsync(string jobId, CancellationToken ct = default) =>
+        _store.GetJobStatusAsync(jobId, _taggerHost.WaitingFor, ct);
+
+    public Task<JobResultsPage?> GetResultsAsync(string jobId, int afterSeq, int limit, CancellationToken ct = default) =>
+        _store.GetResultsAsync(jobId, afterSeq, limit, ct);
+
+    public async Task<int> AckResultsAsync(string jobId, int upToSeq, CancellationToken ct = default)
+    {
+        var acked = await _store.AckResultsAsync(jobId, upToSeq, ct).ConfigureAwait(false);
+        var settings = _bridgeSettingsStore.Load();
+        if (settings.DeleteSpoolAfterAck)
+        {
+            var status = await _store.GetJobStatusAsync(jobId, ct: ct).ConfigureAwait(false);
+            if (status is not null && JobStates.IsTerminal(status.State) && upToSeq >= status.LastSeq)
+            {
+                _spool.DeleteJobFolder(jobId);
+            }
+        }
+
+        return acked;
+    }
+
+    public async Task CancelJobAsync(string jobId, CancellationToken ct = default)
+    {
+        await _store.CancelJobAsync(jobId, ct).ConfigureAwait(false);
+        _spool.DeleteJobFolder(jobId);
+    }
+
+    public async Task<bool> DeleteJobAsync(string jobId, CancellationToken ct = default)
+    {
+        var deleted = await _store.DeleteJobAsync(jobId, ct).ConfigureAwait(false);
+        _spool.DeleteJobFolder(jobId);
+        return deleted;
+    }
+
+    public async Task<JobStatusInfo> WaitForJobAsync(string jobId, CancellationToken ct = default)
+    {
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            var status = await GetJobStatusAsync(jobId, ct).ConfigureAwait(false)
+                ?? throw new InvalidOperationException($"Job '{jobId}' not found.");
+            if (JobStates.IsTerminal(status.State))
+            {
+                return status;
+            }
+
+            await Task.Delay(50, ct).ConfigureAwait(false);
+        }
+    }
+
+    private async Task RunLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                var item = await _store.TryDequeueNextWorkItemAsync(_lastDeviceId, ct).ConfigureAwait(false);
+                if (item is null)
+                {
+                    await _taggerHost.YieldLeaseIfNeededAsync(queueEmpty: true).ConfigureAwait(false);
+                    await _taggerHost.UnloadIfIdleAsync().ConfigureAwait(false);
+                    await WaitForSignalOrIdleCheckAsync(ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                _lastDeviceId = item.DeviceId;
+                await ProcessItemAsync(item, ct).ConfigureAwait(false);
+                await _taggerHost.YieldLeaseIfNeededAsync(queueEmpty: false).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("JobEngine loop", ex);
+                try
+                {
+                    await Task.Delay(500, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    private async Task ProcessItemAsync(QueuedWorkItem item, CancellationToken ct)
+    {
+        try
+        {
+            var config = _taggerHost.ResolveCurrentConfig();
+            if (config.Models.Count == 0)
+            {
+                await _store.FailJobAsync(
+                    item.JobId,
+                    "model_missing",
+                    "Download and enable a model in Seiri → Settings → Models.",
+                    ct).ConfigureAwait(false);
+                _spool.DeleteSpoolFile(item.SpoolPath);
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(item.SpoolPath) || !File.Exists(item.SpoolPath))
+            {
+                await _store.CompleteItemFailedAsync(
+                    item,
+                    "not_found",
+                    "Spool image is missing.",
+                    retryable: false,
+                    ct).ConfigureAwait(false);
+                return;
+            }
+
+            var ok = await _taggerHost.TagAsync(config, item.SpoolPath, item.ItemKey, ct).ConfigureAwait(false);
+            await _store.CompleteItemTaggedAsync(item, ok, config.ModelSig, config.AppSettings, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (ModelMissingException ex)
+        {
+            await _store.FailJobAsync(item.JobId, "model_missing", ex.Message, ct).ConfigureAwait(false);
+        }
+        catch (TaggerFailException ex)
+        {
+            var code = ex.Message.Contains("decode", StringComparison.OrdinalIgnoreCase)
+                ? "decode_failed"
+                : "worker_crashed";
+            await _store.CompleteItemFailedAsync(item, code, ex.Message, ex.Retryable, ct).ConfigureAwait(false);
+        }
+        catch (TaggerWorkerCrashException ex)
+        {
+            await _store.CompleteItemFailedAsync(item, "worker_crashed", ex.Message, retryable: true, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"tag item {item.ItemKey}", ex);
+            await _store.CompleteItemFailedAsync(item, "worker_crashed", ex.Message, retryable: false, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _spool.DeleteSpoolFile(item.SpoolPath);
+        }
+    }
+
+    private async Task WaitForSignalOrIdleCheckAsync(CancellationToken ct)
+    {
+        try
+        {
+            await _signal.WaitAsync(TimeSpan.FromSeconds(15), ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        await _cts.CancelAsync().ConfigureAwait(false);
+        if (_workerLoop is not null)
+        {
+            try
+            {
+                await _workerLoop.ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
+        await _taggerHost.DisposeAsync().ConfigureAwait(false);
+        await _store.DisposeAsync().ConfigureAwait(false);
+        _cts.Dispose();
+        _signal.Dispose();
+    }
+}

@@ -1,0 +1,85 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Seiri.Bridge</RootNamespace>
+    <AssemblyName>Seiri.Bridge</AssemblyName>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Platforms>x64;ARM64</Platforms>
+    <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
+    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == '' and '$(Platform)' == 'x64'">win-x64</RuntimeIdentifier>
+    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == '' and '$(Platform)' == 'ARM64'">win-arm64</RuntimeIdentifier>
+    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">win-$([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString().ToLowerInvariant())</RuntimeIdentifier>
+    <WindowsPackageType>None</WindowsPackageType>
+    <EnableMsixTooling>false</EnableMsixTooling>
+    <PublishReadyToRun>false</PublishReadyToRun>
+    <PublishTrimmed>false</PublishTrimmed>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="..\Seiri.App\Assets\model-catalog.json"
+             Link="Assets\model-catalog.json"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest"
+             Condition="Exists('..\Seiri.App\Assets\model-catalog.json')" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Seiri.Core\Seiri.Core.csproj" />
+    <ProjectReference Include="..\Seiri.Infrastructure\Seiri.Infrastructure.csproj" />
+    <ProjectReference Include="..\Seiri.Tagging\Seiri.Tagging.csproj" />
+    <ProjectReference Include="..\Seiri.TaggerWorker\Seiri.TaggerWorker.csproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <PrivateAssets>all</PrivateAssets>
+    </ProjectReference>
+  </ItemGroup>
+
+  <Target Name="CopyTaggerWorker" AfterTargets="Build" Condition="'$(DesignTimeBuild)' != 'true'">
+    <MSBuild Projects="$(MSBuildThisFileDirectory)..\Seiri.TaggerWorker\Seiri.TaggerWorker.csproj"
+             Targets="GetTargetPath"
+             Properties="Configuration=$(Configuration);RuntimeIdentifier=$(RuntimeIdentifier);Platform=$(Platform)">
+      <Output TaskParameter="TargetOutputs" ItemName="_TaggerWorkerExe" />
+    </MSBuild>
+    <PropertyGroup>
+      <_TaggerWorkerExePath>@(_TaggerWorkerExe)</_TaggerWorkerExePath>
+      <_TaggerWorkerDir>$([System.IO.Path]::GetDirectoryName($(_TaggerWorkerExePath)))</_TaggerWorkerDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <_TaggerWorkerFiles Include="$(_TaggerWorkerDir)\**\*.*" Condition="'$(_TaggerWorkerDir)' != ''" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_TaggerWorkerFiles)"
+          DestinationFiles="@(_TaggerWorkerFiles->'$(OutDir)%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true"
+          Condition="'@(_TaggerWorkerFiles)' != ''" />
+    <Error Text="Build is missing $(OutDir)Seiri.TaggerWorker.exe — tagging cannot start."
+           Condition="!Exists('$(OutDir)Seiri.TaggerWorker.exe')" />
+  </Target>
+
+  <Target Name="CopyTaggerWorkerOnPublish" AfterTargets="Publish" Condition="'$(DesignTimeBuild)' != 'true'">
+    <MSBuild Projects="$(MSBuildThisFileDirectory)..\Seiri.TaggerWorker\Seiri.TaggerWorker.csproj"
+             Targets="GetTargetPath"
+             Properties="Configuration=$(Configuration);RuntimeIdentifier=$(RuntimeIdentifier);Platform=$(Platform)">
+      <Output TaskParameter="TargetOutputs" ItemName="_TaggerWorkerPublishExe" />
+    </MSBuild>
+    <PropertyGroup>
+      <_TaggerWorkerPublishExePath>@(_TaggerWorkerPublishExe)</_TaggerWorkerPublishExePath>
+      <_TaggerWorkerPublishDir>$([System.IO.Path]::GetDirectoryName($(_TaggerWorkerPublishExePath)))</_TaggerWorkerPublishDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <_TaggerWorkerPublishFiles Include="$(_TaggerWorkerPublishDir)\**\*.*" Condition="'$(_TaggerWorkerPublishDir)' != ''" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_TaggerWorkerPublishFiles)"
+          DestinationFiles="@(_TaggerWorkerPublishFiles->'$(PublishDir)%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true"
+          Condition="'@(_TaggerWorkerPublishFiles)' != ''" />
+    <Error Text="Publish is missing $(PublishDir)Seiri.TaggerWorker.exe — tagging cannot start."
+           Condition="!Exists('$(PublishDir)Seiri.TaggerWorker.exe')" />
+  </Target>
+</Project>
