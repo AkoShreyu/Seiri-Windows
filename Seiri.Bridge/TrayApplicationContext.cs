@@ -50,6 +50,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         menu.Items.Add("Settings...", null, (_, _) => ShowSettingsWindow());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Open Seiri", null, (_, _) => OpenSeiriApp());
+        menu.Items.Add("Open backup folder", null, (_, _) => OpenBackupFolder());
         menu.Items.Add("Open logs", null, (_, _) => OpenLogsFolder());
         menu.Items.Add("Quit", null, (_, _) => ExitThread());
 
@@ -68,6 +69,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         _controller.Engine.StateChanged += OnStatusChanged;
         _controller.Engine.JobFinished += OnJobFinished;
         _controller.Engine.ModelMissing += OnModelMissing;
+        _controller.BackupStore.LowDiskWarning += OnBackupLowDisk;
         _controller.Host.JobAwaitingApproval += OnJobAwaitingApproval;
 
         _refreshTimer = new System.Windows.Forms.Timer { Interval = 3000 };
@@ -75,7 +77,12 @@ public sealed class TrayApplicationContext : ApplicationContext
         _refreshTimer.Start();
 
         _ = Task.Run(() => ListenForWakeupsAsync(_cts.Token));
-        _ = InitializeStartupChecksAsync(openSettingsOnStart);
+        if (openSettingsOnStart)
+        {
+            ShowSettingsWindow();
+        }
+
+        _ = InitializeStartupChecksAsync();
     }
 
     private static Icon LoadTrayIcon(HomeResolver home)
@@ -102,23 +109,25 @@ public sealed class TrayApplicationContext : ApplicationContext
         return SystemIcons.Application;
     }
 
-    private async Task InitializeStartupChecksAsync(bool openSettingsOnStart)
+    private async Task InitializeStartupChecksAsync()
     {
-        await RefreshStatusAsync();
-
-        if (openSettingsOnStart)
+        try
         {
-            MarshalToUi(ShowSettingsWindow);
-        }
+            await RefreshStatusAsync();
 
-        if (!_firewallChecked)
-        {
-            _firewallChecked = true;
-            var settings = _controller.SettingsStore.Load();
-            if (settings.Enabled)
+            if (!_firewallChecked)
             {
-                CheckNetworkAndFirewallOnce(settings.Port);
+                _firewallChecked = true;
+                var settings = _controller.SettingsStore.Load();
+                if (settings.Enabled)
+                {
+                    CheckNetworkAndFirewallOnce(settings.Port);
+                }
             }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("InitializeStartupChecksAsync", ex);
         }
     }
 
@@ -242,6 +251,9 @@ public sealed class TrayApplicationContext : ApplicationContext
     private void OnModelMissing(string msg) =>
         ShowBalloon("Tagger model missing", msg, ToolTipIcon.Warning);
 
+    private void OnBackupLowDisk(string msg) =>
+        ShowBalloon("Backup paused — low disk space", msg, ToolTipIcon.Warning);
+
     private void OnJobAwaitingApproval(string jobId, JobSummaryRow? row) =>
         ShowBalloon(
             "Phone job awaiting approval",
@@ -340,6 +352,31 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
+    private void OpenBackupFolder()
+    {
+        try
+        {
+            var settings = _controller.SettingsStore.Load();
+            if (string.IsNullOrWhiteSpace(settings.BackupRoot))
+            {
+                ShowBalloon("Backup folder not set", "Choose a backup root folder in Settings → Storage & Backup.", ToolTipIcon.Info);
+                ShowSettingsWindow();
+                return;
+            }
+
+            Directory.CreateDirectory(settings.BackupRoot);
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = settings.BackupRoot,
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("OpenBackupFolder", ex);
+        }
+    }
+
     private void OpenLogsFolder()
     {
         try
@@ -385,6 +422,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             _controller.Engine.StateChanged -= OnStatusChanged;
             _controller.Engine.JobFinished -= OnJobFinished;
             _controller.Engine.ModelMissing -= OnModelMissing;
+            _controller.BackupStore.LowDiskWarning -= OnBackupLowDisk;
             _controller.Host.JobAwaitingApproval -= OnJobAwaitingApproval;
 
             _notifyIcon.Visible = false;

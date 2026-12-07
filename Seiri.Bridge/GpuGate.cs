@@ -13,18 +13,38 @@ public sealed class GpuGate : IDisposable
     private const uint PowerRequestContextVersion = 0;
 
     private readonly BridgeSettingsStore _settingsStore;
+    private readonly Func<bool>? _isFullscreenOverride;
+    private readonly Func<DateTimeOffset> _utcNow;
+    private readonly Func<TimeSpan, CancellationToken, Task> _delayAsync;
+    private readonly TimeSpan _pollInterval;
     private nint _powerRequest;
     private bool _keepAwakeActive;
     private DateTimeOffset _lastImageUtc = DateTimeOffset.MinValue;
     private bool _disposed;
 
-    public GpuGate(BridgeSettingsStore settingsStore)
+    public GpuGate(
+        BridgeSettingsStore settingsStore,
+        Func<bool>? isFullscreen = null,
+        Func<DateTimeOffset>? utcNow = null,
+        Func<TimeSpan, CancellationToken, Task>? delayAsync = null,
+        TimeSpan? pollInterval = null)
     {
         _settingsStore = settingsStore;
+        _isFullscreenOverride = isFullscreen;
+        _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
+        _delayAsync = delayAsync ?? Task.Delay;
+        _pollInterval = pollInterval is { } p && p > TimeSpan.Zero ? p : TimeSpan.FromSeconds(2);
     }
+
+    public bool IsKeepAwakeActive => _keepAwakeActive;
 
     public bool IsFullscreenAppActive()
     {
+        if (_isFullscreenOverride is not null)
+        {
+            return _isFullscreenOverride();
+        }
+
         if (!OperatingSystem.IsWindows())
         {
             return false;
@@ -48,31 +68,48 @@ public sealed class GpuGate : IDisposable
 
     public async Task WaitBeforeItemAsync(Action<string?> setWaitingFor, CancellationToken ct)
     {
+        string? lastReason = null;
+        void ReportReason(string? reason)
+        {
+            if (!string.Equals(lastReason, reason, StringComparison.Ordinal))
+            {
+                lastReason = reason;
+                setWaitingFor(reason);
+            }
+        }
+
+        setWaitingFor(null);
+
         while (!ct.IsCancellationRequested)
         {
             var settings = _settingsStore.Load();
             if (settings.PauseOnFullscreen && IsFullscreenAppActive())
             {
-                setWaitingFor("fullscreen");
-                await Task.Delay(2000, ct).ConfigureAwait(false);
+                ReportReason("fullscreen");
+                await _delayAsync(_pollInterval, ct).ConfigureAwait(false);
                 continue;
             }
 
-            setWaitingFor(null);
+            ReportReason(null);
 
             if (settings.MaxImagesPerMinute > 0 && _lastImageUtc != DateTimeOffset.MinValue)
             {
                 var interval = TimeSpan.FromMinutes(1.0 / settings.MaxImagesPerMinute);
-                var elapsed = DateTimeOffset.UtcNow - _lastImageUtc;
+                var elapsed = _utcNow() - _lastImageUtc;
                 if (elapsed < interval)
                 {
-                    await Task.Delay(interval - elapsed, ct).ConfigureAwait(false);
+                    var remaining = interval - elapsed;
+                    var slice = remaining > _pollInterval ? _pollInterval : remaining;
+                    await _delayAsync(slice, ct).ConfigureAwait(false);
+                    continue;
                 }
             }
 
-            _lastImageUtc = DateTimeOffset.UtcNow;
+            _lastImageUtc = _utcNow();
             return;
         }
+
+        ct.ThrowIfCancellationRequested();
     }
 
     public void SetKeepAwake(bool active)

@@ -50,6 +50,17 @@ public sealed partial class SpoolManager
         return EnsureContained(Path.Combine(jobDir, $"{itemKey}{safeExt}"));
     }
 
+    public string GetOriginalPartPath(string jobId, string itemKey)
+    {
+        if (!IsValidItemKey(itemKey))
+        {
+            throw new ArgumentException($"Invalid itemKey '{itemKey}'.", nameof(itemKey));
+        }
+
+        var jobDir = GetJobDirectory(jobId);
+        return EnsureContained(Path.Combine(jobDir, $"{itemKey}.orig.part"));
+    }
+
     public string GetPartPath(string finalPath) => EnsureContained(finalPath + ".part");
 
     public void DeleteSpoolFile(string? path)

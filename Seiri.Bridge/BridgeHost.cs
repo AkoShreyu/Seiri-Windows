@@ -35,6 +35,7 @@ public sealed class BridgeHost : IAsyncDisposable
     private readonly SpoolManager _spool;
     private readonly JobEngine _engine;
     private readonly PairingService _pairing;
+    private readonly BackupStore _backup;
     private readonly ConcurrentDictionary<string, Queue<DateTimeOffset>> _authFailures = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _authLockouts = new(StringComparer.Ordinal);
 
@@ -49,7 +50,8 @@ public sealed class BridgeHost : IAsyncDisposable
         JobStore store,
         SpoolManager spool,
         JobEngine engine,
-        PairingService pairing)
+        PairingService pairing,
+        BackupStore? backupStore = null)
     {
         _home = home;
         _settingsStore = settingsStore;
@@ -58,6 +60,7 @@ public sealed class BridgeHost : IAsyncDisposable
         _spool = spool;
         _engine = engine;
         _pairing = pairing;
+        _backup = backupStore ?? new BackupStore(settingsStore, new BridgeAppSettingsReader(home), store, spool);
     }
 
     public int ActualPort { get; private set; }
@@ -162,6 +165,8 @@ public sealed class BridgeHost : IAsyncDisposable
         app.MapGet("/v1/jobs/{jobId}", HandleGetJobAsync);
         app.MapMethods("/v1/jobs/{jobId}/items/{itemKey}/proxy", ["HEAD"], HandleHeadProxyAsync);
         app.MapPut("/v1/jobs/{jobId}/items/{itemKey}/proxy", HandlePutProxyAsync);
+        app.MapMethods("/v1/jobs/{jobId}/items/{itemKey}/original", ["HEAD"], HandleHeadOriginalAsync);
+        app.MapPut("/v1/jobs/{jobId}/items/{itemKey}/original", HandlePutOriginalAsync);
         app.MapGet("/v1/jobs/{jobId}/results", HandleGetResultsAsync);
         app.MapPost("/v1/jobs/{jobId}/ack", HandleAckAsync);
         app.MapPost("/v1/jobs/{jobId}/cancel", HandleCancelJobAsync);
@@ -587,6 +592,228 @@ public sealed class BridgeHost : IAsyncDisposable
 
         await Results.Json(new UploadProgressResponseDto { Offset = newLength, Complete = true }, BridgeJson.Options, statusCode: 200)
             .ExecuteAsync(ctx).ConfigureAwait(false);
+    }
+
+    private async Task HandleHeadOriginalAsync(HttpContext ctx, string jobId, string itemKey)
+    {
+        var device = await RequireDeviceAsync(ctx).ConfigureAwait(false);
+        if (device is null)
+        {
+            return;
+        }
+
+        var gate = _backup.EvaluateGate(device);
+        if (!gate.Allowed)
+        {
+            await WriteErrorAsync(ctx, gate.HttpStatus, gate.ErrorCode, gate.ErrorMessage).ConfigureAwait(false);
+            return;
+        }
+
+        if (!SpoolManager.IsValidJobId(jobId) || !SpoolManager.IsValidItemKey(itemKey))
+        {
+            await WriteErrorAsync(ctx, 400, "not_found", "Invalid jobId or itemKey.").ConfigureAwait(false);
+            return;
+        }
+
+        var item = await _store.GetBackupUploadItemAsync(jobId, device.DeviceId, itemKey, ctx.RequestAborted).ConfigureAwait(false);
+        if (item is null)
+        {
+            await WriteErrorAsync(ctx, 404, "not_found", "Item not found.").ConfigureAwait(false);
+            return;
+        }
+
+        long offset;
+        if (item.BackupState == "stored")
+        {
+            offset = item.OrigBytes;
+        }
+        else
+        {
+            var partPath = _spool.GetOriginalPartPath(jobId, itemKey);
+            offset = File.Exists(partPath) ? new FileInfo(partPath).Length : 0L;
+        }
+
+        ctx.Response.Headers["Upload-Offset"] = offset.ToString();
+        ctx.Response.StatusCode = 200;
+    }
+
+    private async Task HandlePutOriginalAsync(HttpContext ctx, string jobId, string itemKey)
+    {
+        var device = await RequireDeviceAsync(ctx).ConfigureAwait(false);
+        if (device is null)
+        {
+            return;
+        }
+
+        var gate = _backup.EvaluateGate(device);
+        if (!gate.Allowed)
+        {
+            await WriteErrorAsync(ctx, gate.HttpStatus, gate.ErrorCode, gate.ErrorMessage).ConfigureAwait(false);
+            return;
+        }
+
+        if (!SpoolManager.IsValidJobId(jobId) || !SpoolManager.IsValidItemKey(itemKey))
+        {
+            await WriteErrorAsync(ctx, 400, "not_found", "Invalid jobId or itemKey.").ConfigureAwait(false);
+            return;
+        }
+
+        var item = await _store.GetBackupUploadItemAsync(jobId, device.DeviceId, itemKey, ctx.RequestAborted).ConfigureAwait(false);
+        if (item is null)
+        {
+            await WriteErrorAsync(ctx, 404, "not_found", "Item not found.").ConfigureAwait(false);
+            return;
+        }
+
+        if (item.BackupState == "stored")
+        {
+            await Results.Json(
+                new UploadProgressResponseDto
+                {
+                    Offset = item.OrigBytes,
+                    Complete = true,
+                    State = "stored",
+                    RelPath = item.BackupRelPath
+                },
+                BridgeJson.Options,
+                statusCode: 200).ExecuteAsync(ctx).ConfigureAwait(false);
+            return;
+        }
+
+        if (item.OrigBytes <= 0 || item.OrigBytes > MaxOriginalBytes)
+        {
+            await WriteErrorAsync(ctx, 413, "too_large", "Original exceeds allowed maximum size.").ConfigureAwait(false);
+            return;
+        }
+
+        var offsetStr = ctx.Request.Query["offset"].ToString();
+        if (!long.TryParse(offsetStr, out var requestedOffset) || requestedOffset < 0)
+        {
+            requestedOffset = 0;
+        }
+
+        var declaredHeaderSha = ctx.Request.Headers["X-Content-SHA256"].ToString().Trim().ToLowerInvariant();
+        if (requestedOffset == 0 && !string.IsNullOrEmpty(declaredHeaderSha))
+        {
+            var deduped = await _backup.TryDeduplicateByHeaderAsync(
+                item,
+                device,
+                gate.BackupRoot,
+                declaredHeaderSha,
+                ctx.RequestAborted).ConfigureAwait(false);
+            if (deduped is not null)
+            {
+                await Results.Json(
+                    new UploadProgressResponseDto
+                    {
+                        Offset = deduped.Offset,
+                        Complete = true,
+                        State = deduped.State,
+                        Deduplicated = deduped.Deduplicated,
+                        RelPath = deduped.RelPath
+                    },
+                    BridgeJson.Options,
+                    statusCode: 200).ExecuteAsync(ctx).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        var partPath = _spool.GetOriginalPartPath(jobId, itemKey);
+        Directory.CreateDirectory(Path.GetDirectoryName(partPath)!);
+
+        var currentLength = File.Exists(partPath) ? new FileInfo(partPath).Length : 0L;
+        if (requestedOffset != currentLength)
+        {
+            await Results.Json(new UploadConflictResponseDto { Offset = currentLength }, BridgeJson.Options, statusCode: 409)
+                .ExecuteAsync(ctx).ConfigureAwait(false);
+            return;
+        }
+
+        var remainingBytes = item.OrigBytes - currentLength;
+        if (!_spool.HasEnoughDiskSpace(remainingBytes) || !_backup.HasEnoughDiskSpace(gate.BackupRoot, remainingBytes, gate.MinFreeGb))
+        {
+            await WriteErrorAsync(ctx, 507, "disk_full", "Insufficient free disk space on PC for backup.").ConfigureAwait(false);
+            return;
+        }
+
+        var maxBodyFeature = ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>();
+        if (maxBodyFeature is { IsReadOnly: false })
+        {
+            maxBodyFeature.MaxRequestBodySize = MaxOriginalBytes;
+        }
+
+        long newLength;
+        await using (var fs = new FileStream(partPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None, 65536, useAsync: true))
+        {
+            fs.Seek(currentLength, SeekOrigin.Begin);
+            var buffer = new byte[64 * 1024];
+            var totalWritten = 0L;
+            while (true)
+            {
+                var read = await ctx.Request.Body.ReadAsync(buffer, ctx.RequestAborted).ConfigureAwait(false);
+                if (read <= 0)
+                {
+                    break;
+                }
+
+                totalWritten += read;
+                if (currentLength + totalWritten > MaxOriginalBytes || currentLength + totalWritten > item.OrigBytes)
+                {
+                    await fs.DisposeAsync().ConfigureAwait(false);
+                    TryDelete(partPath);
+                    await WriteErrorAsync(ctx, 413, "too_large", "Uploaded bytes exceed declared original size or limit.").ConfigureAwait(false);
+                    return;
+                }
+
+                await fs.WriteAsync(buffer.AsMemory(0, read), ctx.RequestAborted).ConfigureAwait(false);
+            }
+
+            await fs.FlushAsync(ctx.RequestAborted).ConfigureAwait(false);
+            fs.Flush(flushToDisk: true);
+            newLength = fs.Length;
+        }
+
+        if (newLength < item.OrigBytes)
+        {
+            await _store.MarkBackupUploadingAsync(jobId, itemKey, ctx.RequestAborted).ConfigureAwait(false);
+            await Results.Json(
+                new UploadProgressResponseDto
+                {
+                    Offset = newLength,
+                    Complete = false,
+                    State = "uploading"
+                },
+                BridgeJson.Options,
+                statusCode: 200).ExecuteAsync(ctx).ConfigureAwait(false);
+            return;
+        }
+
+        var outcome = await _backup.CommitUploadedOriginalAsync(
+            item,
+            device,
+            gate.BackupRoot,
+            gate.MinFreeGb,
+            partPath,
+            declaredHeaderSha,
+            ctx.RequestAborted).ConfigureAwait(false);
+
+        if (!outcome.Succeeded)
+        {
+            await WriteErrorAsync(ctx, outcome.HttpStatus, outcome.ErrorCode!, outcome.ErrorMessage!).ConfigureAwait(false);
+            return;
+        }
+
+        await Results.Json(
+            new UploadProgressResponseDto
+            {
+                Offset = outcome.Offset,
+                Complete = true,
+                State = outcome.State,
+                Deduplicated = outcome.Deduplicated,
+                RelPath = outcome.RelPath
+            },
+            BridgeJson.Options,
+            statusCode: 200).ExecuteAsync(ctx).ConfigureAwait(false);
     }
 
     private async Task HandleGetResultsAsync(HttpContext ctx, string jobId)

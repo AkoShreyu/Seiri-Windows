@@ -15,7 +15,7 @@ public sealed class BridgeController : IAsyncDisposable
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private bool _disposed;
 
-    public BridgeController(HomeResolver home)
+    public BridgeController(HomeResolver home, IDiscoveryAdvertiser? discovery = null)
     {
         Home = home;
         SettingsStore = new BridgeSettingsStore(home);
@@ -27,10 +27,12 @@ public sealed class BridgeController : IAsyncDisposable
         Spool = new SpoolManager(home.ResolveSpoolDirectory(settings));
         TaggerHost = new BridgeTaggerHost(home, SettingsStore, AppSettingsReader);
         Engine = new JobEngine(home, SettingsStore, JobStore, Spool, TaggerHost);
+        BackupStore = new BackupStore(SettingsStore, AppSettingsReader, JobStore, Spool);
         Pairing = new PairingService(CertStore, JobStore, SettingsStore);
-        Host = new BridgeHost(home, SettingsStore, CertStore, JobStore, Spool, Engine, Pairing);
-        Discovery = new NoOpDiscoveryAdvertiser();
+        Host = new BridgeHost(home, SettingsStore, CertStore, JobStore, Spool, Engine, Pairing, BackupStore);
+        Discovery = discovery ?? new WindowsMdnsAdvertiser();
 
+        Engine.ItemTagged += OnEngineItemTagged;
         NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
     }
 
@@ -42,6 +44,7 @@ public sealed class BridgeController : IAsyncDisposable
     public SpoolManager Spool { get; }
     public BridgeTaggerHost TaggerHost { get; }
     public JobEngine Engine { get; }
+    public BackupStore BackupStore { get; }
     public PairingService Pairing { get; }
     public BridgeHost Host { get; }
     public IDiscoveryAdvertiser Discovery { get; }
@@ -118,20 +121,54 @@ public sealed class BridgeController : IAsyncDisposable
         }
     }
 
-    private void OnNetworkAddressChanged(object? sender, EventArgs e)
+    private void OnEngineItemTagged(QueuedWorkItem item)
     {
         _ = Task.Run(async () =>
         {
             try
             {
-                if (Host.IsListening)
+                await BackupStore.SyncSidecarAfterTaggingAsync(item.JobId, item.DeviceId, item.ItemKey).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error($"Sync backup sidecar {item.ItemKey}", ex);
+            }
+        });
+    }
+
+    private void OnNetworkAddressChanged(object? sender, EventArgs e)
+    {
+        _ = Task.Run(async () =>
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            try
+            {
+                await _lifecycleGate.WaitAsync().ConfigureAwait(false);
+                try
                 {
-                    await Discovery.StopAsync().ConfigureAwait(false);
-                    await Discovery.StartAsync(Host.BridgeId, Host.BridgeName, Host.ActualPort, CertStore.SpkiFingerprintShort)
-                        .ConfigureAwait(false);
+                    if (!_disposed && Host.IsListening)
+                    {
+                        await Discovery.StopAsync().ConfigureAwait(false);
+                        await Discovery.StartAsync(Host.BridgeId, Host.BridgeName, Host.ActualPort, CertStore.SpkiFingerprintShort)
+                            .ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    _lifecycleGate.Release();
                 }
 
-                StatusChanged?.Invoke();
+                if (!_disposed)
+                {
+                    StatusChanged?.Invoke();
+                }
+            }
+            catch (ObjectDisposedException)
+            {
             }
             catch (Exception ex)
             {
@@ -180,6 +217,7 @@ public sealed class BridgeController : IAsyncDisposable
         }
 
         _disposed = true;
+        Engine.ItemTagged -= OnEngineItemTagged;
         NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
         await Discovery.DisposeAsync().ConfigureAwait(false);
         await Host.DisposeAsync().ConfigureAwait(false);

@@ -293,6 +293,17 @@ public sealed class SettingsForm : Form
 
     private async Task SaveAndCloseAsync()
     {
+        if (_backupEnabledChk.Checked && string.IsNullOrWhiteSpace(_backupRootBox.Text))
+        {
+            MessageBox.Show(
+                this,
+                "Please choose a Backup root folder before enabling phone backups.",
+                "Seiri Bridge Settings",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
         var current = _controller.SettingsStore.Load();
         current.Enabled = _enabledChk.Checked;
         current.StartWithWindows = _startWithWindowsChk.Checked;

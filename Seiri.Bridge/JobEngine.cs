@@ -42,6 +42,7 @@ public sealed class JobEngine : IAsyncDisposable
     public GpuGate GpuGate => _gpuGate;
     public event Action? StateChanged;
     public event Action<JobStatusInfo>? JobFinished;
+    public event Action<QueuedWorkItem>? ItemTagged;
     public event Action<string>? ModelMissing;
 
     public async Task StartAsync(CancellationToken ct = default)
@@ -249,6 +250,7 @@ public sealed class JobEngine : IAsyncDisposable
 
             var ok = await _taggerHost.TagAsync(config, item.SpoolPath, item.ItemKey, ct).ConfigureAwait(false);
             await _store.CompleteItemTaggedAsync(item, ok, config.ModelSig, config.AppSettings, ct).ConfigureAwait(false);
+            ItemTagged?.Invoke(item);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

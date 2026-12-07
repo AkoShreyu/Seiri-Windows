@@ -115,8 +115,20 @@ public sealed partial class JobStore : IAsyncDisposable
                     created_at TEXT NOT NULL,
                     PRIMARY KEY(item_key, model_sig)
                 );
+
+                CREATE TABLE IF NOT EXISTS backup_index (
+                    sha256_original TEXT NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    orig_bytes INTEGER NOT NULL DEFAULT 0,
+                    device_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY(sha256_original, rel_path)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_backup_index_rel_path ON backup_index(rel_path);
                 """;
             await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await EnsureBackupColumnsAsync(ct).ConfigureAwait(false);
         }
         finally
         {
@@ -791,11 +803,12 @@ public sealed partial class JobStore : IAsyncDisposable
             int lastSeq = 0;
             string? modelSig = null;
             string? message = null;
+            string? createdAt = null;
 
             await using (var jobCmd = _connection.CreateCommand())
             {
                 jobCmd.CommandText = """
-                    SELECT device_id, state, last_seq, model_sig, message
+                    SELECT device_id, state, last_seq, model_sig, message, created_at
                     FROM jobs
                     WHERE job_id = $jobId;
                     """;
@@ -811,6 +824,7 @@ public sealed partial class JobStore : IAsyncDisposable
                 lastSeq = reader.GetInt32(2);
                 modelSig = reader.IsDBNull(3) ? null : reader.GetString(3);
                 message = reader.IsDBNull(4) ? null : reader.GetString(4);
+                createdAt = reader.GetString(5);
             }
 
             var total = 0;
@@ -854,13 +868,40 @@ public sealed partial class JobStore : IAsyncDisposable
                 }
             }
 
+            var queuePosition = 0;
+            if (state is JobStates.Queued or JobStates.Uploading)
+            {
+                await using var posCmd = _connection.CreateCommand();
+                posCmd.CommandText = """
+                    SELECT COUNT(*)
+                    FROM jobs other
+                    WHERE other.job_id != $jobId
+                      AND other.state IN ($uploading, $queued, $running)
+                      AND (other.state = $running OR other.created_at < $createdAt)
+                      AND EXISTS (
+                          SELECT 1
+                          FROM job_items qi
+                          WHERE qi.job_id = other.job_id
+                            AND qi.state IN ($itemQueued, $itemTagging)
+                      );
+                    """;
+                posCmd.Parameters.AddWithValue("$jobId", jobId);
+                posCmd.Parameters.AddWithValue("$uploading", JobStates.Uploading);
+                posCmd.Parameters.AddWithValue("$queued", JobStates.Queued);
+                posCmd.Parameters.AddWithValue("$running", JobStates.Running);
+                posCmd.Parameters.AddWithValue("$createdAt", createdAt);
+                posCmd.Parameters.AddWithValue("$itemQueued", ItemStates.Queued);
+                posCmd.Parameters.AddWithValue("$itemTagging", ItemStates.Tagging);
+                queuePosition = Convert.ToInt32(await posCmd.ExecuteScalarAsync(ct).ConfigureAwait(false));
+            }
+
             var effectiveWaiting = state == JobStates.AwaitingApproval ? "approval" : waitingFor;
             return new JobStatusInfo(
                 jobId,
                 deviceId,
                 state,
                 new JobCounts(total, uploaded, tagged, failed, skipped),
-                new JobQueueInfo(0, effectiveWaiting),
+                new JobQueueInfo(queuePosition, effectiveWaiting),
                 lastSeq,
                 modelSig,
                 message);

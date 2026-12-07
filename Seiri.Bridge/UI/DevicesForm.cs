@@ -12,6 +12,7 @@ public sealed class DevicesForm : Form
     private readonly Button _refreshBtn;
     private IReadOnlyList<DeviceRecord> _devices = [];
     private bool _syncingSelection;
+    private bool _savingFlags;
 
     public DevicesForm(BridgeController controller)
     {
@@ -68,24 +69,69 @@ public sealed class DevicesForm : Form
         Controls.Add(_list);
         Controls.Add(actions);
 
+        Controls.Add(_list);
+        Controls.Add(actions);
+
+        _controller.Pairing.DevicePaired += OnDevicePaired;
+        _controller.StatusChanged += OnStatusChanged;
         Shown += async (_, _) => await LoadDevicesAsync();
+    }
+
+    private void OnDevicePaired(DeviceRecord _) => BeginReload();
+    private void OnStatusChanged() => BeginReload();
+
+    private void BeginReload()
+    {
+        if (IsDisposed || !IsHandleCreated)
+        {
+            return;
+        }
+
+        BeginInvoke(async () => await LoadDevicesAsync());
     }
 
     private async Task LoadDevicesAsync()
     {
+        var selectedId = SelectedDevice()?.DeviceId;
         _devices = await _controller.JobStore.ListDevicesAsync();
-        _list.Items.Clear();
-        foreach (var d in _devices)
+        _syncingSelection = true;
+        try
         {
-            var status = d.RevokedAt is null ? "Active" : "Revoked";
-            var flags = $"{(d.AllowBackup ? "B" : "-")}{(d.RequireApproval ? "A" : "-")}";
-            var lvi = new ListViewItem(d.Name) { Tag = d };
-            lvi.SubItems.Add(d.Platform);
-            lvi.SubItems.Add(d.LastSeenAt?.ToLocalTime().ToString("g") ?? "-");
-            lvi.SubItems.Add(d.LastIp ?? "-");
-            lvi.SubItems.Add(status);
-            lvi.SubItems.Add(flags);
-            _list.Items.Add(lvi);
+            _list.BeginUpdate();
+            try
+            {
+                _list.Items.Clear();
+                ListViewItem? toSelect = null;
+                foreach (var d in _devices)
+                {
+                    var status = d.RevokedAt is null ? "Active" : "Revoked";
+                    var flags = $"{(d.AllowBackup ? "B" : "-")}{(d.RequireApproval ? "A" : "-")}";
+                    var lvi = new ListViewItem(d.Name) { Tag = d };
+                    lvi.SubItems.Add(d.Platform);
+                    lvi.SubItems.Add(d.LastSeenAt?.ToLocalTime().ToString("g") ?? "-");
+                    lvi.SubItems.Add(d.LastIp ?? "-");
+                    lvi.SubItems.Add(status);
+                    lvi.SubItems.Add(flags);
+                    _list.Items.Add(lvi);
+                    if (selectedId is not null && string.Equals(d.DeviceId, selectedId, StringComparison.Ordinal))
+                    {
+                        toSelect = lvi;
+                    }
+                }
+
+                if (toSelect is not null)
+                {
+                    toSelect.Selected = true;
+                }
+            }
+            finally
+            {
+                _list.EndUpdate();
+            }
+        }
+        finally
+        {
+            _syncingSelection = false;
         }
 
         UpdateSelectionPanel();
@@ -115,7 +161,7 @@ public sealed class DevicesForm : Form
 
     private async Task SaveFlagsAsync()
     {
-        if (_syncingSelection)
+        if (_syncingSelection || _savingFlags)
         {
             return;
         }
@@ -126,11 +172,24 @@ public sealed class DevicesForm : Form
             return;
         }
 
-        await _controller.JobStore.SetDeviceFlagsAsync(
-            dev.DeviceId,
-            _allowBackupCheck.Checked,
-            _requireApprovalCheck.Checked);
-        await LoadDevicesAsync();
+        _savingFlags = true;
+        try
+        {
+            await _controller.JobStore.SetDeviceFlagsAsync(
+                dev.DeviceId,
+                _allowBackupCheck.Checked,
+                _requireApprovalCheck.Checked);
+            await LoadDevicesAsync();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"Could not save device settings: {ex.Message}", "Seiri Bridge", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            await LoadDevicesAsync();
+        }
+        finally
+        {
+            _savingFlags = false;
+        }
     }
 
     private async Task RevokeSelectedAsync()
@@ -152,7 +211,21 @@ public sealed class DevicesForm : Form
             return;
         }
 
-        await _controller.JobStore.RevokeDeviceAsync(dev.DeviceId);
-        await LoadDevicesAsync();
+        try
+        {
+            await _controller.JobStore.RevokeDeviceAsync(dev.DeviceId);
+            await LoadDevicesAsync();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"Could not revoke device: {ex.Message}", "Seiri Bridge", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        _controller.Pairing.DevicePaired -= OnDevicePaired;
+        _controller.StatusChanged -= OnStatusChanged;
+        base.OnFormClosed(e);
     }
 }

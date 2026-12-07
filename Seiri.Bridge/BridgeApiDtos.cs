@@ -309,6 +309,18 @@ public sealed class UploadProgressResponseDto
 
     [JsonPropertyName("complete")]
     public bool Complete { get; set; }
+
+    [JsonPropertyName("state")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? State { get; set; }
+
+    [JsonPropertyName("deduplicated")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? Deduplicated { get; set; }
+
+    [JsonPropertyName("relPath")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RelPath { get; set; }
 }
 
 public sealed class UploadConflictResponseDto
