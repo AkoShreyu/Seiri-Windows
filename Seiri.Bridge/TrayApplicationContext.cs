@@ -15,6 +15,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     public const string ShowQueueEventName = @"Local\Seiri.Bridge.ShowQueue";
 
     private readonly BridgeController _controller;
+    private readonly Icon _baseIcon;
     private readonly NotifyIcon _notifyIcon;
     private readonly ToolStripMenuItem _statusItem;
     private readonly Control _uiMarshaler;
@@ -34,7 +35,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     {
         _controller = controller;
         _uiMarshaler = new Control();
-        _uiMarshaler.CreateControl();
+        _ = _uiMarshaler.Handle; // Force HWND creation so BeginInvoke works before any Form is shown.
 
         _showSettingsEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowSettingsEventName);
         _showQueueEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowQueueEventName);
@@ -52,9 +53,10 @@ public sealed class TrayApplicationContext : ApplicationContext
         menu.Items.Add("Open logs", null, (_, _) => OpenLogsFolder());
         menu.Items.Add("Quit", null, (_, _) => ExitThread());
 
+        _baseIcon = LoadTrayIcon(controller.Home);
         _notifyIcon = new NotifyIcon
         {
-            Icon = SystemIcons.Application,
+            Icon = _baseIcon,
             Text = "Seiri Bridge",
             ContextMenuStrip = menu,
             Visible = true
@@ -74,6 +76,30 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         _ = Task.Run(() => ListenForWakeupsAsync(_cts.Token));
         _ = InitializeStartupChecksAsync(openSettingsOnStart);
+    }
+
+    private static Icon LoadTrayIcon(HomeResolver home)
+    {
+        try
+        {
+            var candidates = new[]
+            {
+                Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"),
+                Path.Combine(home.Root, "Assets", "AppIcon.ico")
+            };
+            foreach (var path in candidates)
+            {
+                if (File.Exists(path))
+                {
+                    return new Icon(path);
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return SystemIcons.Application;
     }
 
     private async Task InitializeStartupChecksAsync(bool openSettingsOnStart)
@@ -158,7 +184,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             var waiting = _controller.TaggerHost.WaitingFor;
 
             string statusText;
-            Icon icon = SystemIcons.Application;
+            Icon icon = _baseIcon;
 
             if (!string.IsNullOrEmpty(_controller.LastHostError))
             {

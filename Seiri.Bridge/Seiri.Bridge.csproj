@@ -29,6 +29,11 @@
              CopyToOutputDirectory="PreserveNewest"
              CopyToPublishDirectory="PreserveNewest"
              Condition="Exists('..\Seiri.App\Assets\model-catalog.json')" />
+    <Content Include="..\Seiri.App\Assets\AppIcon.ico"
+             Link="Assets\AppIcon.ico"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest"
+             Condition="Exists('..\Seiri.App\Assets\AppIcon.ico')" />
   </ItemGroup>
 
   <ItemGroup>
