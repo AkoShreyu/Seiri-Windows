@@ -56,9 +56,11 @@ internal static class Program
             AppLog.Write($"Seiri.Bridge tray starting home={home.Root}");
             var controller = new BridgeController(home);
             controller.StartAsync().GetAwaiter().GetResult();
+            AppLog.Write("BridgeController started.");
 
             ApplicationConfiguration.Initialize();
             using var context = new TrayApplicationContext(controller, openSettingsOnStart: openSettings);
+            AppLog.Write("TrayApplicationContext created; entering Application.Run.");
             Application.Run(context);
 
             controller.DisposeAsync().AsTask().GetAwaiter().GetResult();
