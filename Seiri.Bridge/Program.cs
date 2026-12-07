@@ -34,6 +34,23 @@ internal static class Program
             return 0;
         }
 
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (_, e) =>
+        {
+            AppLog.Fatal("UI ThreadException", e.Exception);
+            AppLog.Flush();
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            AppLog.Fatal("AppDomain UnhandledException", e.ExceptionObject as Exception);
+            AppLog.Flush();
+        };
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            AppLog.Error("TaskScheduler UnobservedTaskException", e.Exception);
+            e.SetObserved();
+        };
+
         try
         {
             AppLog.Write($"Seiri.Bridge tray starting home={home.Root}");
