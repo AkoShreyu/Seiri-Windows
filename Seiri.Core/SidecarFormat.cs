@@ -167,6 +167,26 @@ public static class SidecarFormat
         return false;
     }
 
+    /// <summary>
+    /// Notice for a sidecar left in place. Null when none of the paths are still on disk,
+    /// so a batch that deletes the file with a later item does not keep the earlier message.
+    /// </summary>
+    public static string? KeptSidecarMessage(IEnumerable<string> sidecarPaths)
+    {
+        string? notice = null;
+        foreach (var path in sidecarPaths)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+            {
+                continue;
+            }
+
+            notice = $"Kept {Path.GetFileName(path)}. Another file in this folder uses that sidecar, so its tags were left in place.";
+        }
+
+        return notice;
+    }
+
     private static string Normalize(string rel) => rel.Replace('\\', '/');
 
     private static string FolderKey(string rel)

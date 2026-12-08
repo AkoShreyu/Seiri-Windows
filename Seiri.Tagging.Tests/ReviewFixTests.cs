@@ -193,6 +193,36 @@ public class SidecarShareTests
             ("roll/shot.png", "roll/shot.txt")
         ]));
     }
+
+    [Fact]
+    public void Kept_notice_names_a_sidecar_only_while_it_is_still_on_disk()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"seiri-kept-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        try
+        {
+            var first = Path.Combine(root, "shot.txt");
+            var second = Path.Combine(root, "other.txt");
+            File.WriteAllText(first, "a");
+            File.WriteAllText(second, "b");
+
+            Assert.Equal(
+                "Kept other.txt. Another file in this folder uses that sidecar, so its tags were left in place.",
+                SidecarFormat.KeptSidecarMessage([first, second]));
+
+            File.Delete(second);
+            Assert.Equal(
+                "Kept shot.txt. Another file in this folder uses that sidecar, so its tags were left in place.",
+                SidecarFormat.KeptSidecarMessage([first, second]));
+
+            File.Delete(first);
+            Assert.Null(SidecarFormat.KeptSidecarMessage([first, second]));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
 }
 
 public class SidecarPresenceTests : IDisposable

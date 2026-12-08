@@ -58,6 +58,9 @@ public partial class GalleryViewModel : ObservableObject
 
     private readonly HashSet<string> _selectedKeys = new(StringComparer.Ordinal);
 
+    private const string PeerLookupFailedMessage =
+        "Could not check whether another file uses this sidecar, so it was left in place.";
+
     [ObservableProperty]
     public partial MediaKindFilter KindFilter { get; set; } = MediaKindFilter.All;
 
@@ -1753,15 +1756,15 @@ public partial class GalleryViewModel : ObservableObject
             return;
         }
 
-        var peers = await LoadPeersAsync(item.LibraryRoot);
-        var sharedSidecar = SidecarFormat.SharedWithAnother(
+        var (peers, lookupFailed) = await LoadPeersAsync(item.LibraryRoot);
+        var sharedSidecar = !lookupFailed && SidecarFormat.SharedWithAnother(
             item.RelPath,
             item.SidecarRel,
             peers.Select(i => (i.RelPath, i.SidecarRel)));
         var moves = new List<MediaRename.Move>
         {
             new(item.FullPath, destImage),
-            new(sourceSidecar, destSidecar, sharedSidecar)
+            new(sourceSidecar, destSidecar, lookupFailed || sharedSidecar)
         };
         if (!string.IsNullOrEmpty(sourceThumb))
         {
@@ -1772,7 +1775,11 @@ public partial class GalleryViewModel : ObservableObject
         try
         {
             await MediaRename.ApplyAsync(moves, () => _shell.RenameItemAsync(item, plan));
-            if (sharedSidecar
+            if (lookupFailed)
+            {
+                _shell.ErrorMessage = PeerLookupFailedMessage;
+            }
+            else if (sharedSidecar
                 && File.Exists(sourceSidecar)
                 && !string.Equals(
                     Path.GetFullPath(sourceSidecar),
@@ -1803,11 +1810,19 @@ public partial class GalleryViewModel : ObservableObject
         }
 
         var peers = new Dictionary<string, List<MediaItem>>(StringComparer.OrdinalIgnoreCase);
+        var failedRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var root in items.Select(i => i.LibraryRoot).Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            peers[root] = await LoadPeersAsync(root);
+            var (loaded, failed) = await LoadPeersAsync(root);
+            peers[root] = loaded;
+            if (failed)
+            {
+                failedRoots.Add(root);
+            }
         }
 
+        string? failure = null;
+        var keptPaths = new List<string>();
         _shell.PauseWatcher();
         try
         {
@@ -1818,25 +1833,35 @@ public partial class GalleryViewModel : ObservableObject
                     if (!peers.TryGetValue(item.LibraryRoot, out var indexed))
                     {
                         indexed = [];
+                        failedRoots.Add(item.LibraryRoot);
                     }
 
-                    var shared = SidecarFormat.SharedWithAnother(
+                    var lookupFailed = failedRoots.Contains(item.LibraryRoot);
+                    if (lookupFailed)
+                    {
+                        failure = PeerLookupFailedMessage;
+                    }
+
+                    var shared = !lookupFailed && SidecarFormat.SharedWithAnother(
                         item.RelPath,
                         item.SidecarRel,
                         indexed.Select(i => (i.RelPath, i.SidecarRel)));
-                    await DeleteFilesAsync(item, permanent, keepSidecar: shared);
+                    await DeleteFilesAsync(item, permanent, keepSidecar: lookupFailed || shared);
                     await _shell.DeleteItemAsync(item);
-                    indexed.RemoveAll(i => i.Id == item.Id);
-                    var sidecarFull = GeneratedLayout.ToFullPath(item.LibraryRoot, MediaPaths.SidecarRelative(item));
-                    if (shared && File.Exists(sidecarFull))
+                    if (!lookupFailed)
                     {
-                        _shell.ErrorMessage = $"Kept {Path.GetFileName(sidecarFull)}. Another file in this folder uses that sidecar, so its tags were left in place.";
+                        indexed.RemoveAll(i => i.Id == item.Id);
+                    }
+
+                    if (shared)
+                    {
+                        keptPaths.Add(GeneratedLayout.ToFullPath(item.LibraryRoot, MediaPaths.SidecarRelative(item)));
                     }
                 }
                 catch (Exception ex)
                 {
                     AppLog.Error(logName, ex);
-                    _shell.ErrorMessage = permanent
+                    failure = permanent
                         ? $"Could not delete {item.FileName}."
                         : $"Could not move {item.FileName} to the Recycle Bin. It was kept.";
                 }
@@ -1846,18 +1871,28 @@ public partial class GalleryViewModel : ObservableObject
         {
             _shell.ResumeWatcher();
         }
+
+        if (failure is not null)
+        {
+            _shell.ErrorMessage = failure;
+        }
+        else if (SidecarFormat.KeptSidecarMessage(keptPaths) is { } notice)
+        {
+            _shell.ErrorMessage = notice;
+        }
     }
 
-    private async Task<List<MediaItem>> LoadPeersAsync(string root)
+    private async Task<(List<MediaItem> Peers, bool Failed)> LoadPeersAsync(string root)
     {
         try
         {
-            return (await _shell.QueryAsync(new MediaQuery { LibraryRoot = root })).ToList();
+            var peers = await _shell.QueryOpenLibraryAsync(new MediaQuery { LibraryRoot = root });
+            return (peers.ToList(), false);
         }
         catch (Exception ex)
         {
             AppLog.Error($"sidecar share {root}", ex);
-            return [];
+            return ([], true);
         }
     }
 

@@ -725,6 +725,9 @@ public partial class ShellViewModel : ObservableObject
 
     public Task<IReadOnlyList<MediaItem>> QueryAsync(MediaQuery query) => _libraries.QueryAsync(query);
 
+    public Task<IReadOnlyList<MediaItem>> QueryOpenLibraryAsync(MediaQuery query) =>
+        _libraries.QueryOpenLibraryAsync(query);
+
     public Task<int> CountAsync(MediaQuery query) => _libraries.CountAsync(query);
 
     public Task<IReadOnlyList<string>> GetTagsAsync(MediaItem item) => _libraries.GetTagsAsync(item);

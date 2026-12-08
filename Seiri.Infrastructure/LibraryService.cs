@@ -593,6 +593,25 @@ public sealed class LibraryService : IAsyncDisposable
         return query;
     }
 
+    // Throws when that library is not open or its index query fails.
+    // A sidecar delete/rename must not treat the failure as "nothing else uses this file".
+    public async Task<IReadOnlyList<MediaItem>> QueryOpenLibraryAsync(MediaQuery query, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(query.LibraryRoot))
+        {
+            throw new InvalidOperationException("Library index is not open.");
+        }
+
+        var root = LibraryNesting.Normalize(query.LibraryRoot);
+        if (!_open.TryGetValue(root, out var index))
+        {
+            throw new InvalidOperationException("Library index is not open.");
+        }
+
+        query = Aliases?.ExpandQuery(query) ?? query;
+        return await index.QueryAsync(BindFolder(index, query), cancellationToken).ConfigureAwait(false);
+    }
+
     public async Task<IReadOnlyList<MediaItem>> QueryAsync(MediaQuery query, CancellationToken cancellationToken = default)
     {
         query = Aliases?.ExpandQuery(query) ?? query;
