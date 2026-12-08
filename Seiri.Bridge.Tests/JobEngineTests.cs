@@ -362,6 +362,103 @@ public class JobEngineTests : IDisposable
     }
 
     [Fact]
+    public async Task Cancel_keeps_done_false_and_the_spool_until_the_tagging_item_finishes()
+    {
+        var home = new HomeResolver(_tempDir);
+        home.EnsureCreated();
+        var bridgeStore = new BridgeSettingsStore(home);
+        var settings = bridgeStore.Load();
+        settings.PauseOnFullscreen = false;
+        settings.DeleteSpoolAfterAck = true;
+        bridgeStore.Save(settings);
+        var appReader = new BridgeAppSettingsReader(home);
+        var spool = new SpoolManager(home.ResolveSpoolDirectory(settings));
+        var jobStore = new JobStore(home.BridgeDbPath);
+        var host = new BridgeTaggerHost(home, bridgeStore, appReader, "unused-worker.exe");
+        await using var engine = new JobEngine(home, bridgeStore, jobStore, spool, host);
+        await jobStore.InitializeAsync();
+
+        var srcDir = Path.Combine(_tempDir, "cancel-inflight");
+        var taggingPath = CreateTestImage(srcDir, "inflight.png", "inflight-body");
+        var queuedPath = CreateTestImage(srcDir, "waiting.png", "waiting-body");
+        var taggingKey = Sha256Hex(taggingPath);
+        var queuedKey = Sha256Hex(queuedPath);
+        var declaredKey = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("declared-only")));
+
+        var created = await jobStore.CreateOrGetJobAsync(
+            "dev-1",
+            Guid.NewGuid().ToString("D"),
+            new JobSourceSpec("Pictures/Cancel", "Cancel"),
+            new JobOptionsSpec("android", false, "merge"),
+            [
+                new JobItemInput(taggingKey, "png", "inflight.png", 4, 4, 8, 8, taggingPath),
+                new JobItemInput(queuedKey, "png", "waiting.png", 4, 4, 8, 8, queuedPath),
+                new JobItemInput(declaredKey, "png", "declared.png", 4, 4, 8, 8)
+            ],
+            new AppSettings(),
+            "sig",
+            30,
+            1024,
+            false,
+            spool);
+
+        var inflight = await jobStore.TryDequeueNextWorkItemAsync(lastDeviceId: null);
+        Assert.NotNull(inflight);
+        Assert.Equal(taggingKey, inflight.ItemKey);
+        var taggingSpool = spool.GetProxyPath(created.JobId, taggingKey, ".png");
+        var queuedSpool = spool.GetProxyPath(created.JobId, queuedKey, ".png");
+        Assert.True(File.Exists(taggingSpool));
+        Assert.True(File.Exists(queuedSpool));
+
+        await engine.CancelJobAsync(created.JobId);
+
+        Assert.True(File.Exists(taggingSpool));
+        Assert.False(File.Exists(queuedSpool));
+
+        var mid = await engine.GetResultsAsync(created.JobId, 0, 50);
+        Assert.NotNull(mid);
+        Assert.False(mid.Done);
+        Assert.Equal(2, mid.Results.Count);
+        Assert.Contains(mid.Results, r =>
+            r.ItemKey == queuedKey && r.Status == ItemStates.Skipped && r.Error == "cancelled");
+        Assert.Contains(mid.Results, r =>
+            r.ItemKey == declaredKey && r.Status == ItemStates.Skipped && r.Error == "cancelled");
+        Assert.DoesNotContain(mid.Results, r => r.ItemKey == taggingKey);
+
+        var poll = await engine.GetResultsAsync(created.JobId, mid.LastSeq, 50);
+        Assert.NotNull(poll);
+        Assert.Empty(poll.Results);
+        Assert.False(poll.Done);
+
+        await engine.AckResultsAsync(created.JobId, mid.LastSeq);
+        Assert.True(File.Exists(taggingSpool));
+
+        await jobStore.CompleteItemTaggedAsync(
+            inflight,
+            new TaggerOk
+            {
+                Id = taggingKey,
+                Tags = [new ScoredTag { Name = "1girl", Category = "general", Score = 0.9f }]
+            },
+            "sig",
+            new AppSettings());
+
+        var finished = await engine.GetResultsAsync(created.JobId, mid.LastSeq, 50);
+        Assert.NotNull(finished);
+        Assert.True(finished.Done);
+        Assert.Contains(finished.Results, r =>
+            r.ItemKey == taggingKey && r.Status == ItemStates.Tagged && r.Error is null);
+
+        var all = await engine.GetResultsAsync(created.JobId, 0, 50);
+        Assert.NotNull(all);
+        Assert.True(all.Done);
+        Assert.Equal(3, all.Results.Count);
+
+        await engine.AckResultsAsync(created.JobId, all.LastSeq);
+        Assert.False(File.Exists(taggingSpool));
+    }
+
+    [Fact]
     public async Task Engine_model_missing_fails_the_job_and_writes_retryable_result_rows()
     {
         var home = new HomeResolver(_tempDir);

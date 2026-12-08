@@ -127,7 +127,10 @@ public sealed class JobEngine : IAsyncDisposable
         if (settings.DeleteSpoolAfterAck)
         {
             var status = await _store.GetJobStatusAsync(jobId, ct: ct).ConfigureAwait(false);
-            if (status is not null && JobStates.IsTerminal(status.State) && upToSeq >= status.LastSeq)
+            if (status is not null
+                && JobStates.IsTerminal(status.State)
+                && upToSeq >= status.LastSeq
+                && !await _store.HasTaggingItemAsync(jobId, ct).ConfigureAwait(false))
             {
                 _spool.DeleteJobFolder(jobId);
             }
@@ -145,8 +148,19 @@ public sealed class JobEngine : IAsyncDisposable
 
     public async Task CancelJobAsync(string jobId, CancellationToken ct = default)
     {
-        await _store.CancelJobAsync(jobId, ct).ConfigureAwait(false);
-        _spool.DeleteJobFolder(jobId);
+        var (taggingRemains, releasedSpoolPaths) = await _store.CancelJobAsync(jobId, ct).ConfigureAwait(false);
+        if (taggingRemains)
+        {
+            foreach (var path in releasedSpoolPaths)
+            {
+                _spool.DeleteSpoolFile(path);
+            }
+        }
+        else
+        {
+            _spool.DeleteJobFolder(jobId);
+        }
+
         StateChanged?.Invoke();
     }
 

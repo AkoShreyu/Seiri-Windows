@@ -829,7 +829,9 @@ public sealed partial class JobStore : IAsyncDisposable
         }
     }
 
-    public async Task CancelJobAsync(string jobId, CancellationToken ct = default)
+    public async Task<(bool TaggingRemains, IReadOnlyList<string> ReleasedSpoolPaths)> CancelJobAsync(
+        string jobId,
+        CancellationToken ct = default)
     {
         await _mutex.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -855,6 +857,13 @@ public sealed partial class JobStore : IAsyncDisposable
                 await jobCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
+            // The image already inside TagAsync stays 'tagging' with no seq. Its spool is not released.
+            var taggingRemains = await CountItemsInTxAsync(tx, jobId, [ItemStates.Tagging], ct).ConfigureAwait(false) > 0;
+            var released = await SelectSpoolPathsInTxAsync(
+                tx,
+                jobId,
+                [ItemStates.Declared, ItemStates.Uploading, ItemStates.Queued],
+                ct).ConfigureAwait(false);
             var cancelled = await SelectItemKeysInTxAsync(
                 tx,
                 jobId,
@@ -875,6 +884,20 @@ public sealed partial class JobStore : IAsyncDisposable
             }
 
             await tx.CommitAsync(ct).ConfigureAwait(false);
+            return (taggingRemains, released);
+        }
+        finally
+        {
+            _mutex.Release();
+        }
+    }
+
+    public async Task<bool> HasTaggingItemAsync(string jobId, CancellationToken ct = default)
+    {
+        await _mutex.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await HasTaggingItemNoLockAsync(jobId, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -1054,7 +1077,9 @@ public sealed partial class JobStore : IAsyncDisposable
                 }
             }
 
-            var done = JobStates.IsTerminal(jobState) && pageLastSeq >= jobLastSeq;
+            // Cancelled is terminal before the in-flight image has a seq. done stays false until that row exists.
+            var tagging = await HasTaggingItemNoLockAsync(jobId, ct).ConfigureAwait(false);
+            var done = JobStates.IsTerminal(jobState) && !tagging && pageLastSeq >= jobLastSeq;
             return new JobResultsPage(pageLastSeq, done, results);
         }
         finally
@@ -1232,6 +1257,80 @@ public sealed partial class JobStore : IAsyncDisposable
         cmd.Parameters.AddWithValue("$resJson", (object?)resultJson ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$now", nowIso);
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task<bool> HasTaggingItemNoLockAsync(string jobId, CancellationToken ct)
+    {
+        await using var cmd = _connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT COUNT(*)
+            FROM job_items
+            WHERE job_id = $jobId AND state = $tagging;
+            """;
+        cmd.Parameters.AddWithValue("$jobId", jobId);
+        cmd.Parameters.AddWithValue("$tagging", ItemStates.Tagging);
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false)) > 0;
+    }
+
+    private async Task<int> CountItemsInTxAsync(
+        SqliteTransaction tx,
+        string jobId,
+        IReadOnlyList<string> states,
+        CancellationToken ct)
+    {
+        await using var cmd = _connection.CreateCommand();
+        cmd.Transaction = tx;
+        var placeholders = new string[states.Count];
+        for (var i = 0; i < states.Count; i++)
+        {
+            placeholders[i] = "$cst" + i;
+            cmd.Parameters.AddWithValue(placeholders[i], states[i]);
+        }
+
+        cmd.CommandText = $"""
+            SELECT COUNT(*) FROM job_items
+            WHERE job_id = $jobId AND state IN ({string.Join(", ", placeholders)});
+            """;
+        cmd.Parameters.AddWithValue("$jobId", jobId);
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false));
+    }
+
+    private async Task<List<string>> SelectSpoolPathsInTxAsync(
+        SqliteTransaction tx,
+        string jobId,
+        IReadOnlyList<string> states,
+        CancellationToken ct)
+    {
+        var paths = new List<string>();
+        await using var cmd = _connection.CreateCommand();
+        cmd.Transaction = tx;
+        var placeholders = new string[states.Count];
+        for (var i = 0; i < states.Count; i++)
+        {
+            placeholders[i] = "$spt" + i;
+            cmd.Parameters.AddWithValue(placeholders[i], states[i]);
+        }
+
+        cmd.CommandText = $"""
+            SELECT spool_path FROM job_items
+            WHERE job_id = $jobId AND spool_path IS NOT NULL AND state IN ({string.Join(", ", placeholders)})
+            ORDER BY item_key;
+            """;
+        cmd.Parameters.AddWithValue("$jobId", jobId);
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            if (!reader.IsDBNull(0))
+            {
+                var path = reader.GetString(0);
+                if (!string.IsNullOrWhiteSpace(path))
+                {
+                    paths.Add(path);
+                }
+            }
+        }
+
+        return paths;
     }
 
     private async Task<List<string>> SelectItemKeysInTxAsync(
