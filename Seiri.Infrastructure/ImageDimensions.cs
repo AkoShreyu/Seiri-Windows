@@ -139,15 +139,15 @@ public static class ImageDimensions
 
     private static (int, int)? ReadWebp(ReadOnlySpan<byte> header, FileStream stream)
     {
+        int w;
+        int h;
         var tag = System.Text.Encoding.ASCII.GetString(header.Slice(12, 4));
         if (tag == "VP8X" && header.Length >= 30)
         {
-            var w = 1 + header[24] + (header[25] << 8) + (header[26] << 16);
-            var h = 1 + header[27] + (header[28] << 8) + (header[29] << 16);
-            return (w, h);
+            w = 1 + header[24] + (header[25] << 8) + (header[26] << 16);
+            h = 1 + header[27] + (header[28] << 8) + (header[29] << 16);
         }
-
-        if (tag == "VP8 " && header.Length >= 30)
+        else if (tag == "VP8 " && header.Length >= 30)
         {
             stream.Position = 26;
             Span<byte> buf = stackalloc byte[4];
@@ -156,12 +156,22 @@ public static class ImageDimensions
                 return null;
             }
 
-            var w = buf[0] | ((buf[1] & 0x3F) << 8);
-            var h = buf[2] | ((buf[3] & 0x3F) << 8);
-            return (w, h);
+            w = buf[0] | ((buf[1] & 0x3F) << 8);
+            h = buf[2] | ((buf[3] & 0x3F) << 8);
+        }
+        else
+        {
+            return null;
         }
 
-        return null;
+        // Taggers rotate orientation 5–8. Report that display size, including a WebP payload named .jpg.
+        stream.Position = 0;
+        if (ExifOrientation.SwapsAxes(ExifOrientation.TryRead(stream)))
+        {
+            return (h, w);
+        }
+
+        return (w, h);
     }
 
     private static int ReadBe32(ReadOnlySpan<byte> data, int offset) =>

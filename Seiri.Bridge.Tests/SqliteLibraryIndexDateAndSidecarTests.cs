@@ -91,6 +91,34 @@ public class SqliteLibraryIndexDateAndSidecarTests : IDisposable
         Assert.Equal((2, 4), size);
     }
 
+    [Fact]
+    public void Webp_orientation_5_through_8_swaps_canvas_axes()
+    {
+        var vp8x = Path.Combine(_root, "turned.webp");
+        File.WriteAllBytes(vp8x, WebpVp8X(8, 4, 6));
+        Assert.Equal((4, 8), ImageDimensions.TryRead(vp8x));
+
+        var namedJpg = Path.Combine(_root, "actually.jpg");
+        File.WriteAllBytes(namedJpg, WebpVp8X(8, 4, 8));
+        Assert.Equal((4, 8), ImageDimensions.TryRead(namedJpg));
+
+        var upright = Path.Combine(_root, "upright.webp");
+        File.WriteAllBytes(upright, WebpVp8X(8, 4, 1));
+        Assert.Equal((8, 4), ImageDimensions.TryRead(upright));
+
+        var flipped = Path.Combine(_root, "flipped.webp");
+        File.WriteAllBytes(flipped, WebpVp8X(8, 4, 3));
+        Assert.Equal((8, 4), ImageDimensions.TryRead(flipped));
+
+        var lossy = Path.Combine(_root, "lossy.webp");
+        File.WriteAllBytes(lossy, WebpVp8(8, 4, 5));
+        Assert.Equal((4, 8), ImageDimensions.TryRead(lossy));
+
+        var plain = Path.Combine(_root, "plain.webp");
+        File.WriteAllBytes(plain, WebpVp8(8, 4, null));
+        Assert.Equal((8, 4), ImageDimensions.TryRead(plain));
+    }
+
     private MediaItem Item(string rel, DateTimeOffset modified) => new()
     {
         LibraryRoot = _root,
@@ -138,5 +166,98 @@ public class SqliteLibraryIndexDateAndSidecarTests : IDisposable
         app[3] = (byte)len;
         payload.CopyTo(app, 4);
         return [0xFF, 0xD8, .. app, .. sof, 0xFF, 0xD9];
+    }
+
+    private static byte[] WebpVp8X(int width, int height, ushort orientation)
+    {
+        var w = width - 1;
+        var h = height - 1;
+        var vp8x = new byte[]
+        {
+            (byte)'V', (byte)'P', (byte)'8', (byte)'X',
+            10, 0, 0, 0,
+            0x08, 0, 0, 0,
+            (byte)w, (byte)(w >> 8), (byte)(w >> 16),
+            (byte)h, (byte)(h >> 8), (byte)(h >> 16)
+        };
+        var exif = ExifChunk(orientation);
+        var chunks = new byte[vp8x.Length + exif.Length];
+        vp8x.CopyTo(chunks, 0);
+        exif.CopyTo(chunks, vp8x.Length);
+        return RiffWebp(chunks);
+    }
+
+    private static byte[] WebpVp8(int width, int height, ushort? orientation)
+    {
+        var frame = new byte[10];
+        frame[6] = (byte)width;
+        frame[7] = (byte)((width >> 8) & 0x3F);
+        frame[8] = (byte)height;
+        frame[9] = (byte)((height >> 8) & 0x3F);
+        var header = new byte[]
+        {
+            (byte)'V', (byte)'P', (byte)'8', (byte)' ',
+            10, 0, 0, 0
+        };
+        var exif = orientation is ushort value ? ExifChunk(value) : [];
+        var chunks = new byte[header.Length + frame.Length + exif.Length];
+        header.CopyTo(chunks, 0);
+        frame.CopyTo(chunks, header.Length);
+        exif.CopyTo(chunks, header.Length + frame.Length);
+        return RiffWebp(chunks);
+    }
+
+    private static byte[] ExifChunk(ushort orientation)
+    {
+        var tiff = new byte[26];
+        tiff[0] = (byte)'I';
+        tiff[1] = (byte)'I';
+        tiff[2] = 0x2A;
+        tiff[4] = 8;
+        tiff[8] = 1;
+        tiff[10] = 0x12;
+        tiff[11] = 0x01;
+        tiff[12] = 3;
+        tiff[14] = 1;
+        tiff[18] = (byte)orientation;
+        tiff[19] = (byte)(orientation >> 8);
+        var payload = new byte[6 + tiff.Length];
+        payload[0] = (byte)'E';
+        payload[1] = (byte)'x';
+        payload[2] = (byte)'i';
+        payload[3] = (byte)'f';
+        tiff.CopyTo(payload, 6);
+
+        var chunk = new byte[8 + payload.Length];
+        chunk[0] = (byte)'E';
+        chunk[1] = (byte)'X';
+        chunk[2] = (byte)'I';
+        chunk[3] = (byte)'F';
+        chunk[4] = (byte)payload.Length;
+        chunk[5] = (byte)(payload.Length >> 8);
+        chunk[6] = (byte)(payload.Length >> 16);
+        chunk[7] = (byte)(payload.Length >> 24);
+        payload.CopyTo(chunk, 8);
+        return chunk;
+    }
+
+    private static byte[] RiffWebp(byte[] chunks)
+    {
+        var size = 4 + chunks.Length;
+        var file = new byte[8 + size];
+        file[0] = (byte)'R';
+        file[1] = (byte)'I';
+        file[2] = (byte)'F';
+        file[3] = (byte)'F';
+        file[4] = (byte)size;
+        file[5] = (byte)(size >> 8);
+        file[6] = (byte)(size >> 16);
+        file[7] = (byte)(size >> 24);
+        file[8] = (byte)'W';
+        file[9] = (byte)'E';
+        file[10] = (byte)'B';
+        file[11] = (byte)'P';
+        chunks.CopyTo(file, 12);
+        return file;
     }
 }
