@@ -8,9 +8,12 @@ namespace Seiri.Tagging;
 
 public sealed class TaggerWorkerCrashException : Exception
 {
-    public TaggerWorkerCrashException(string message) : base(message)
+    public TaggerWorkerCrashException(string message, bool restartLimitExceeded = false) : base(message)
     {
+        RestartLimitExceeded = restartLimitExceeded;
     }
+
+    public bool RestartLimitExceeded { get; }
 }
 
 public sealed class TaggerFailException : Exception

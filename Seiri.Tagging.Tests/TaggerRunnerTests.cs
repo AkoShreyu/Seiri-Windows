@@ -264,6 +264,52 @@ public class TaggerRunnerTests : IDisposable
         Assert.False(session.IsRunning);
     }
 
+    [Fact(Timeout = 60000)]
+    public async Task TaggerSession_caps_restarts_per_job_across_items()
+    {
+        await using var session = new TaggerSession();
+        var hello = CreateHello();
+        var normal = 0;
+        var limited = 0;
+
+        for (var i = 1; i <= TaggerWorkerClient.MaxRestartsPerJob + 3; i++)
+        {
+            try
+            {
+                await session.EnsureStartedAsync(hello, FakeWorkerPath(), jobId: "job-1");
+                await session.TagAsync($@"C:\fake\crash-always-{i}.png", i.ToString());
+                Assert.Fail($"crash-always-{i} should not succeed");
+            }
+            catch (TaggerWorkerCrashException ex)
+            {
+                if (ex.RestartLimitExceeded)
+                {
+                    limited++;
+                }
+                else
+                {
+                    normal++;
+                }
+            }
+        }
+
+        Assert.Equal(TaggerWorkerClient.MaxRestartsPerJob, normal);
+        Assert.Equal(3, limited);
+        Assert.False(session.IsRunning);
+
+        var pid = session.ProcessId;
+        var again = await Assert.ThrowsAsync<TaggerWorkerCrashException>(() =>
+            session.EnsureStartedAsync(hello, FakeWorkerPath(), jobId: "job-1"));
+        Assert.True(again.RestartLimitExceeded);
+        Assert.Equal(pid, session.ProcessId);
+
+        await session.EnsureStartedAsync(hello, FakeWorkerPath(), jobId: "job-2");
+        Assert.True(session.IsRunning);
+        var secondJob = await Assert.ThrowsAsync<TaggerWorkerCrashException>(() =>
+            session.TagAsync(@"C:\fake\crash-always-next.png", "next"));
+        Assert.False(secondJob.RestartLimitExceeded);
+    }
+
     private sealed class SyncProgress<T>(Action<T> handler) : IProgress<T>
     {
         public void Report(T value) => handler(value);

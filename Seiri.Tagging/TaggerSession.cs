@@ -5,7 +5,8 @@ namespace Seiri.Tagging;
 
 /// <summary>
 /// Long-lived tagger worker session for queue consumers (such as Seiri.Bridge).
-/// Keeps the worker warm across multiple items/jobs and restarts once on crash or retryable failure.
+/// Keeps the worker warm across items. Each crash or retryable failure counts toward
+/// <see cref="TaggerWorkerClient.MaxRestartsPerJob"/> for the current job id.
 /// </summary>
 public sealed class TaggerSession : IAsyncDisposable
 {
@@ -13,6 +14,7 @@ public sealed class TaggerSession : IAsyncDisposable
     private readonly SemaphoreSlim _gate = new(1, 1);
     private TaggerHello? _hello;
     private string? _workerExePath;
+    private string? _restartJobId;
     private int _consecutiveRestarts;
     private bool _disposed;
 
@@ -28,7 +30,8 @@ public sealed class TaggerSession : IAsyncDisposable
     public async Task EnsureStartedAsync(
         TaggerHello hello,
         string? workerExePath = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? jobId = null)
     {
         ArgumentNullException.ThrowIfNull(hello);
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -40,17 +43,34 @@ public sealed class TaggerSession : IAsyncDisposable
                 ? TaggerWorkerClient.ResolveExePath()
                 : workerExePath;
 
-            if (_client.IsRunning
-                && _hello is not null
+            if (!string.Equals(_restartJobId, jobId, StringComparison.Ordinal))
+            {
+                _restartJobId = jobId;
+                _consecutiveRestarts = 0;
+            }
+
+            var sameConfig = _hello is not null
                 && string.Equals(_workerExePath, exe, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(TaggerProtocol.Write(_hello), TaggerProtocol.Write(hello), StringComparison.Ordinal))
+                && string.Equals(TaggerProtocol.Write(_hello), TaggerProtocol.Write(hello), StringComparison.Ordinal);
+            if (!sameConfig)
+            {
+                _consecutiveRestarts = 0;
+            }
+
+            if (_consecutiveRestarts > TaggerWorkerClient.MaxRestartsPerJob)
+            {
+                throw new TaggerWorkerCrashException(
+                    "Tagger worker crashed repeatedly.",
+                    restartLimitExceeded: true);
+            }
+
+            if (_client.IsRunning && sameConfig)
             {
                 return;
             }
 
             _hello = hello;
             _workerExePath = exe;
-            _consecutiveRestarts = 0;
             await _client.StartAsync(hello, exe, cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -80,6 +100,13 @@ public sealed class TaggerSession : IAsyncDisposable
             {
                 try
                 {
+                    if (_consecutiveRestarts > TaggerWorkerClient.MaxRestartsPerJob)
+                    {
+                        throw new TaggerWorkerCrashException(
+                            "Tagger worker crashed repeatedly.",
+                            restartLimitExceeded: true);
+                    }
+
                     if (!_client.IsRunning)
                     {
                         await _client.StartAsync(
@@ -89,10 +116,13 @@ public sealed class TaggerSession : IAsyncDisposable
                     }
 
                     var ok = await _client.TagAsync(path, id, onDecoded, cancellationToken).ConfigureAwait(false);
-                    _consecutiveRestarts = 0;
                     return ok;
                 }
                 catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (TaggerWorkerCrashException ex) when (ex.RestartLimitExceeded)
                 {
                     throw;
                 }
@@ -116,7 +146,9 @@ public sealed class TaggerSession : IAsyncDisposable
                 _consecutiveRestarts++;
                 if (_consecutiveRestarts > TaggerWorkerClient.MaxRestartsPerJob)
                 {
-                    throw new TaggerWorkerCrashException("Tagger worker crashed repeatedly.");
+                    throw new TaggerWorkerCrashException(
+                        "Tagger worker crashed repeatedly.",
+                        restartLimitExceeded: true);
                 }
 
                 await _client.RestartAsync(cancellationToken).ConfigureAwait(false);

@@ -500,4 +500,55 @@ public class JobEngineTests : IDisposable
         cmd.Parameters.AddWithValue("$id", jobId);
         return await cmd.ExecuteScalarAsync() as string;
     }
+
+    [Fact(Timeout = 120000)]
+    public async Task Engine_stops_job_after_worker_restart_cap_and_writes_result_rows()
+    {
+        var home = SetupHomeWithInstalledModel();
+        var bridgeStore = new BridgeSettingsStore(home);
+        var appReader = new BridgeAppSettingsReader(home);
+        var settings = bridgeStore.Load();
+        settings.PauseOnFullscreen = false;
+        bridgeStore.Save(settings);
+        var spool = new SpoolManager(home.ResolveSpoolDirectory(settings));
+        var jobStore = new JobStore(home.BridgeDbPath);
+        var host = new BridgeTaggerHost(home, bridgeStore, appReader, FakeWorkerPath());
+
+        await using var engine = new JobEngine(home, bridgeStore, jobStore, spool, host);
+        await engine.StartAsync();
+
+        var srcDir = Path.Combine(_tempDir, "crash-src");
+        var count = TaggerWorkerClient.MaxRestartsPerJob + 2;
+        var inputs = new List<JobItemInput>();
+        for (var i = 1; i <= count; i++)
+        {
+            var path = CreateTestImage(srcDir, $"crash-always-{i}.png", $"crash-always-{i}");
+            inputs.Add(new JobItemInput(Sha256Hex(path), "png", $"crash-always-{i}.png", 10, 10, 448, 336, path));
+        }
+
+        var create = await engine.CreateJobAsync(
+            "dev-1",
+            Guid.NewGuid().ToString("D"),
+            new JobSourceSpec("Pictures/Test", "Test"),
+            new JobOptionsSpec("android", false, "merge"),
+            inputs);
+
+        var status = await engine.WaitForJobAsync(create.JobId);
+        Assert.Equal(JobStates.CompletedWithErrors, status.State);
+        Assert.Equal(count, status.Counts.Total);
+        Assert.Equal(0, status.Counts.Tagged);
+        Assert.Equal(count, status.Counts.Failed);
+        Assert.Equal(count, status.LastSeq);
+
+        var page = await engine.GetResultsAsync(create.JobId, 0, 500);
+        Assert.NotNull(page);
+        Assert.True(page.Done);
+        Assert.Equal(count, page.Results.Count);
+        Assert.All(page.Results, r => Assert.Equal("worker_crashed", r.Error));
+        Assert.Equal(2, page.Results.Count(r =>
+            r.Message != null && r.Message.Contains("crashed repeatedly", StringComparison.OrdinalIgnoreCase)));
+        Assert.All(
+            page.Results.Where(r => r.Message != null && r.Message.Contains("crashed repeatedly", StringComparison.OrdinalIgnoreCase)),
+            r => Assert.False(r.Retryable));
+    }
 }

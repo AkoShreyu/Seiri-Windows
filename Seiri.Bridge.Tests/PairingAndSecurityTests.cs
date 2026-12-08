@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Net;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
 namespace Seiri.Bridge.Tests;
@@ -42,6 +43,72 @@ public class PairingAndSecurityTests : IDisposable
 
         using var store2 = CertStore.LoadOrCreate(home);
         Assert.Equal(hex1, store2.SpkiSha256Hex);
+    }
+
+    [Fact]
+    public void CertStore_load_failure_keeps_files_and_refuses_to_create_a_new_key()
+    {
+        var home = new HomeResolver(Path.Combine(_tempDir, "corrupt-cert"));
+        home.EnsureCreated();
+
+        byte[] keyBytes;
+        using (var created = CertStore.LoadOrCreate(home))
+        {
+            keyBytes = File.ReadAllBytes(created.KeyProtectPath);
+        }
+
+        var garbage = new byte[] { 1, 2, 3, 4, 5 };
+        File.WriteAllBytes(home.CertPath, garbage);
+
+        var ex = Assert.Throws<InvalidOperationException>(() => CertStore.LoadOrCreate(home));
+        Assert.Contains("were kept", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(garbage, File.ReadAllBytes(home.CertPath));
+        Assert.Equal(keyBytes, File.ReadAllBytes(Path.Combine(home.BridgeDirectory, "cert.key.dpapi")));
+
+        File.Delete(Path.Combine(home.BridgeDirectory, "cert.key.dpapi"));
+        var missingKey = Assert.Throws<InvalidOperationException>(() => CertStore.LoadOrCreate(home));
+        Assert.Contains("were kept", missingKey.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(garbage, File.ReadAllBytes(home.CertPath));
+        Assert.False(File.Exists(Path.Combine(home.BridgeDirectory, "cert.key.dpapi")));
+    }
+
+    [Fact]
+    public void CertStore_renews_expiring_certificate_with_the_same_key()
+    {
+        var home = new HomeResolver(Path.Combine(_tempDir, "renew-cert"));
+        home.EnsureCreated();
+
+        string hex;
+        byte[] keyBytes;
+        byte[] shortPfx;
+        using (var created = CertStore.LoadOrCreate(home))
+        {
+            hex = created.SpkiSha256Hex;
+            keyBytes = File.ReadAllBytes(created.KeyProtectPath);
+            var password = Encoding.UTF8.GetString(
+                ProtectedData.Unprotect(keyBytes, null, DataProtectionScope.CurrentUser));
+            using var key = created.Certificate.GetECDsaPrivateKey();
+            Assert.NotNull(key);
+            var now = DateTimeOffset.UtcNow;
+            using var shortLived = new CertificateRequest("CN=Seiri Bridge", key, HashAlgorithmName.SHA256)
+                .CreateSelfSigned(now.AddMinutes(-5), now.AddDays(1));
+            if (shortLived.HasPrivateKey)
+            {
+                shortPfx = shortLived.Export(X509ContentType.Pfx, password);
+            }
+            else
+            {
+                using var withKey = shortLived.CopyWithPrivateKey(key);
+                shortPfx = withKey.Export(X509ContentType.Pfx, password);
+            }
+        }
+
+        File.WriteAllBytes(home.CertPath, shortPfx);
+
+        using var renewed = CertStore.LoadOrCreate(home);
+        Assert.Equal(hex, renewed.SpkiSha256Hex);
+        Assert.True(renewed.Certificate.NotAfter > DateTime.Now.AddYears(5));
+        Assert.Equal(keyBytes, File.ReadAllBytes(renewed.KeyProtectPath));
     }
 
     [Fact]

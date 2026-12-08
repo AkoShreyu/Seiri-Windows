@@ -693,6 +693,92 @@ public sealed partial class JobStore : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Fails every still-queued or in-progress item on a job with a result row.
+    /// The item currently being completed must already have been written.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> FailRemainingWorkItemsAsync(
+        string jobId,
+        string errorCode,
+        string message,
+        bool retryable,
+        CancellationToken ct = default)
+    {
+        await _mutex.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var pending = new List<(string Key, string? Spool)>();
+            await using (var sel = _connection.CreateCommand())
+            {
+                sel.CommandText = """
+                    SELECT item_key, spool_path
+                    FROM job_items
+                    WHERE job_id = $jobId AND state IN ($queued, $tagging);
+                    """;
+                sel.Parameters.AddWithValue("$jobId", jobId);
+                sel.Parameters.AddWithValue("$queued", ItemStates.Queued);
+                sel.Parameters.AddWithValue("$tagging", ItemStates.Tagging);
+                await using var reader = await sel.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    pending.Add((reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1)));
+                }
+            }
+
+            if (pending.Count == 0)
+            {
+                return [];
+            }
+
+            var nowIso = DateTimeOffset.UtcNow.ToString("O");
+            var spools = new List<string>();
+            await using var tx = (SqliteTransaction)await _connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+            foreach (var (key, spool) in pending)
+            {
+                var seq = await AllocateSeqInTxAsync(tx, jobId, nowIso, ct).ConfigureAwait(false);
+                var resultDto = new BridgeItemResult
+                {
+                    Seq = seq,
+                    ItemKey = key,
+                    Status = ItemStates.Failed,
+                    Error = errorCode,
+                    Message = message,
+                    Retryable = retryable
+                };
+
+                await using var upd = _connection.CreateCommand();
+                upd.Transaction = tx;
+                upd.CommandText = """
+                    UPDATE job_items
+                    SET state = $state, error = $err, error_message = $msg, seq = $seq, result_json = $json, updated_at = $now
+                    WHERE job_id = $jobId AND item_key = $key;
+                    """;
+                upd.Parameters.AddWithValue("$state", ItemStates.Failed);
+                upd.Parameters.AddWithValue("$err", errorCode);
+                upd.Parameters.AddWithValue("$msg", message);
+                upd.Parameters.AddWithValue("$seq", seq);
+                upd.Parameters.AddWithValue("$json", JsonSerializer.Serialize(resultDto, JsonOptions));
+                upd.Parameters.AddWithValue("$now", nowIso);
+                upd.Parameters.AddWithValue("$jobId", jobId);
+                upd.Parameters.AddWithValue("$key", key);
+                await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+                if (!string.IsNullOrWhiteSpace(spool))
+                {
+                    spools.Add(spool);
+                }
+            }
+
+            await RefreshJobStateInTxAsync(tx, jobId, nowIso, ct).ConfigureAwait(false);
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return spools;
+        }
+        finally
+        {
+            _mutex.Release();
+        }
+    }
+
     public async Task FailJobAsync(string jobId, string errorCode, string message, CancellationToken ct = default)
     {
         await _mutex.WaitAsync(ct).ConfigureAwait(false);

@@ -252,7 +252,7 @@ public sealed class JobEngine : IAsyncDisposable
                 return;
             }
 
-            var ok = await _taggerHost.TagAsync(config, item.SpoolPath, item.ItemKey, ct).ConfigureAwait(false);
+            var ok = await _taggerHost.TagAsync(config, item.SpoolPath, item.ItemKey, ct, item.JobId).ConfigureAwait(false);
             await _store.CompleteItemTaggedAsync(item, ok, config.ModelSig, config.AppSettings, ct).ConfigureAwait(false);
             deleteSpool = true;
             ItemTagged?.Invoke(item);
@@ -274,6 +274,22 @@ public sealed class JobEngine : IAsyncDisposable
                 ? "decode_failed"
                 : "worker_crashed";
             await _store.CompleteItemFailedAsync(item, code, ex.Message, ex.Retryable, ct).ConfigureAwait(false);
+            deleteSpool = true;
+        }
+        catch (TaggerWorkerCrashException ex) when (ex.RestartLimitExceeded)
+        {
+            await _store.CompleteItemFailedAsync(item, "worker_crashed", ex.Message, retryable: false, ct).ConfigureAwait(false);
+            var spools = await _store.FailRemainingWorkItemsAsync(
+                item.JobId,
+                "worker_crashed",
+                ex.Message,
+                retryable: false,
+                ct).ConfigureAwait(false);
+            foreach (var spool in spools)
+            {
+                _spool.DeleteSpoolFile(spool);
+            }
+
             deleteSpool = true;
         }
         catch (TaggerWorkerCrashException ex)
