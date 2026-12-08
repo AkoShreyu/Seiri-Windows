@@ -41,6 +41,14 @@ public sealed class CertStore : IDisposable
 
         if (!File.Exists(certPath))
         {
+            if (File.Exists(keyPath))
+            {
+                AppLog.Write(
+                    $"Bridge certificate '{certPath}' is missing while '{keyPath}' still exists. Refusing to mint a new key.");
+                throw new InvalidOperationException(
+                    $"Bridge certificate at '{certPath}' is missing but the DPAPI key file exists. The existing certificate files were kept. Paired phones were not re-paired. Restore '{certPath}' and restart Seiri Bridge.");
+            }
+
             return CreateNew(home, certPath, keyPath);
         }
 

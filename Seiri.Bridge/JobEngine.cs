@@ -161,6 +161,7 @@ public sealed class JobEngine : IAsyncDisposable
             _spool.DeleteJobFolder(jobId);
         }
 
+        await _taggerHost.ClearJobRestartsAsync(jobId).ConfigureAwait(false);
         StateChanged?.Invoke();
     }
 
@@ -168,6 +169,11 @@ public sealed class JobEngine : IAsyncDisposable
     {
         var deleted = await _store.DeleteJobAsync(jobId, ct).ConfigureAwait(false);
         _spool.DeleteJobFolder(jobId);
+        if (deleted)
+        {
+            await _taggerHost.ClearJobRestartsAsync(jobId).ConfigureAwait(false);
+        }
+
         return deleted;
     }
 
@@ -327,6 +333,7 @@ public sealed class JobEngine : IAsyncDisposable
             var status = await _store.GetJobStatusAsync(item.JobId, ct: CancellationToken.None).ConfigureAwait(false);
             if (status is not null && JobStates.IsTerminal(status.State))
             {
+                await _taggerHost.ClearJobRestartsAsync(item.JobId).ConfigureAwait(false);
                 JobFinished?.Invoke(status);
             }
 

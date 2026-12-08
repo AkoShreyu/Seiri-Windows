@@ -41,6 +41,7 @@ internal static class Program
 
                 if (hello.Provider.Equals("FatalOnHello", StringComparison.OrdinalIgnoreCase))
                 {
+                    File.AppendAllText(Path.Combine(appHome, "fatal-hello-starts.log"), "1\n");
                     await stdout.WriteLineAsync(TaggerProtocol.Write(new TaggerFatal { Message = "Simulated hello failure" }));
                     return 2;
                 }

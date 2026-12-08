@@ -73,6 +73,27 @@ public class PairingAndSecurityTests : IDisposable
     }
 
     [Fact]
+    public void CertStore_missing_pfx_with_existing_dpapi_key_does_not_mint_a_new_key()
+    {
+        var home = new HomeResolver(Path.Combine(_tempDir, "missing-pfx"));
+        home.EnsureCreated();
+
+        byte[] keyBytes;
+        using (var created = CertStore.LoadOrCreate(home))
+        {
+            keyBytes = File.ReadAllBytes(created.KeyProtectPath);
+        }
+
+        File.Delete(home.CertPath);
+        Assert.False(File.Exists(home.CertPath));
+
+        var ex = Assert.Throws<InvalidOperationException>(() => CertStore.LoadOrCreate(home));
+        Assert.Contains("were kept", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.False(File.Exists(home.CertPath));
+        Assert.Equal(keyBytes, File.ReadAllBytes(Path.Combine(home.BridgeDirectory, "cert.key.dpapi")));
+    }
+
+    [Fact]
     public void CertStore_renews_expiring_certificate_with_the_same_key()
     {
         var home = new HomeResolver(Path.Combine(_tempDir, "renew-cert"));

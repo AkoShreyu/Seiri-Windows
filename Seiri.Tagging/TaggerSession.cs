@@ -5,17 +5,20 @@ namespace Seiri.Tagging;
 
 /// <summary>
 /// Long-lived tagger worker session for queue consumers (such as Seiri.Bridge).
-/// Keeps the worker warm across items. Each crash or retryable failure counts toward
-/// <see cref="TaggerWorkerClient.MaxRestartsPerJob"/> for the current job id.
+/// Keeps the worker warm across items. Crashes, retryable failures, and failed starts
+/// each count toward <see cref="TaggerWorkerClient.MaxRestartsPerJob"/> for that job id.
+/// A job's count survives a clean stop and other jobs. It is dropped when
+/// <see cref="ClearJobRestartsAsync"/> runs, or when the hello or worker executable changes.
 /// </summary>
 public sealed class TaggerSession : IAsyncDisposable
 {
     private readonly TaggerWorkerClient _client;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly Dictionary<string, int> _restartsByJob = new(StringComparer.Ordinal);
     private TaggerHello? _hello;
     private string? _workerExePath;
-    private string? _restartJobId;
-    private int _consecutiveRestarts;
+    private string _activeJobKey = "";
+    private bool _ready;
     private bool _disposed;
 
     public TaggerSession(TimeSpan? tagTimeout = null)
@@ -42,36 +45,46 @@ public sealed class TaggerSession : IAsyncDisposable
             var exe = string.IsNullOrWhiteSpace(workerExePath)
                 ? TaggerWorkerClient.ResolveExePath()
                 : workerExePath;
-
-            if (!string.Equals(_restartJobId, jobId, StringComparison.Ordinal))
-            {
-                _restartJobId = jobId;
-                _consecutiveRestarts = 0;
-            }
-
-            var sameConfig = _hello is not null
-                && string.Equals(_workerExePath, exe, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(TaggerProtocol.Write(_hello), TaggerProtocol.Write(hello), StringComparison.Ordinal);
+            var jobKey = jobId ?? "";
+            var sameConfig = IsSameConfig(hello, exe);
             if (!sameConfig)
             {
-                _consecutiveRestarts = 0;
+                _restartsByJob.Clear();
             }
 
-            if (_consecutiveRestarts > TaggerWorkerClient.MaxRestartsPerJob)
+            _activeJobKey = jobKey;
+            if (RestartCount(jobKey) > TaggerWorkerClient.MaxRestartsPerJob)
             {
                 throw new TaggerWorkerCrashException(
                     "Tagger worker crashed repeatedly.",
                     restartLimitExceeded: true);
             }
 
-            if (_client.IsRunning && sameConfig)
+            if (_ready && _client.IsRunning && sameConfig)
             {
                 return;
             }
 
             _hello = hello;
             _workerExePath = exe;
-            await _client.StartAsync(hello, exe, cancellationToken).ConfigureAwait(false);
+            _ready = false;
+            try
+            {
+                await _client.StartAsync(hello, exe, cancellationToken).ConfigureAwait(false);
+                _ready = true;
+            }
+            catch (Exception ex) when (IsCountedStartFailure(ex, cancellationToken))
+            {
+                await StopFailedStartAsync().ConfigureAwait(false);
+                if (IncrementRestarts(jobKey) > TaggerWorkerClient.MaxRestartsPerJob)
+                {
+                    throw new TaggerWorkerCrashException(
+                        "Tagger worker crashed repeatedly.",
+                        restartLimitExceeded: true);
+                }
+
+                throw;
+            }
         }
         finally
         {
@@ -100,19 +113,21 @@ public sealed class TaggerSession : IAsyncDisposable
             {
                 try
                 {
-                    if (_consecutiveRestarts > TaggerWorkerClient.MaxRestartsPerJob)
+                    if (RestartCount(_activeJobKey) > TaggerWorkerClient.MaxRestartsPerJob)
                     {
                         throw new TaggerWorkerCrashException(
                             "Tagger worker crashed repeatedly.",
                             restartLimitExceeded: true);
                     }
 
-                    if (!_client.IsRunning)
+                    if (!_client.IsRunning || !_ready)
                     {
+                        _ready = false;
                         await _client.StartAsync(
                             _hello,
                             _workerExePath ?? TaggerWorkerClient.ResolveExePath(),
                             cancellationToken).ConfigureAwait(false);
+                        _ready = true;
                     }
 
                     var ok = await _client.TagAsync(path, id, onDecoded, cancellationToken).ConfigureAwait(false);
@@ -143,15 +158,16 @@ public sealed class TaggerSession : IAsyncDisposable
                     }
                 }
 
-                _consecutiveRestarts++;
-                if (_consecutiveRestarts > TaggerWorkerClient.MaxRestartsPerJob)
+                if (IncrementRestarts(_activeJobKey) > TaggerWorkerClient.MaxRestartsPerJob)
                 {
                     throw new TaggerWorkerCrashException(
                         "Tagger worker crashed repeatedly.",
                         restartLimitExceeded: true);
                 }
 
+                _ready = false;
                 await _client.RestartAsync(cancellationToken).ConfigureAwait(false);
+                _ready = true;
                 retried = true;
             }
         }
@@ -172,7 +188,28 @@ public sealed class TaggerSession : IAsyncDisposable
         try
         {
             await _client.StopAsync().ConfigureAwait(false);
-            _consecutiveRestarts = 0;
+            _ready = false;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Drops one job's restart count. Call when that job finishes or is cancelled.
+    /// </summary>
+    public async Task ClearJobRestartsAsync(string? jobId)
+    {
+        if (_disposed || string.IsNullOrEmpty(jobId))
+        {
+            return;
+        }
+
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            _restartsByJob.Remove(jobId);
         }
         finally
         {
@@ -190,5 +227,43 @@ public sealed class TaggerSession : IAsyncDisposable
         _disposed = true;
         await _client.DisposeAsync().ConfigureAwait(false);
         _gate.Dispose();
+    }
+
+    private bool IsSameConfig(TaggerHello hello, string exe) =>
+        _hello is not null
+        && string.Equals(_workerExePath, exe, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(TaggerProtocol.Write(_hello), TaggerProtocol.Write(hello), StringComparison.Ordinal);
+
+    private int RestartCount(string jobKey) =>
+        _restartsByJob.TryGetValue(jobKey, out var count) ? count : 0;
+
+    private int IncrementRestarts(string jobKey)
+    {
+        var count = RestartCount(jobKey) + 1;
+        _restartsByJob[jobKey] = count;
+        return count;
+    }
+
+    private static bool IsCountedStartFailure(Exception ex, CancellationToken cancellationToken)
+    {
+        if (ex is OperationCanceledException)
+        {
+            // Caller cancel is shutdown. A ready timeout cancels only the linked token.
+            return !cancellationToken.IsCancellationRequested;
+        }
+
+        return ex is TaggerWorkerCrashException;
+    }
+
+    private async Task StopFailedStartAsync()
+    {
+        try
+        {
+            await _client.StopAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("session stop after failed start", ex);
+        }
     }
 }

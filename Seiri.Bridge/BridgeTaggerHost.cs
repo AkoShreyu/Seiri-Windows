@@ -123,6 +123,16 @@ public sealed class BridgeTaggerHost : IAsyncDisposable
         }
     }
 
+    public Task ClearJobRestartsAsync(string? jobId)
+    {
+        if (_disposed)
+        {
+            return Task.CompletedTask;
+        }
+
+        return _session.ClearJobRestartsAsync(jobId);
+    }
+
     public async Task YieldLeaseIfNeededAsync(bool queueEmpty)
     {
         if (_disposed)
