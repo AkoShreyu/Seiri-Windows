@@ -55,17 +55,17 @@ public sealed class BackupStore
         var settings = _settingsStore.Load();
         if (!settings.BackupEnabled)
         {
-            return (false, 403, "unauthorized", "Originals backup is disabled on this PC.", string.Empty, settings.BackupMinFreeGb);
+            return (false, 403, "backup_unavailable", "Originals backup is disabled on this PC.", string.Empty, settings.BackupMinFreeGb);
         }
 
         if (!device.AllowBackup)
         {
-            return (false, 403, "unauthorized", "Originals backup is disabled for this device.", string.Empty, settings.BackupMinFreeGb);
+            return (false, 403, "backup_unavailable", "Originals backup is disabled for this device.", string.Empty, settings.BackupMinFreeGb);
         }
 
         if (string.IsNullOrWhiteSpace(settings.BackupRoot))
         {
-            return (false, 403, "unauthorized", "Backup root folder is not configured on this PC.", string.Empty, settings.BackupMinFreeGb);
+            return (false, 403, "backup_unavailable", "Backup root folder is not configured on this PC.", string.Empty, settings.BackupMinFreeGb);
         }
 
         return (true, 200, string.Empty, string.Empty, Path.GetFullPath(settings.BackupRoot), Math.Max(1, settings.BackupMinFreeGb));
@@ -106,7 +106,7 @@ public sealed class BackupStore
         }
 
         var existingEntries = await _store.FindBackupsByHashAsync(normalizedSha, ct).ConfigureAwait(false);
-        var physicalEntry = FindFirstExistingOnDisk(backupRoot, existingEntries);
+        var physicalEntry = FindFirstExistingOnDisk(backupRoot, existingEntries, device.DeviceId);
         if (physicalEntry is null)
         {
             return null;
@@ -132,7 +132,7 @@ public sealed class BackupStore
             ct).ConfigureAwait(false);
 
         var physicalFullPath = ToFullPath(backupRoot, physicalEntry.RelPath);
-        await WriteSidecarIfTagsExistAsync(item.ItemKey, item.ModelSig, physicalFullPath, ct).ConfigureAwait(false);
+        await WriteSidecarIfTagsExistAsync(item.JobId, item.ItemKey, item.ModelSig, physicalFullPath, ct).ConfigureAwait(false);
 
         var partPath = _spool.GetOriginalPartPath(item.JobId, item.ItemKey);
         TryDeleteFile(partPath);
@@ -171,7 +171,7 @@ public sealed class BackupStore
 
         // Dedupe before writing to BackupRoot.
         var existingEntries = await _store.FindBackupsByHashAsync(actualSha, ct).ConfigureAwait(false);
-        var physicalEntry = FindFirstExistingOnDisk(backupRoot, existingEntries);
+        var physicalEntry = FindFirstExistingOnDisk(backupRoot, existingEntries, device.DeviceId);
         if (physicalEntry is not null)
         {
             var (_, aliasRelUnix) = await ResolveTargetPathAsync(
@@ -194,7 +194,7 @@ public sealed class BackupStore
                 ct).ConfigureAwait(false);
 
             var existingFullPath = ToFullPath(backupRoot, physicalEntry.RelPath);
-            await WriteSidecarIfTagsExistAsync(item.ItemKey, item.ModelSig, existingFullPath, ct).ConfigureAwait(false);
+            await WriteSidecarIfTagsExistAsync(item.JobId, item.ItemKey, item.ModelSig, existingFullPath, ct).ConfigureAwait(false);
             TryDeleteFile(partPath);
             return BackupCommitOutcome.Stored(item.OrigBytes, deduplicated: true, physicalEntry.RelPath);
         }
@@ -247,7 +247,7 @@ public sealed class BackupStore
             device.DeviceId,
             ct).ConfigureAwait(false);
 
-        await WriteSidecarIfTagsExistAsync(item.ItemKey, item.ModelSig, destFullPath, ct).ConfigureAwait(false);
+        await WriteSidecarIfTagsExistAsync(item.JobId, item.ItemKey, item.ModelSig, destFullPath, ct).ConfigureAwait(false);
         AppLog.Write($"Backed up original sha={actualSha[..8]} -> {relUnixPath}");
         return BackupCommitOutcome.Stored(item.OrigBytes, deduplicated: false, relUnixPath);
     }
@@ -272,17 +272,18 @@ public sealed class BackupStore
 
         var backupRoot = Path.GetFullPath(settings.BackupRoot);
         var byHash = await _store.FindBackupsByHashAsync(item.OrigSha256, ct).ConfigureAwait(false);
-        var physical = FindFirstExistingOnDisk(backupRoot, byHash);
+        var physical = FindFirstExistingOnDisk(backupRoot, byHash, deviceId);
         if (physical is null)
         {
             return;
         }
 
-        await WriteSidecarIfTagsExistAsync(itemKey, item.ModelSig, ToFullPath(backupRoot, physical.RelPath), ct)
+        await WriteSidecarIfTagsExistAsync(jobId, itemKey, item.ModelSig, ToFullPath(backupRoot, physical.RelPath), ct)
             .ConfigureAwait(false);
     }
 
     private async Task WriteSidecarIfTagsExistAsync(
+        string jobId,
         string itemKey,
         string? modelSig,
         string imageFullPath,
@@ -295,6 +296,10 @@ public sealed class BackupStore
         }
 
         var bridgeSettings = _settingsStore.Load();
+        var storedPolicy = await _store.GetJobPolicyAsync(jobId, ct).ConfigureAwait(false);
+        var policy = string.IsNullOrWhiteSpace(storedPolicy)
+            ? bridgeSettings.RetagPolicy
+            : storedPolicy.Trim();
         var desktopSettings = _appSettingsReader.Read();
         var records = cached.Tags
             .Select(t => new Seiri.Core.Models.TagRecord
@@ -308,7 +313,7 @@ public sealed class BackupStore
             records,
             cached.Rating,
             desktopSettings,
-            bridgeSettings.RetagPolicy);
+            policy);
     }
 
     private async Task<(string FullPath, string RelUnixPath)> ResolveTargetPathAsync(
@@ -375,10 +380,18 @@ public sealed class BackupStore
             fileExists: File.Exists);
     }
 
-    private static BackupIndexEntry? FindFirstExistingOnDisk(string backupRoot, IReadOnlyList<BackupIndexEntry> entries)
+    private static BackupIndexEntry? FindFirstExistingOnDisk(
+        string backupRoot,
+        IReadOnlyList<BackupIndexEntry> entries,
+        string deviceId)
     {
         foreach (var entry in entries)
         {
+            if (!string.Equals(entry.DeviceId, deviceId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
             try
             {
                 var full = ToFullPath(backupRoot, entry.RelPath);

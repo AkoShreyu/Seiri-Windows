@@ -153,6 +153,22 @@ public sealed partial class JobStore
         }
     }
 
+    public async Task<string?> GetJobPolicyAsync(string jobId, CancellationToken ct = default)
+    {
+        await _mutex.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var cmd = _connection.CreateCommand();
+            cmd.CommandText = "SELECT policy FROM jobs WHERE job_id = $jobId;";
+            cmd.Parameters.AddWithValue("$jobId", jobId);
+            return await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+        }
+        finally
+        {
+            _mutex.Release();
+        }
+    }
+
     public async Task<IReadOnlyList<BackupIndexEntry>> FindBackupsByHashAsync(string sha256Original, CancellationToken ct = default)
     {
         await _mutex.WaitAsync(ct).ConfigureAwait(false);

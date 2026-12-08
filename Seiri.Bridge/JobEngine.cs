@@ -221,6 +221,9 @@ public sealed class JobEngine : IAsyncDisposable
 
     private async Task ProcessItemAsync(QueuedWorkItem item, CancellationToken ct)
     {
+        // Delete the spool only after the item is tagged or failed. A shutdown
+        // cancellation leaves the file so startup can requeue the still-tagging item.
+        var deleteSpool = false;
         try
         {
             var config = _taggerHost.ResolveCurrentConfig();
@@ -231,7 +234,7 @@ public sealed class JobEngine : IAsyncDisposable
                     "model_missing",
                     "Download and enable a model in Seiri → Settings → Models.",
                     ct).ConfigureAwait(false);
-                _spool.DeleteSpoolFile(item.SpoolPath);
+                deleteSpool = true;
                 ModelMissing?.Invoke("Download a model in Seiri → Settings → Models.");
                 StateChanged?.Invoke();
                 return;
@@ -245,20 +248,24 @@ public sealed class JobEngine : IAsyncDisposable
                     "Spool image is missing.",
                     retryable: false,
                     ct).ConfigureAwait(false);
+                deleteSpool = true;
                 return;
             }
 
             var ok = await _taggerHost.TagAsync(config, item.SpoolPath, item.ItemKey, ct).ConfigureAwait(false);
             await _store.CompleteItemTaggedAsync(item, ok, config.ModelSig, config.AppSettings, ct).ConfigureAwait(false);
+            deleteSpool = true;
             ItemTagged?.Invoke(item);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (Exception) when (ct.IsCancellationRequested)
         {
+            // Shutdown: leave the item in 'tagging' and keep the spool for restart.
             throw;
         }
         catch (ModelMissingException ex)
         {
             await _store.FailJobAsync(item.JobId, "model_missing", ex.Message, ct).ConfigureAwait(false);
+            deleteSpool = true;
             ModelMissing?.Invoke(ex.Message);
         }
         catch (TaggerFailException ex)
@@ -267,19 +274,26 @@ public sealed class JobEngine : IAsyncDisposable
                 ? "decode_failed"
                 : "worker_crashed";
             await _store.CompleteItemFailedAsync(item, code, ex.Message, ex.Retryable, ct).ConfigureAwait(false);
+            deleteSpool = true;
         }
         catch (TaggerWorkerCrashException ex)
         {
             await _store.CompleteItemFailedAsync(item, "worker_crashed", ex.Message, retryable: true, ct).ConfigureAwait(false);
+            deleteSpool = true;
         }
         catch (Exception ex)
         {
             AppLog.Error($"tag item {item.ItemKey}", ex);
             await _store.CompleteItemFailedAsync(item, "worker_crashed", ex.Message, retryable: false, ct).ConfigureAwait(false);
+            deleteSpool = true;
         }
         finally
         {
-            _spool.DeleteSpoolFile(item.SpoolPath);
+            if (deleteSpool)
+            {
+                _spool.DeleteSpoolFile(item.SpoolPath);
+            }
+
             var status = await _store.GetJobStatusAsync(item.JobId, ct: CancellationToken.None).ConfigureAwait(false);
             if (status is not null && JobStates.IsTerminal(status.State))
             {

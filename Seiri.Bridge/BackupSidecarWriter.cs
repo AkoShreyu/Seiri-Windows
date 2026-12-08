@@ -6,8 +6,9 @@ using Seiri.Infrastructure;
 namespace Seiri.Bridge;
 
 /// <summary>
-/// Writes desktop-profile &lt;stem&gt;.txt sidecars beside backed-up originals via SidecarStore.AtomicWrite,
-/// honouring bridge.json retagPolicy ("merge" appends unique tags preserving file order; "replace" overwrites).
+/// Writes desktop-profile &lt;stem&gt;.txt sidecars beside backed-up originals via SidecarStore.AtomicWrite.
+/// The policy argument is the job's stored policy ("merge" keeps existing tags; "replace" overwrites).
+/// Callers fall back to bridge.json RetagPolicy only when the job has no policy.
 /// </summary>
 public static class BackupSidecarWriter
 {

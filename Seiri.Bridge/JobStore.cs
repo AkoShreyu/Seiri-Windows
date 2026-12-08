@@ -716,22 +716,23 @@ public sealed partial class JobStore : IAsyncDisposable
                 await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
-            await using (var itemCmd = _connection.CreateCommand())
+            var affected = await SelectItemKeysInTxAsync(
+                tx,
+                jobId,
+                [ItemStates.Queued, ItemStates.Tagging],
+                ct).ConfigureAwait(false);
+            foreach (var itemKey in affected)
             {
-                itemCmd.Transaction = tx;
-                itemCmd.CommandText = """
-                    UPDATE job_items
-                    SET state = $failed, error = $err, error_message = $msg, updated_at = $now
-                    WHERE job_id = $jobId AND state IN ($queued, $tagging);
-                    """;
-                itemCmd.Parameters.AddWithValue("$failed", ItemStates.Failed);
-                itemCmd.Parameters.AddWithValue("$err", errorCode);
-                itemCmd.Parameters.AddWithValue("$msg", message);
-                itemCmd.Parameters.AddWithValue("$now", nowIso);
-                itemCmd.Parameters.AddWithValue("$jobId", jobId);
-                itemCmd.Parameters.AddWithValue("$queued", ItemStates.Queued);
-                itemCmd.Parameters.AddWithValue("$tagging", ItemStates.Tagging);
-                await itemCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                await AssignItemResultInTxAsync(
+                    tx,
+                    jobId,
+                    itemKey,
+                    ItemStates.Failed,
+                    errorCode,
+                    message,
+                    retryable: true,
+                    nowIso,
+                    ct).ConfigureAwait(false);
             }
 
             await tx.CommitAsync(ct).ConfigureAwait(false);
@@ -768,21 +769,23 @@ public sealed partial class JobStore : IAsyncDisposable
                 await jobCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
-            await using (var itemCmd = _connection.CreateCommand())
+            var cancelled = await SelectItemKeysInTxAsync(
+                tx,
+                jobId,
+                [ItemStates.Declared, ItemStates.Uploading, ItemStates.Queued],
+                ct).ConfigureAwait(false);
+            foreach (var itemKey in cancelled)
             {
-                itemCmd.Transaction = tx;
-                itemCmd.CommandText = """
-                    UPDATE job_items
-                    SET state = $skipped, error = 'cancelled', updated_at = $now
-                    WHERE job_id = $jobId AND state IN ($declared, $uploading, $queued);
-                    """;
-                itemCmd.Parameters.AddWithValue("$skipped", ItemStates.Skipped);
-                itemCmd.Parameters.AddWithValue("$now", nowIso);
-                itemCmd.Parameters.AddWithValue("$jobId", jobId);
-                itemCmd.Parameters.AddWithValue("$declared", ItemStates.Declared);
-                itemCmd.Parameters.AddWithValue("$uploading", ItemStates.Uploading);
-                itemCmd.Parameters.AddWithValue("$queued", ItemStates.Queued);
-                await itemCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                await AssignItemResultInTxAsync(
+                    tx,
+                    jobId,
+                    itemKey,
+                    ItemStates.Skipped,
+                    "cancelled",
+                    "cancelled",
+                    retryable: null,
+                    nowIso,
+                    ct).ConfigureAwait(false);
             }
 
             await tx.CommitAsync(ct).ConfigureAwait(false);
@@ -1143,6 +1146,77 @@ public sealed partial class JobStore : IAsyncDisposable
         cmd.Parameters.AddWithValue("$resJson", (object?)resultJson ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$now", nowIso);
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task<List<string>> SelectItemKeysInTxAsync(
+        SqliteTransaction tx,
+        string jobId,
+        IReadOnlyList<string> states,
+        CancellationToken ct)
+    {
+        var keys = new List<string>();
+        await using var cmd = _connection.CreateCommand();
+        cmd.Transaction = tx;
+        var placeholders = new string[states.Count];
+        for (var i = 0; i < states.Count; i++)
+        {
+            placeholders[i] = "$st" + i;
+            cmd.Parameters.AddWithValue(placeholders[i], states[i]);
+        }
+
+        cmd.CommandText = $"""
+            SELECT item_key FROM job_items
+            WHERE job_id = $jobId AND state IN ({string.Join(", ", placeholders)})
+            ORDER BY item_key;
+            """;
+        cmd.Parameters.AddWithValue("$jobId", jobId);
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            keys.Add(reader.GetString(0));
+        }
+
+        return keys;
+    }
+
+    private async Task AssignItemResultInTxAsync(
+        SqliteTransaction tx,
+        string jobId,
+        string itemKey,
+        string state,
+        string errorCode,
+        string message,
+        bool? retryable,
+        string nowIso,
+        CancellationToken ct)
+    {
+        var seq = await AllocateSeqInTxAsync(tx, jobId, nowIso, ct).ConfigureAwait(false);
+        var resultDto = new BridgeItemResult
+        {
+            Seq = seq,
+            ItemKey = itemKey,
+            Status = state,
+            Error = errorCode,
+            Message = message,
+            Retryable = retryable
+        };
+
+        await using var upd = _connection.CreateCommand();
+        upd.Transaction = tx;
+        upd.CommandText = """
+            UPDATE job_items
+            SET state = $state, error = $err, error_message = $msg, seq = $seq, result_json = $json, updated_at = $now
+            WHERE job_id = $jobId AND item_key = $key;
+            """;
+        upd.Parameters.AddWithValue("$state", state);
+        upd.Parameters.AddWithValue("$err", errorCode);
+        upd.Parameters.AddWithValue("$msg", message);
+        upd.Parameters.AddWithValue("$seq", seq);
+        upd.Parameters.AddWithValue("$json", JsonSerializer.Serialize(resultDto, JsonOptions));
+        upd.Parameters.AddWithValue("$now", nowIso);
+        upd.Parameters.AddWithValue("$jobId", jobId);
+        upd.Parameters.AddWithValue("$key", itemKey);
+        await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
     private async Task<int> AllocateSeqInTxAsync(SqliteTransaction tx, string jobId, string nowIso, CancellationToken ct)

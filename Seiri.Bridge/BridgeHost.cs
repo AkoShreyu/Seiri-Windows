@@ -192,7 +192,6 @@ public sealed class BridgeHost : IAsyncDisposable
                 return;
             }
 
-            var settings = _settingsStore.Load();
             var resolved = _engine.TaggerHost.ResolveCurrentConfig();
             var pendingJobs = await _store.CountPendingJobsAsync(ctx.RequestAborted).ConfigureAwait(false);
             var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.0";
@@ -233,7 +232,7 @@ public sealed class BridgeHost : IAsyncDisposable
             dto.Queue = new BridgeInfoQueueDto { PendingJobs = pendingJobs };
             dto.Backup = new BridgeInfoBackupDto
             {
-                Allowed = settings.BackupEnabled && auth.Device!.AllowBackup
+                Allowed = _backup.EvaluateGate(auth.Device!).Allowed
             };
         }
 
@@ -693,8 +692,28 @@ public sealed class BridgeHost : IAsyncDisposable
         }
 
         var declaredHeaderSha = ctx.Request.Headers["X-Content-SHA256"].ToString().Trim().ToLowerInvariant();
-        if (requestedOffset == 0 && !string.IsNullOrEmpty(declaredHeaderSha))
+        var partPath = _spool.GetOriginalPartPath(jobId, itemKey);
+        var currentLength = File.Exists(partPath) ? new FileInfo(partPath).Length : 0L;
+        if (requestedOffset != currentLength)
         {
+            await Results.Json(new UploadConflictResponseDto { Offset = currentLength }, BridgeJson.Options, statusCode: 409)
+                .ExecuteAsync(ctx).ConfigureAwait(false);
+            return;
+        }
+
+        // First chunk must declare the original hash. Dedupe only matches this device's files.
+        if (currentLength == 0)
+        {
+            if (!SpoolManager.IsValidItemKey(declaredHeaderSha))
+            {
+                await WriteErrorAsync(
+                    ctx,
+                    400,
+                    "hash_mismatch",
+                    "X-Content-SHA256 is required on the first chunk.").ConfigureAwait(false);
+                return;
+            }
+
             var deduped = await _backup.TryDeduplicateByHeaderAsync(
                 item,
                 device,
@@ -718,16 +737,7 @@ public sealed class BridgeHost : IAsyncDisposable
             }
         }
 
-        var partPath = _spool.GetOriginalPartPath(jobId, itemKey);
         Directory.CreateDirectory(Path.GetDirectoryName(partPath)!);
-
-        var currentLength = File.Exists(partPath) ? new FileInfo(partPath).Length : 0L;
-        if (requestedOffset != currentLength)
-        {
-            await Results.Json(new UploadConflictResponseDto { Offset = currentLength }, BridgeJson.Options, statusCode: 409)
-                .ExecuteAsync(ctx).ConfigureAwait(false);
-            return;
-        }
 
         var remainingBytes = item.OrigBytes - currentLength;
         if (!_spool.HasEnoughDiskSpace(remainingBytes) || !_backup.HasEnoughDiskSpace(gate.BackupRoot, remainingBytes, gate.MinFreeGb))
