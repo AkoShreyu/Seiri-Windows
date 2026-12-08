@@ -41,11 +41,23 @@ public partial class App : Application
         }
     }
 
+    private const int SwShow = 5;
+    private const int SwRestore = 9;
+
+    // ASFW_ANY. The process the user just started still has foreground rights.
+    private const uint AsfwAny = 0xFFFFFFFFu;
+
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(nint hWnd);
 
     [DllImport("user32.dll")]
     private static extern bool ShowWindow(nint hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(uint dwProcessId);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(nint hWnd);
 
     private static bool ActivateExistingInstance()
     {
@@ -102,6 +114,7 @@ public partial class App : Application
         try
         {
             using var ev = EventWaitHandle.OpenExisting(ActivateEventName);
+            AllowSetForegroundWindow(AsfwAny);
             ev.Set();
         }
         catch (Exception ex) when (ex is WaitHandleCannotBeOpenedException or UnauthorizedAccessException)
@@ -143,7 +156,7 @@ public partial class App : Application
                 return;
             }
 
-            ShowWindow(hwnd, 9);
+            ShowWindow(hwnd, IsIconic(hwnd) ? SwRestore : SwShow);
             SetForegroundWindow(hwnd);
         }
         catch (Exception ex)
