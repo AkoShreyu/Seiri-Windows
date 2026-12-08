@@ -671,6 +671,16 @@ public sealed class LibraryService : IAsyncDisposable
         }
     }
 
+    public async Task<bool> RelPathExistsAsync(MediaItem item, string relPath, CancellationToken cancellationToken = default)
+    {
+        if (_open.TryGetValue(item.LibraryRoot, out var index))
+        {
+            return await index.RelPathExistsAsync(relPath, item.Id, cancellationToken).ConfigureAwait(false);
+        }
+
+        return false;
+    }
+
     public async Task RenameItemAsync(MediaItem item, RenamePlan plan, CancellationToken cancellationToken = default)
     {
         if (_open.TryGetValue(item.LibraryRoot, out var index))

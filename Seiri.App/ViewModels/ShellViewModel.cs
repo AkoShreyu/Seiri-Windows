@@ -717,6 +717,8 @@ public partial class ShellViewModel : ObservableObject
 
     public Task DeleteItemAsync(MediaItem item) => _libraries.DeleteItemAsync(item);
 
+    public Task<bool> RelPathExistsAsync(MediaItem item, string relPath) => _libraries.RelPathExistsAsync(item, relPath);
+
     public Task RenameItemAsync(MediaItem item, RenamePlan plan) => _libraries.RenameItemAsync(item, plan);
 
     public Task SetFavoriteAsync(MediaItem item, bool value) => _libraries.SetFavoriteAsync(item, value);

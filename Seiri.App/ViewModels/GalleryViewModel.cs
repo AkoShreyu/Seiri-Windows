@@ -1708,14 +1708,19 @@ public partial class GalleryViewModel : ObservableObject
         {
             foreach (var item in items)
             {
-                await DeleteFilesAsync(item, permanent);
-                await _shell.DeleteItemAsync(item);
+                try
+                {
+                    await DeleteFilesAsync(item, permanent);
+                    await _shell.DeleteItemAsync(item);
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Error("DeleteSelected", ex);
+                    _shell.ErrorMessage = permanent
+                        ? $"Could not delete {item.FileName}."
+                        : $"Could not move {item.FileName} to the Recycle Bin. It was kept.";
+                }
             }
-        }
-        catch (Exception ex)
-        {
-            AppLog.Error("DeleteSelected", ex);
-            _shell.ErrorMessage = "Could not delete every selected file.";
         }
         finally
         {
@@ -1741,8 +1746,16 @@ public partial class GalleryViewModel : ObservableObject
         {
             foreach (var item in items)
             {
-                await DeleteFilesAsync(item, permanent: false);
-                await _shell.DeleteItemAsync(item);
+                try
+                {
+                    await DeleteFilesAsync(item, permanent: false);
+                    await _shell.DeleteItemAsync(item);
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Error("RecycleItems", ex);
+                    _shell.ErrorMessage = $"Could not move {item.FileName} to the Recycle Bin. It was kept.";
+                }
             }
         }
         finally
@@ -1763,28 +1776,39 @@ public partial class GalleryViewModel : ObservableObject
 
         var item = SelectedItem;
         var plan = MediaPaths.PlanRename(item, stem);
-        var dest = GeneratedLayout.ToFullPath(item.LibraryRoot, plan.RelPath);
-        if (File.Exists(dest))
+        var destImage = GeneratedLayout.ToFullPath(item.LibraryRoot, plan.RelPath);
+        var sourceSidecar = GeneratedLayout.ToFullPath(item.LibraryRoot, MediaPaths.SidecarRelative(item));
+        var destSidecar = GeneratedLayout.ToFullPath(item.LibraryRoot, plan.SidecarRel);
+        var sourceThumb = item.ThumbFullPath;
+        var destThumb = GeneratedLayout.ToFullPath(item.LibraryRoot, plan.ThumbRel);
+        if (MediaRename.DestinationOccupied(item.FullPath, destImage)
+            || MediaRename.DestinationOccupied(sourceSidecar, destSidecar)
+            || MediaRename.DestinationOccupied(sourceThumb, destThumb))
         {
             _shell.ErrorMessage = "A file with that name already exists.";
             return;
         }
 
+        if (await _shell.RelPathExistsAsync(item, plan.RelPath))
+        {
+            _shell.ErrorMessage = "That name is already in the library.";
+            return;
+        }
+
+        var moves = new List<MediaRename.Move>
+        {
+            new(item.FullPath, destImage),
+            new(sourceSidecar, destSidecar)
+        };
+        if (!string.IsNullOrEmpty(sourceThumb))
+        {
+            moves.Add(new(sourceThumb, destThumb));
+        }
+
         _shell.PauseWatcher();
         try
         {
-            MoveIfExists(item.FullPath, dest);
-            MoveIfExists(
-                GeneratedLayout.ToFullPath(item.LibraryRoot, MediaPaths.SidecarRelative(item)),
-                GeneratedLayout.ToFullPath(item.LibraryRoot, plan.SidecarRel));
-            var oldThumb = item.ThumbFullPath;
-            var newThumb = GeneratedLayout.ToFullPath(item.LibraryRoot, plan.ThumbRel);
-            if (!string.IsNullOrEmpty(oldThumb))
-            {
-                MoveIfExists(oldThumb, newThumb);
-            }
-
-            await _shell.RenameItemAsync(item, plan);
+            await MediaRename.ApplyAsync(moves, () => _shell.RenameItemAsync(item, plan));
         }
         catch (Exception ex)
         {
@@ -1799,49 +1823,91 @@ public partial class GalleryViewModel : ObservableObject
         await RefreshAsync();
     }
 
-    private static void MoveIfExists(string source, string dest)
+    private static async Task DeleteFilesAsync(MediaItem item, bool permanent)
     {
-        if (!File.Exists(source))
+        var sidecar = GeneratedLayout.ToFullPath(item.LibraryRoot, MediaPaths.SidecarRelative(item));
+        var thumb = item.ThumbFullPath;
+        if (permanent)
+        {
+            if (File.Exists(item.FullPath))
+            {
+                File.Delete(item.FullPath);
+            }
+
+            if (File.Exists(sidecar))
+            {
+                File.Delete(sidecar);
+            }
+
+            if (!string.IsNullOrEmpty(thumb) && File.Exists(thumb))
+            {
+                File.Delete(thumb);
+            }
+
+            return;
+        }
+
+        // Recycle the image first. A failure here must leave the sidecar and thumbnail alone.
+        if (File.Exists(item.FullPath))
+        {
+            await RecycleFileAsync(item.FullPath);
+        }
+
+        await TryRecycleCompanionAsync(sidecar);
+        await TryRecycleCompanionAsync(thumb);
+    }
+
+    private static async Task TryRecycleCompanionAsync(string? path)
+    {
+        if (string.IsNullOrEmpty(path) || !File.Exists(path))
         {
             return;
         }
 
-        var dir = Path.GetDirectoryName(dest);
-        if (!string.IsNullOrEmpty(dir))
+        try
         {
-            Directory.CreateDirectory(dir);
+            await RecycleFileAsync(path);
         }
-
-        File.Move(source, dest, overwrite: false);
+        catch (Exception ex)
+        {
+            AppLog.Error($"recycle companion {path}", ex);
+        }
     }
 
-    private static async Task DeleteFilesAsync(MediaItem item, bool permanent)
+    private static async Task RecycleFileAsync(string path)
     {
-        var paths = new List<string> { item.FullPath };
-        var sidecar = GeneratedLayout.ToFullPath(item.LibraryRoot, MediaPaths.SidecarRelative(item));
-        paths.Add(sidecar);
-        if (!string.IsNullOrEmpty(item.ThumbFullPath))
+        try
         {
-            paths.Add(item.ThumbFullPath);
+            var file = await StorageFile.GetFileFromPathAsync(path);
+            await file.DeleteAsync(StorageDeleteOption.Default);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"recycle {path}", ex);
         }
 
-        foreach (var path in paths.Where(File.Exists))
+        if (!File.Exists(path))
         {
-            if (permanent)
-            {
-                File.Delete(path);
-                continue;
-            }
+            return;
+        }
 
-            try
-            {
-                var file = await StorageFile.GetFileFromPathAsync(path);
-                await file.DeleteAsync(StorageDeleteOption.Default);
-            }
-            catch
-            {
-                File.Delete(path);
-            }
+        // Recycle Bin only. If this fallback fails or is unavailable, leave the file in place.
+        try
+        {
+            Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(
+                path,
+                Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
+                Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"recycle fallback {path}", ex);
+            throw new IOException($"Could not move \"{Path.GetFileName(path)}\" to the Recycle Bin.", ex);
+        }
+
+        if (File.Exists(path))
+        {
+            throw new IOException($"Could not move \"{Path.GetFileName(path)}\" to the Recycle Bin.");
         }
     }
 

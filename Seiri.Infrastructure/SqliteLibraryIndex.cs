@@ -902,6 +902,21 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
         }
     }
 
+    public Task<bool> RelPathExistsAsync(string relPath, long exceptMediaId, CancellationToken cancellationToken = default) =>
+        WithLockAsync(async () =>
+        {
+            await using var cmd = _connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT 1 FROM media
+                WHERE rel_path = $rel AND id <> $id
+                LIMIT 1
+                """;
+            cmd.Parameters.AddWithValue("$rel", relPath);
+            cmd.Parameters.AddWithValue("$id", exceptMediaId);
+            var result = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+            return result is not null and not DBNull;
+        }, cancellationToken);
+
     public async Task UpdatePathsAsync(long id, RenamePlan plan, CancellationToken cancellationToken = default)
     {
         await _mutex.WaitAsync(cancellationToken).ConfigureAwait(false);
