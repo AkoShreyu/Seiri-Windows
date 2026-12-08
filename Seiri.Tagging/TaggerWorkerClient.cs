@@ -29,14 +29,26 @@ public sealed class TaggerFailException : Exception
 public sealed class TaggerWorkerClient : IAsyncDisposable
 {
     public const int MaxRestartsPerJob = 5;
+    public static readonly TimeSpan DefaultTagTimeout = TimeSpan.FromMinutes(2);
     private const int ReadyTimeoutMs = 180_000;
 
+    private readonly TimeSpan _tagTimeout;
     private Process? _process;
     private nint _job;
     private TaggerHello? _hello;
     private string? _workerExePath;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private bool _disposed;
+
+    public TaggerWorkerClient(TimeSpan? tagTimeout = null)
+    {
+        if (tagTimeout is { } configured && configured <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(tagTimeout));
+        }
+
+        _tagTimeout = tagTimeout ?? DefaultTagTimeout;
+    }
 
     public int ProcessId => _process?.Id ?? 0;
     public bool IsRunning => _process is { HasExited: false };
@@ -171,62 +183,110 @@ public sealed class TaggerWorkerClient : IAsyncDisposable
                 throw new TaggerWorkerCrashException($"Tagger worker exited ({process.ExitCode}).");
             }
 
-            var request = new TaggerTag { Id = id, Path = path };
-            await SendLineAsync(process, TaggerProtocol.Write(request)).ConfigureAwait(false);
-
-            while (true)
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(_tagTimeout);
+            var finished = 0;
+            using var killOnTimeout = timeout.Token.Register(() =>
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var json = await ReadJsonLineAsync(process, cancellationToken).ConfigureAwait(false);
-                if (json is null)
+                // Closing the pipe is what unblocks a stdout read. Caller cancel still throws
+                // OperationCanceledException; only the per-image timeout becomes a worker crash.
+                if (Volatile.Read(ref finished) != 0)
                 {
-                    var code = process.HasExited ? process.ExitCode.ToString() : "running";
-                    throw new TaggerWorkerCrashException($"Tagger worker stopped answering (exit {code}).");
+                    return;
                 }
 
-                if (!TaggerProtocol.TryRead(json, out var op, out var body))
+                try
                 {
-                    continue;
-                }
-
-                if (op.Equals(TaggerProtocol.Decoded, StringComparison.OrdinalIgnoreCase))
-                {
-                    var decoded = TaggerProtocol.Deserialize<TaggerDecoded>(body);
-                    if (IdsMatch(decoded.Id, id))
+                    if (!process.HasExited)
                     {
-                        onDecoded?.Invoke(decoded);
+                        process.Kill(entireProcessTree: true);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Error("worker tag timeout", ex);
+                }
+            });
+
+            try
+            {
+                var request = new TaggerTag { Id = id, Path = path };
+                await SendLineAsync(process, TaggerProtocol.Write(request)).ConfigureAwait(false);
+
+                while (true)
+                {
+                    string? json;
+                    try
+                    {
+                        json = await ReadJsonLineAsync(process, timeout.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception) when (IsTagTimeout(cancellationToken, timeout))
+                    {
+                        await KillWorkerAsync(process).ConfigureAwait(false);
+                        throw TagTimeoutException();
                     }
 
-                    continue;
-                }
-
-                if (op.Equals(TaggerProtocol.Ok, StringComparison.OrdinalIgnoreCase))
-                {
-                    var ok = TaggerProtocol.Deserialize<TaggerOk>(body);
-                    if (IdsMatch(ok.Id, id))
+                    if (json is null)
                     {
-                        return ok;
+                        if (IsTagTimeout(cancellationToken, timeout))
+                        {
+                            await KillWorkerAsync(process).ConfigureAwait(false);
+                            throw TagTimeoutException();
+                        }
+
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var code = process.HasExited ? process.ExitCode.ToString() : "running";
+                        throw new TaggerWorkerCrashException($"Tagger worker stopped answering (exit {code}).");
                     }
 
-                    continue;
-                }
-
-                if (op.Equals(TaggerProtocol.Fail, StringComparison.OrdinalIgnoreCase))
-                {
-                    var fail = TaggerProtocol.Deserialize<TaggerFail>(body);
-                    if (IdsMatch(fail.Id, id))
+                    if (!TaggerProtocol.TryRead(json, out var op, out var body))
                     {
-                        throw new TaggerFailException(fail.Message, fail.Retryable);
+                        continue;
                     }
 
-                    continue;
-                }
+                    if (op.Equals(TaggerProtocol.Decoded, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var decoded = TaggerProtocol.Deserialize<TaggerDecoded>(body);
+                        if (IdsMatch(decoded.Id, id))
+                        {
+                            onDecoded?.Invoke(decoded);
+                        }
 
-                if (op.Equals(TaggerProtocol.Fatal, StringComparison.OrdinalIgnoreCase))
-                {
-                    var fatal = TaggerProtocol.Deserialize<TaggerFatal>(body);
-                    throw new TaggerWorkerCrashException(fatal.Message);
+                        continue;
+                    }
+
+                    if (op.Equals(TaggerProtocol.Ok, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var ok = TaggerProtocol.Deserialize<TaggerOk>(body);
+                        if (IdsMatch(ok.Id, id))
+                        {
+                            return ok;
+                        }
+
+                        continue;
+                    }
+
+                    if (op.Equals(TaggerProtocol.Fail, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var fail = TaggerProtocol.Deserialize<TaggerFail>(body);
+                        if (IdsMatch(fail.Id, id))
+                        {
+                            throw new TaggerFailException(fail.Message, fail.Retryable);
+                        }
+
+                        continue;
+                    }
+
+                    if (op.Equals(TaggerProtocol.Fatal, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var fatal = TaggerProtocol.Deserialize<TaggerFatal>(body);
+                        throw new TaggerWorkerCrashException(fatal.Message);
+                    }
                 }
+            }
+            finally
+            {
+                Volatile.Write(ref finished, 1);
             }
         }
         finally
@@ -268,6 +328,34 @@ public sealed class TaggerWorkerClient : IAsyncDisposable
             {
                 _gate.Dispose();
             }
+        }
+    }
+
+    private bool IsTagTimeout(CancellationToken cancellationToken, CancellationTokenSource timeout) =>
+        !cancellationToken.IsCancellationRequested && timeout.IsCancellationRequested;
+
+    private TaggerWorkerCrashException TagTimeoutException()
+    {
+        var window = _tagTimeout.TotalSeconds >= 1
+            ? $"{_tagTimeout.TotalSeconds:0}s"
+            : $"{_tagTimeout.TotalMilliseconds:0}ms";
+        return new TaggerWorkerCrashException($"Tagger worker timed out after {window} and was stopped.");
+    }
+
+    private static async Task KillWorkerAsync(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+
+            await WaitForExitAsync(process, 2000).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("worker tag timeout", ex);
         }
     }
 

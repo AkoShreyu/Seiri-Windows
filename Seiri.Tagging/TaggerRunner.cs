@@ -11,6 +11,13 @@ public sealed record TagWorkItem(string Id, string Path, string? DisplayName = n
 /// </summary>
 public sealed class TaggerRunner
 {
+    private readonly TimeSpan? _tagTimeout;
+
+    public TaggerRunner(TimeSpan? tagTimeout = null)
+    {
+        _tagTimeout = tagTimeout;
+    }
+
     public async Task<TaggingRunResult> RunAsync(
         TaggerHello hello,
         IReadOnlyList<TagWorkItem> items,
@@ -34,7 +41,7 @@ public sealed class TaggerRunner
             CurrentFile = "Loading models…"
         });
 
-        await using var client = new TaggerWorkerClient();
+        await using var client = new TaggerWorkerClient(_tagTimeout);
         await client.StartAsync(hello, workerExePath, cancellationToken).ConfigureAwait(false);
         onReady?.Invoke(new TaggerReady { Pid = client.ProcessId, Models = [.. client.Models] });
 

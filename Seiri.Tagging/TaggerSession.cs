@@ -9,12 +9,17 @@ namespace Seiri.Tagging;
 /// </summary>
 public sealed class TaggerSession : IAsyncDisposable
 {
-    private readonly TaggerWorkerClient _client = new();
+    private readonly TaggerWorkerClient _client;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private TaggerHello? _hello;
     private string? _workerExePath;
     private int _consecutiveRestarts;
     private bool _disposed;
+
+    public TaggerSession(TimeSpan? tagTimeout = null)
+    {
+        _client = new TaggerWorkerClient(tagTimeout);
+    }
 
     public int ProcessId => _client.ProcessId;
     public bool IsRunning => _client.IsRunning;

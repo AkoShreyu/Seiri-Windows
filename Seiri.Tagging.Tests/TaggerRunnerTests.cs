@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Seiri.Core.Models;
 using Seiri.Core.Tagging;
 
@@ -154,6 +155,87 @@ public class TaggerRunnerTests : IDisposable
             CancellationToken.None));
 
         Assert.NotEmpty(failed);
+    }
+
+    [Fact(Timeout = 20000)]
+    public async Task RunAsync_timeout_kills_hung_worker_and_continues()
+    {
+        var runner = new TaggerRunner(TimeSpan.FromMilliseconds(400));
+        var items = new List<TagWorkItem>
+        {
+            new("h", @"C:\fake\hang.png"),
+            new("ok", @"C:\fake\after-hang.png")
+        };
+
+        var tagged = new List<string>();
+        var failed = new List<(string Id, bool Retryable)>();
+
+        var result = await runner.RunAsync(
+            CreateHello(),
+            items,
+            onTagged: (item, _, _) =>
+            {
+                tagged.Add(item.Id);
+                return Task.CompletedTask;
+            },
+            onFailed: (item, _, retryable, _) =>
+            {
+                failed.Add((item.Id, retryable));
+                return Task.CompletedTask;
+            },
+            progress: null,
+            FakeWorkerPath(),
+            CancellationToken.None);
+
+        Assert.Equal(1, result.Tagged);
+        Assert.Equal(1, result.Failed);
+        Assert.Equal(["ok"], tagged);
+        Assert.Equal([("h", true)], failed);
+    }
+
+    [Fact(Timeout = 15000)]
+    public async Task TagAsync_timeout_stops_the_worker_and_caller_cancel_does_not()
+    {
+        await using (var client = new TaggerWorkerClient(TimeSpan.FromMilliseconds(400)))
+        {
+            await client.StartAsync(CreateHello(), FakeWorkerPath(), CancellationToken.None);
+            var ex = await Assert.ThrowsAsync<TaggerWorkerCrashException>(() =>
+                client.TagAsync(@"C:\fake\hang.png", "h", null, CancellationToken.None));
+            Assert.Contains("timed out", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.False(client.IsRunning);
+        }
+
+        await using var cancelClient = new TaggerWorkerClient(TimeSpan.FromSeconds(30));
+        await cancelClient.StartAsync(CreateHello(), FakeWorkerPath(), CancellationToken.None);
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        var started = Stopwatch.StartNew();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            cancelClient.TagAsync(@"C:\fake\hang.png", "cancel", null, cts.Token));
+        Assert.True(started.Elapsed < TimeSpan.FromSeconds(5), $"cancel took {started.Elapsed}");
+    }
+
+    [Fact(Timeout = 15000)]
+    public async Task Tag_timeout_does_not_apply_to_model_load()
+    {
+        await using var client = new TaggerWorkerClient(TimeSpan.FromMilliseconds(250));
+        await client.StartAsync(CreateHello("SlowHello"), FakeWorkerPath(), CancellationToken.None);
+        var ok = await client.TagAsync(@"C:\fake\ok.png", "ok", null, CancellationToken.None);
+        Assert.Equal("general", ok.Rating?.Name);
+    }
+
+    [Fact(Timeout = 20000)]
+    public async Task TaggerSession_timeout_restarts_then_next_tag_succeeds()
+    {
+        await using var session = new TaggerSession(TimeSpan.FromMilliseconds(400));
+        await session.EnsureStartedAsync(CreateHello(), FakeWorkerPath());
+
+        var ex = await Assert.ThrowsAsync<TaggerWorkerCrashException>(() =>
+            session.TagAsync(@"C:\fake\hang.png", "h"));
+        Assert.Contains("timed out", ex.Message, StringComparison.OrdinalIgnoreCase);
+
+        var ok = await session.TagAsync(@"C:\fake\after-timeout.png", "ok");
+        Assert.Equal("general", ok.Rating?.Name);
+        Assert.True(session.IsRunning);
     }
 
     [Fact]
