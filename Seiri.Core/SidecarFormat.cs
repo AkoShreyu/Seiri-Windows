@@ -130,6 +130,52 @@ public static class SidecarFormat
     public static string SidecarRelative(string mediaRelUnix) =>
         Path.ChangeExtension(mediaRelUnix, ".txt")!.Replace('\\', '/');
 
+    public static string ResolveSidecar(string relPath, string? sidecarRel) =>
+        string.IsNullOrEmpty(sidecarRel) ? SidecarRelative(relPath) : sidecarRel.Replace('\\', '/');
+
+    public static bool SharedWithAnother(
+        string relPath,
+        string? sidecarRel,
+        IEnumerable<(string RelPath, string? SidecarRel)> indexed)
+    {
+        var mine = ResolveSidecar(relPath, sidecarRel);
+        var folder = FolderKey(relPath);
+        var self = Normalize(relPath);
+        foreach (var other in indexed)
+        {
+            if (string.IsNullOrEmpty(other.RelPath))
+            {
+                continue;
+            }
+
+            if (string.Equals(Normalize(other.RelPath), self, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (!string.Equals(FolderKey(other.RelPath), folder, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (string.Equals(ResolveSidecar(other.RelPath, other.SidecarRel), mine, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string Normalize(string rel) => rel.Replace('\\', '/');
+
+    private static string FolderKey(string rel)
+    {
+        var unix = Normalize(rel);
+        var slash = unix.LastIndexOf('/');
+        return slash < 0 ? string.Empty : unix[..slash];
+    }
+
     public static string UiGroup(string? category) => category switch
     {
         "rating" => "rating",

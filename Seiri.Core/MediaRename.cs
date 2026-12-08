@@ -2,10 +2,11 @@ namespace Seiri.Core;
 
 /// <summary>
 /// Moves an image together with its sidecar and thumbnail, and puts them back if a later step fails.
+/// A move with <see cref="Move.Copy"/> copies the file and deletes that copy on rollback.
 /// </summary>
 public static class MediaRename
 {
-    public readonly record struct Move(string Source, string Destination);
+    public readonly record struct Move(string Source, string Destination, bool Copy = false);
 
     public static bool DestinationOccupied(string? source, string? destination)
     {
@@ -58,6 +59,20 @@ public static class MediaRename
             var move = completed[i];
             try
             {
+                if (move.Copy)
+                {
+                    if (File.Exists(move.Destination)
+                        && !string.Equals(
+                            Path.GetFullPath(move.Destination),
+                            Path.GetFullPath(move.Source),
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        File.Delete(move.Destination);
+                    }
+
+                    continue;
+                }
+
                 if (!File.Exists(move.Destination) || File.Exists(move.Source))
                 {
                     continue;
@@ -98,7 +113,15 @@ public static class MediaRename
             Directory.CreateDirectory(dir);
         }
 
-        File.Move(source, destination, overwrite: false);
-        return new Move(source, destination);
+        if (move.Copy)
+        {
+            File.Copy(source, destination, overwrite: false);
+        }
+        else
+        {
+            File.Move(source, destination, overwrite: false);
+        }
+
+        return new Move(source, destination, move.Copy);
     }
 }

@@ -999,17 +999,17 @@ public partial class GalleryViewModel : ObservableObject
         if (query.DateExact is { } exact)
         {
             FilterDateMode = 3;
-            FilterDate = new DateTimeOffset(exact, TimeSpan.Zero);
+            FilterDate = LocalDay.AtLocalMidnight(exact);
         }
         else if (query.DateAfter is { } after)
         {
             FilterDateMode = 1;
-            FilterDate = new DateTimeOffset(after, TimeSpan.Zero);
+            FilterDate = LocalDay.AtLocalMidnight(after);
         }
         else if (query.DateBefore is { } before)
         {
             FilterDateMode = 2;
-            FilterDate = new DateTimeOffset(before, TimeSpan.Zero);
+            FilterDate = LocalDay.AtLocalMidnight(before);
         }
         else
         {
@@ -1703,29 +1703,7 @@ public partial class GalleryViewModel : ObservableObject
             return;
         }
 
-        _shell.PauseWatcher();
-        try
-        {
-            foreach (var item in items)
-            {
-                try
-                {
-                    await DeleteFilesAsync(item, permanent);
-                    await _shell.DeleteItemAsync(item);
-                }
-                catch (Exception ex)
-                {
-                    AppLog.Error("DeleteSelected", ex);
-                    _shell.ErrorMessage = permanent
-                        ? $"Could not delete {item.FileName}."
-                        : $"Could not move {item.FileName} to the Recycle Bin. It was kept.";
-                }
-            }
-        }
-        finally
-        {
-            _shell.ResumeWatcher();
-        }
+        await DeleteListedAsync(items, permanent, "DeleteSelected");
 
         _selectedKeys.Clear();
         SelectedItem = null;
@@ -1741,27 +1719,7 @@ public partial class GalleryViewModel : ObservableObject
             return;
         }
 
-        _shell.PauseWatcher();
-        try
-        {
-            foreach (var item in items)
-            {
-                try
-                {
-                    await DeleteFilesAsync(item, permanent: false);
-                    await _shell.DeleteItemAsync(item);
-                }
-                catch (Exception ex)
-                {
-                    AppLog.Error("RecycleItems", ex);
-                    _shell.ErrorMessage = $"Could not move {item.FileName} to the Recycle Bin. It was kept.";
-                }
-            }
-        }
-        finally
-        {
-            _shell.ResumeWatcher();
-        }
+        await DeleteListedAsync(items, permanent: false, "RecycleItems");
 
         await RefreshAsync();
     }
@@ -1795,10 +1753,15 @@ public partial class GalleryViewModel : ObservableObject
             return;
         }
 
+        var peers = await LoadPeersAsync(item.LibraryRoot);
+        var sharedSidecar = SidecarFormat.SharedWithAnother(
+            item.RelPath,
+            item.SidecarRel,
+            peers.Select(i => (i.RelPath, i.SidecarRel)));
         var moves = new List<MediaRename.Move>
         {
             new(item.FullPath, destImage),
-            new(sourceSidecar, destSidecar)
+            new(sourceSidecar, destSidecar, sharedSidecar)
         };
         if (!string.IsNullOrEmpty(sourceThumb))
         {
@@ -1809,6 +1772,15 @@ public partial class GalleryViewModel : ObservableObject
         try
         {
             await MediaRename.ApplyAsync(moves, () => _shell.RenameItemAsync(item, plan));
+            if (sharedSidecar
+                && File.Exists(sourceSidecar)
+                && !string.Equals(
+                    Path.GetFullPath(sourceSidecar),
+                    Path.GetFullPath(destSidecar),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                _shell.ErrorMessage = $"Copied tags to {Path.GetFileName(destSidecar)}. {Path.GetFileName(sourceSidecar)} stays because another file in this folder uses it.";
+            }
         }
         catch (Exception ex)
         {
@@ -1823,7 +1795,73 @@ public partial class GalleryViewModel : ObservableObject
         await RefreshAsync();
     }
 
-    private static async Task DeleteFilesAsync(MediaItem item, bool permanent)
+    private async Task DeleteListedAsync(IReadOnlyList<MediaItem> items, bool permanent, string logName)
+    {
+        if (items.Count == 0)
+        {
+            return;
+        }
+
+        var peers = new Dictionary<string, List<MediaItem>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var root in items.Select(i => i.LibraryRoot).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            peers[root] = await LoadPeersAsync(root);
+        }
+
+        _shell.PauseWatcher();
+        try
+        {
+            foreach (var item in items)
+            {
+                try
+                {
+                    if (!peers.TryGetValue(item.LibraryRoot, out var indexed))
+                    {
+                        indexed = [];
+                    }
+
+                    var shared = SidecarFormat.SharedWithAnother(
+                        item.RelPath,
+                        item.SidecarRel,
+                        indexed.Select(i => (i.RelPath, i.SidecarRel)));
+                    await DeleteFilesAsync(item, permanent, keepSidecar: shared);
+                    await _shell.DeleteItemAsync(item);
+                    indexed.RemoveAll(i => i.Id == item.Id);
+                    var sidecarFull = GeneratedLayout.ToFullPath(item.LibraryRoot, MediaPaths.SidecarRelative(item));
+                    if (shared && File.Exists(sidecarFull))
+                    {
+                        _shell.ErrorMessage = $"Kept {Path.GetFileName(sidecarFull)}. Another file in this folder uses that sidecar, so its tags were left in place.";
+                    }
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Error(logName, ex);
+                    _shell.ErrorMessage = permanent
+                        ? $"Could not delete {item.FileName}."
+                        : $"Could not move {item.FileName} to the Recycle Bin. It was kept.";
+                }
+            }
+        }
+        finally
+        {
+            _shell.ResumeWatcher();
+        }
+    }
+
+    private async Task<List<MediaItem>> LoadPeersAsync(string root)
+    {
+        try
+        {
+            return (await _shell.QueryAsync(new MediaQuery { LibraryRoot = root })).ToList();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"sidecar share {root}", ex);
+            return [];
+        }
+    }
+
+    private static async Task DeleteFilesAsync(MediaItem item, bool permanent, bool keepSidecar = false)
     {
         var sidecar = GeneratedLayout.ToFullPath(item.LibraryRoot, MediaPaths.SidecarRelative(item));
         var thumb = item.ThumbFullPath;
@@ -1834,7 +1872,7 @@ public partial class GalleryViewModel : ObservableObject
                 File.Delete(item.FullPath);
             }
 
-            if (File.Exists(sidecar))
+            if (!keepSidecar && File.Exists(sidecar))
             {
                 File.Delete(sidecar);
             }
@@ -1853,7 +1891,11 @@ public partial class GalleryViewModel : ObservableObject
             await RecycleFileAsync(item.FullPath);
         }
 
-        await TryRecycleCompanionAsync(sidecar);
+        if (!keepSidecar)
+        {
+            await TryRecycleCompanionAsync(sidecar);
+        }
+
         await TryRecycleCompanionAsync(thumb);
     }
 

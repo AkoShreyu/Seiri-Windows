@@ -90,6 +90,7 @@ public static class CpuImageLoader
 
     private static TaggerImage FromBitmap(string path, int maxEdge)
     {
+        var orientation = ExifOrientation.TryReadPath(path);
         using var src = new Bitmap(path);
         var w = src.Width;
         var h = src.Height;
@@ -126,7 +127,8 @@ public static class CpuImageLoader
                 Marshal.Copy(IntPtr.Add(data.Scan0, y * stride), bgra, y * nw * 4, nw * 4);
             }
 
-            return new TaggerImage { Bgra = bgra, Width = nw, Height = nh };
+            var oriented = ExifOrientation.ApplyBgra(bgra, nw, nh, orientation);
+            return new TaggerImage { Bgra = oriented.Bgra, Width = oriented.Width, Height = oriented.Height };
         }
         finally
         {

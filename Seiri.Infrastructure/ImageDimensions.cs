@@ -1,3 +1,5 @@
+using Seiri.Core;
+
 namespace Seiri.Infrastructure;
 
 public static class ImageDimensions
@@ -91,7 +93,7 @@ public static class ImageDimensions
 
             if (marker == 0xE1)
             {
-                orientation = ReadExifOrientation(stream, len - 2);
+                orientation = ReadApp1Orientation(stream, len - 2);
                 continue;
             }
 
@@ -105,7 +107,7 @@ public static class ImageDimensions
                     return null;
                 }
 
-                if (orientation is 5 or 6 or 7 or 8)
+                if (ExifOrientation.SwapsAxes(orientation))
                 {
                     return (h, w);
                 }
@@ -119,7 +121,7 @@ public static class ImageDimensions
         return null;
     }
 
-    private static int ReadExifOrientation(FileStream stream, int payloadLength)
+    private static int ReadApp1Orientation(FileStream stream, int payloadLength)
     {
         if (payloadLength <= 0)
         {
@@ -127,55 +129,12 @@ public static class ImageDimensions
         }
 
         var payload = new byte[payloadLength];
-        var read = stream.Read(payload);
-        if (read < 14
-            || payload[0] != (byte)'E' || payload[1] != (byte)'x' || payload[2] != (byte)'i' || payload[3] != (byte)'f')
+        if (stream.Read(payload) != payload.Length)
         {
             return 1;
         }
 
-        const int tiff = 6;
-        var little = payload[tiff] == (byte)'I' && payload[tiff + 1] == (byte)'I';
-        var big = payload[tiff] == (byte)'M' && payload[tiff + 1] == (byte)'M';
-        if (!little && !big)
-        {
-            return 1;
-        }
-
-        int Read16(int offset) =>
-            little ? payload[offset] | (payload[offset + 1] << 8) : (payload[offset] << 8) | payload[offset + 1];
-
-        int Read32(int offset) =>
-            little
-                ? payload[offset] | (payload[offset + 1] << 8) | (payload[offset + 2] << 16) | (payload[offset + 3] << 24)
-                : (payload[offset] << 24) | (payload[offset + 1] << 16) | (payload[offset + 2] << 8) | payload[offset + 3];
-
-        var ifd = tiff + Read32(tiff + 4);
-        if (ifd < tiff || ifd + 2 > payload.Length)
-        {
-            return 1;
-        }
-
-        var count = Read16(ifd);
-        var pos = ifd + 2;
-        for (var i = 0; i < count; i++, pos += 12)
-        {
-            if (pos + 12 > payload.Length)
-            {
-                break;
-            }
-
-            if (Read16(pos) != 0x0112)
-            {
-                continue;
-            }
-
-            var type = Read16(pos + 2);
-            var value = type == 3 ? Read16(pos + 8) : Read32(pos + 8);
-            return value is >= 1 and <= 8 ? value : 1;
-        }
-
-        return 1;
+        return ExifOrientation.FromJpegApp1(payload);
     }
 
     private static (int, int)? ReadWebp(ReadOnlySpan<byte> header, FileStream stream)

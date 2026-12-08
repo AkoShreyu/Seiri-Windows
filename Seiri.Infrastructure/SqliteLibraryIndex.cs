@@ -300,26 +300,7 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
             where.Add("(" + string.Join(" OR ", parts) + ")");
         }
 
-        var dateExpr = query.DateField switch
-        {
-            DateField.Added => "date(added_at)",
-            DateField.Modified => "date(mtime_utc)",
-            _ => "date(COALESCE(taken_at, mtime_utc))"
-        };
-        if (query.DateExact is { } exact)
-        {
-            where.Add($"{dateExpr} = '{exact:yyyy-MM-dd}'");
-        }
-
-        if (query.DateAfter is { } after)
-        {
-            where.Add($"{dateExpr} > '{after:yyyy-MM-dd}'");
-        }
-
-        if (query.DateBefore is { } before)
-        {
-            where.Add($"{dateExpr} < '{before:yyyy-MM-dd}'");
-        }
+        AddLocalDayFilters(where, query);
 
         if (query.Orientations.Count > 0)
         {
@@ -369,6 +350,41 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
 
         return string.Join(" AND ", where);
     }
+
+    private static void AddLocalDayFilters(List<string> where, MediaQuery query)
+    {
+        if (query.DateExact is null && query.DateAfter is null && query.DateBefore is null)
+        {
+            return;
+        }
+
+        var instant = query.DateField switch
+        {
+            DateField.Added => "added_at",
+            DateField.Modified => "mtime_utc",
+            _ => "COALESCE(taken_at, mtime_utc)"
+        };
+        if (query.DateExact is { } exact)
+        {
+            var (start, end) = LocalDay.UtcBounds(exact);
+            where.Add($"datetime({instant}) >= '{FormatUtc(start)}' AND datetime({instant}) < '{FormatUtc(end)}'");
+        }
+
+        if (query.DateAfter is { } after)
+        {
+            var (_, end) = LocalDay.UtcBounds(after);
+            where.Add($"datetime({instant}) >= '{FormatUtc(end)}'");
+        }
+
+        if (query.DateBefore is { } before)
+        {
+            var (start, _) = LocalDay.UtcBounds(before);
+            where.Add($"datetime({instant}) < '{FormatUtc(start)}'");
+        }
+    }
+
+    private static string FormatUtc(DateTime utc) =>
+        utc.ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
 
     private static string TagClauseSql(TagClause clause)
     {
@@ -1253,6 +1269,12 @@ public sealed class SqliteLibraryIndex : ILibraryIndex
         if (!File.Exists(full))
         {
             if (tagCount == 0)
+            {
+                return false;
+            }
+
+            var imageFull = GeneratedLayout.ToFullPath(RootPath, item.RelPath);
+            if (!SidecarPresence.ImagePresentAndSidecarGone(imageFull, full))
             {
                 return false;
             }

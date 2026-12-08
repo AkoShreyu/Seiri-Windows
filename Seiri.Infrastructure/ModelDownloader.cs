@@ -71,59 +71,106 @@ public sealed class ModelDownloader : IDisposable
 
             var partial = dest + ".partial";
             var url = $"https://huggingface.co/{entry.Repo}/resolve/main/{file.Name}?download=true";
-            var existing = File.Exists(partial) ? new FileInfo(partial).Length : 0L;
-
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            if (existing > 0)
+            var resume = true;
+            for (var attempt = 0; attempt < 2; attempt++)
             {
-                request.Headers.Range = new RangeHeaderValue(existing, null);
-            }
-
-            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-                .ConfigureAwait(false);
-            response.EnsureSuccessStatusCode();
-
-            var remaining = response.Content.Headers.ContentLength;
-            var total = remaining is { } r ? existing + r : (long?)null;
-            await using var output = new FileStream(
-                partial,
-                existing > 0 ? FileMode.Append : FileMode.Create,
-                FileAccess.Write,
-                FileShare.None,
-                256 * 1024,
-                useAsync: true);
-            await using var input = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-
-            var buffer = new byte[256 * 1024];
-            var received = existing;
-            int read;
-            while ((read = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false)) > 0)
-            {
-                await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
-                received += read;
-                progress?.Report(new ModelDownloadProgress
+                cancellationToken.ThrowIfCancellationRequested();
+                long existing = 0;
+                if (resume && File.Exists(partial))
                 {
-                    FileName = file.Name,
-                    BytesReceived = received,
-                    TotalBytes = total
-                });
-            }
-
-            await output.FlushAsync(cancellationToken).ConfigureAwait(false);
-            await output.DisposeAsync().ConfigureAwait(false);
-
-            if (!string.IsNullOrEmpty(file.Sha256))
-            {
-                var hash = await HashFileAsync(partial, cancellationToken).ConfigureAwait(false);
-                if (!hash.Equals(file.Sha256, StringComparison.OrdinalIgnoreCase))
+                    existing = new FileInfo(partial).Length;
+                }
+                else if (File.Exists(partial))
                 {
                     File.Delete(partial);
-                    throw new InvalidDataException($"Checksum mismatch for {file.Name}.");
                 }
-            }
 
-            File.Move(partial, dest, overwrite: true);
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                if (existing > 0)
+                {
+                    request.Headers.Range = new RangeHeaderValue(existing, null);
+                }
+
+                using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                    .ConfigureAwait(false);
+                var status = (int)response.StatusCode;
+                if (status is not (DownloadResume.Ok or DownloadResume.PartialContent or DownloadResume.RangeNotSatisfiable))
+                {
+                    response.EnsureSuccessStatusCode();
+                }
+
+                var range = response.Content.Headers.ContentRange;
+                var decision = DownloadResume.Decide(
+                    status,
+                    existing,
+                    range?.From,
+                    range?.Length,
+                    response.Content.Headers.ContentLength);
+                if (decision.Action == DownloadResumeAction.Restart)
+                {
+                    resume = false;
+                    if (attempt == 1)
+                    {
+                        throw new InvalidDataException($"Could not download {file.Name}.");
+                    }
+
+                    continue;
+                }
+
+                if (decision.Action != DownloadResumeAction.Complete)
+                {
+                    await using var output = new FileStream(
+                        partial,
+                        decision.Action == DownloadResumeAction.Append ? FileMode.Append : FileMode.Create,
+                        FileAccess.Write,
+                        FileShare.None,
+                        256 * 1024,
+                        useAsync: true);
+                    await using var input = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+
+                    var buffer = new byte[256 * 1024];
+                    var received = decision.ReceivedBase;
+                    int read;
+                    while ((read = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false)) > 0)
+                    {
+                        await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                        received += read;
+                        progress?.Report(new ModelDownloadProgress
+                        {
+                            FileName = file.Name,
+                            BytesReceived = received,
+                            TotalBytes = decision.Total
+                        });
+                    }
+
+                    await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                response.Dispose();
+                await PromotePartialAsync(partial, dest, file.Name, file.Sha256, cancellationToken).ConfigureAwait(false);
+                break;
+            }
         }
+    }
+
+    private static async Task PromotePartialAsync(
+        string partial,
+        string dest,
+        string fileName,
+        string? sha256,
+        CancellationToken cancellationToken)
+    {
+        if (!string.IsNullOrEmpty(sha256))
+        {
+            var hash = await HashFileAsync(partial, cancellationToken).ConfigureAwait(false);
+            if (!hash.Equals(sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                File.Delete(partial);
+                throw new InvalidDataException($"Checksum mismatch for {fileName}.");
+            }
+        }
+
+        File.Move(partial, dest, overwrite: true);
     }
 
     public async Task InstallLocalAsync(

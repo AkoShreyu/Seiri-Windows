@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Seiri.Core;
 using Seiri.Core.Models;
 
 namespace Seiri.Onnx;
@@ -22,6 +23,7 @@ internal static class WicSoftwareDecoder
 
     public static TaggerImage Load(string path, int maxEdge)
     {
+        var orientation = ExifOrientation.TryReadPath(path);
         var hr = CoCreateInstance(in ClsidFactory, IntPtr.Zero, ClsctxInprocServer, in IidFactory, out var unk);
         if (hr < 0)
         {
@@ -72,7 +74,8 @@ internal static class WicSoftwareDecoder
                 pin.Free();
             }
 
-            return new TaggerImage { Bgra = bgra, Width = (int)width, Height = (int)height };
+            var oriented = ExifOrientation.ApplyBgra(bgra, (int)width, (int)height, orientation);
+            return new TaggerImage { Bgra = oriented.Bgra, Width = oriented.Width, Height = oriented.Height };
         }
         finally
         {

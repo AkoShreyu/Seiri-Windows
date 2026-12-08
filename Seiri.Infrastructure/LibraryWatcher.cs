@@ -6,6 +6,7 @@ public sealed class LibraryWatcher : IDisposable
 {
     private readonly Dictionary<string, FileSystemWatcher> _watchers = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, CancellationTokenSource> _debounce = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _errorPending = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _gate = new();
 
     public event Action<string>? Changed;
@@ -42,19 +43,36 @@ public sealed class LibraryWatcher : IDisposable
             watcher.Created += (_, e) => OnEvent(root, e.FullPath);
             watcher.Deleted += (_, e) => OnEvent(root, e.FullPath);
             watcher.Renamed += (_, e) => OnEvent(root, e.FullPath);
-            watcher.Error += (_, e) => AppLog.Error($"watcher {root}", e.GetException());
+            watcher.Error += (_, e) => OnWatcherError(root, e);
             _watchers[root] = watcher;
         }
     }
 
     public void Pause() => Interlocked.Increment(ref _pause);
 
-    public void Resume() => Interlocked.Decrement(ref _pause);
+    public void Resume()
+    {
+        string[] pending = [];
+        lock (_gate)
+        {
+            if (Interlocked.Decrement(ref _pause) == 0 && _errorPending.Count > 0)
+            {
+                pending = [.. _errorPending];
+                _errorPending.Clear();
+            }
+        }
+
+        foreach (var root in pending)
+        {
+            OnEvent(root, root, ignorePause: true);
+        }
+    }
 
     public void Unwatch(string root)
     {
         lock (_gate)
         {
+            _errorPending.Remove(root);
             if (_watchers.Remove(root, out var watcher))
             {
                 watcher.Dispose();
@@ -79,14 +97,37 @@ public sealed class LibraryWatcher : IDisposable
             }
 
             _debounce.Clear();
+            _errorPending.Clear();
         }
     }
 
-    private void OnEvent(string root, string fullPath)
+    private void OnWatcherError(string root, ErrorEventArgs e)
+    {
+        AppLog.Error($"watcher {root}", e.GetException());
+        var deliver = false;
+        lock (_gate)
+        {
+            if (_pause > 0)
+            {
+                _errorPending.Add(root);
+            }
+            else
+            {
+                deliver = true;
+            }
+        }
+
+        if (deliver)
+        {
+            OnEvent(root, root, ignorePause: true);
+        }
+    }
+
+    private void OnEvent(string root, string fullPath, bool ignorePause = false)
     {
         try
         {
-            OnEventCore(root, fullPath);
+            OnEventCore(root, fullPath, ignorePause);
         }
         catch (Exception ex)
         {
@@ -94,9 +135,14 @@ public sealed class LibraryWatcher : IDisposable
         }
     }
 
-    private void OnEventCore(string root, string fullPath)
+    private void OnEventCore(string root, string fullPath, bool ignorePause)
     {
-        if (Volatile.Read(ref _pause) > 0 || string.IsNullOrEmpty(fullPath))
+        if (string.IsNullOrEmpty(fullPath))
+        {
+            return;
+        }
+
+        if (!ignorePause && Volatile.Read(ref _pause) > 0)
         {
             return;
         }

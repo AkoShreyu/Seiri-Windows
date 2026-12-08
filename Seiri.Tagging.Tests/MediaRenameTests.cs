@@ -110,4 +110,40 @@ public class MediaRenameTests : IDisposable
         Assert.False(File.Exists(image));
         Assert.False(File.Exists(sidecar));
     }
+
+    [Fact]
+    public async Task ApplyAsync_copies_a_shared_sidecar_and_deletes_the_copy_on_rollback()
+    {
+        var image = Path.Combine(_root, "shot.jpg");
+        var sidecar = Path.Combine(_root, "shot.txt");
+        File.WriteAllText(image, "image");
+        File.WriteAllText(sidecar, "tags");
+        var image2 = Path.Combine(_root, "photo.jpg");
+        var sidecar2 = Path.Combine(_root, "photo.txt");
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            MediaRename.ApplyAsync(
+                [new MediaRename.Move(image, image2), new MediaRename.Move(sidecar, sidecar2, Copy: true)],
+                () => throw new InvalidOperationException("index")));
+
+        Assert.Equal("image", File.ReadAllText(image));
+        Assert.Equal("tags", File.ReadAllText(sidecar));
+        Assert.False(File.Exists(image2));
+        Assert.False(File.Exists(sidecar2));
+
+        var committed = false;
+        await MediaRename.ApplyAsync(
+            [new MediaRename.Move(image, image2), new MediaRename.Move(sidecar, sidecar2, Copy: true)],
+            () =>
+            {
+                committed = true;
+                return Task.CompletedTask;
+            });
+
+        Assert.True(committed);
+        Assert.Equal("image", File.ReadAllText(image2));
+        Assert.Equal("tags", File.ReadAllText(sidecar));
+        Assert.Equal("tags", File.ReadAllText(sidecar2));
+        Assert.False(File.Exists(image));
+    }
 }
