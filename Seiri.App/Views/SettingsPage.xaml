@@ -292,6 +292,13 @@
                     <Button Click="OnOpenBridge" Content="Open Seiri Bridge" />
                 </StackPanel>
             </controls:SettingsCard>
+
+            <TextBlock Margin="0,16,0,4" Style="{StaticResource SubtitleTextBlockStyle}" Text="About" />
+            <controls:SettingsCard
+                AutomationProperties.AutomationId="CardAboutVersion"
+                Description="Desktop photo gallery and local AI tagger"
+                Header="{x:Bind AppVersionText}"
+                HeaderIcon="{ui:FontIcon Glyph=&#xE946;}" />
         </StackPanel>
     </ScrollViewer>
 </Page>

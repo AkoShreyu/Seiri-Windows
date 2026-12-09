@@ -62,4 +62,6 @@ screenshots/
 *.bat
 *.json
 *.md
+!CHANGELOG.md
+!README.md
 test-library/

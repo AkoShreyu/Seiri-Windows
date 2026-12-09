@@ -31,6 +31,8 @@ public sealed partial class SettingsPage : Page
 
     public bool IsBridgeInstalled => ResolveBridgeExePath() is not null;
 
+    public string AppVersionText => $"Seiri {AppVersion.FromAssembly(typeof(SettingsPage).Assembly)}";
+
     public string BridgeStatusText { get; private set; } = "Checking Seiri Bridge status…";
 
     private string? ResolveBridgeExePath()
