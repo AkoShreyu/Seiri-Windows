@@ -151,17 +151,21 @@ public sealed partial class JobStore : IAsyncDisposable
 
             await using var tx = (SqliteTransaction)await _connection.BeginTransactionAsync(ct).ConfigureAwait(false);
 
-            // Reset interrupted tagging items back to queued.
+            // Requeue tagging interrupted by a crash. A cancelled job already has a
+            // skipped/cancelled row for that item; do not put it back on the queue.
+            // Its spool is not in the active set below and may be swept.
             await using (var reset = _connection.CreateCommand())
             {
                 reset.Transaction = tx;
                 reset.CommandText = """
                     UPDATE job_items
                     SET state = $queued, updated_at = $now
-                    WHERE state = $tagging;
+                    WHERE state = $tagging
+                      AND job_id NOT IN (SELECT job_id FROM jobs WHERE state = $cancelled);
                     """;
                 reset.Parameters.AddWithValue("$queued", ItemStates.Queued);
                 reset.Parameters.AddWithValue("$tagging", ItemStates.Tagging);
+                reset.Parameters.AddWithValue("$cancelled", JobStates.Cancelled);
                 reset.Parameters.AddWithValue("$now", nowIso);
                 await reset.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
@@ -579,6 +583,12 @@ public sealed partial class JobStore : IAsyncDisposable
         try
         {
             var nowIso = DateTimeOffset.UtcNow.ToString("O");
+            await using var tx = (SqliteTransaction)await _connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+            if (await LateResultAlreadySettledInTxAsync(tx, workItem.JobId, workItem.ItemKey, ct).ConfigureAwait(false))
+            {
+                return;
+            }
+
             var sidecar = SidecarProfiles.Format(ok.Tags, sidecarSettings, ok.Rating?.Name, workItem.Profile);
             var cached = new CachedTagResult
             {
@@ -586,8 +596,6 @@ public sealed partial class JobStore : IAsyncDisposable
                 Tags = [.. ok.Tags],
                 ModelSig = modelSig
             };
-
-            await using var tx = (SqliteTransaction)await _connection.BeginTransactionAsync(ct).ConfigureAwait(false);
 
             var seq = await AllocateSeqInTxAsync(tx, workItem.JobId, nowIso, ct).ConfigureAwait(false);
             var resultDto = new BridgeItemResult
@@ -653,6 +661,10 @@ public sealed partial class JobStore : IAsyncDisposable
         {
             var nowIso = DateTimeOffset.UtcNow.ToString("O");
             await using var tx = (SqliteTransaction)await _connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+            if (await LateResultAlreadySettledInTxAsync(tx, workItem.JobId, workItem.ItemKey, ct).ConfigureAwait(false))
+            {
+                return;
+            }
 
             var seq = await AllocateSeqInTxAsync(tx, workItem.JobId, nowIso, ct).ConfigureAwait(false);
             var resultDto = new BridgeItemResult
@@ -857,7 +869,8 @@ public sealed partial class JobStore : IAsyncDisposable
                 await jobCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
-            // The image already inside TagAsync stays 'tagging' with no seq. Its spool is not released.
+            // Settle every open item, including the one inside TagAsync. Its spool is not
+            // released here; the worker deletes that file when TagAsync returns.
             var taggingRemains = await CountItemsInTxAsync(tx, jobId, [ItemStates.Tagging], ct).ConfigureAwait(false) > 0;
             var released = await SelectSpoolPathsInTxAsync(
                 tx,
@@ -867,7 +880,7 @@ public sealed partial class JobStore : IAsyncDisposable
             var cancelled = await SelectItemKeysInTxAsync(
                 tx,
                 jobId,
-                [ItemStates.Declared, ItemStates.Uploading, ItemStates.Queued],
+                [ItemStates.Declared, ItemStates.Uploading, ItemStates.Queued, ItemStates.Tagging],
                 ct).ConfigureAwait(false);
             foreach (var itemKey in cancelled)
             {
@@ -885,19 +898,6 @@ public sealed partial class JobStore : IAsyncDisposable
 
             await tx.CommitAsync(ct).ConfigureAwait(false);
             return (taggingRemains, released);
-        }
-        finally
-        {
-            _mutex.Release();
-        }
-    }
-
-    public async Task<bool> HasTaggingItemAsync(string jobId, CancellationToken ct = default)
-    {
-        await _mutex.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            return await HasTaggingItemNoLockAsync(jobId, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -1077,9 +1077,7 @@ public sealed partial class JobStore : IAsyncDisposable
                 }
             }
 
-            // Cancelled is terminal before the in-flight image has a seq. done stays false until that row exists.
-            var tagging = await HasTaggingItemNoLockAsync(jobId, ct).ConfigureAwait(false);
-            var done = JobStates.IsTerminal(jobState) && !tagging && pageLastSeq >= jobLastSeq;
+            var done = JobStates.IsTerminal(jobState) && pageLastSeq >= jobLastSeq;
             return new JobResultsPage(pageLastSeq, done, results);
         }
         finally
@@ -1259,17 +1257,35 @@ public sealed partial class JobStore : IAsyncDisposable
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
-    private async Task<bool> HasTaggingItemNoLockAsync(string jobId, CancellationToken ct)
+    /// <summary>
+    /// True when cancel (or an earlier skipped row) already stored this item's result.
+    /// The caller must not allocate another seq or overwrite that row.
+    /// </summary>
+    private async Task<bool> LateResultAlreadySettledInTxAsync(
+        SqliteTransaction tx,
+        string jobId,
+        string itemKey,
+        CancellationToken ct)
     {
         await using var cmd = _connection.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = """
-            SELECT COUNT(*)
-            FROM job_items
-            WHERE job_id = $jobId AND state = $tagging;
+            SELECT j.state, i.state
+            FROM jobs j
+            LEFT JOIN job_items i ON i.job_id = j.job_id AND i.item_key = $key
+            WHERE j.job_id = $jobId;
             """;
         cmd.Parameters.AddWithValue("$jobId", jobId);
-        cmd.Parameters.AddWithValue("$tagging", ItemStates.Tagging);
-        return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false)) > 0;
+        cmd.Parameters.AddWithValue("$key", itemKey);
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        if (!await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            return false;
+        }
+
+        var jobState = reader.GetString(0);
+        var itemState = reader.IsDBNull(1) ? null : reader.GetString(1);
+        return jobState == JobStates.Cancelled || itemState == ItemStates.Skipped;
     }
 
     private async Task<int> CountItemsInTxAsync(

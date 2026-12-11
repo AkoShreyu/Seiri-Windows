@@ -335,6 +335,38 @@ public class TaggerRunnerTests : IDisposable
         Assert.False(await CrashLimitedAsync(session, hello, "job-2", 3));
     }
 
+    [Fact(Timeout = 20000)]
+    public async Task ClearJobRestarts_returns_while_a_tag_is_in_progress()
+    {
+        await using var session = new TaggerSession();
+        var hello = CreateHello();
+        await session.EnsureStartedAsync(hello, FakeWorkerPath(), jobId: "job-1");
+
+        using var cts = new CancellationTokenSource();
+        var hanging = session.TagAsync(@"C:\fake\hang.png", "h", cancellationToken: cts.Token);
+        await Task.Delay(1000);
+        Assert.False(hanging.IsCompleted, "Hang tag finished before the gate was held.");
+
+        // A second tag blocks on the same gate, so the hang is inside TagAsync.
+        var blocked = session.TagAsync(@"C:\fake\after-clear.png", "ok");
+        await Task.Delay(500);
+        Assert.False(blocked.IsCompleted, "Second tag ran; the hang tag is not holding the gate.");
+
+        var started = Stopwatch.StartNew();
+        var clear = session.ClearJobRestartsAsync("job-1");
+        var winner = await Task.WhenAny(clear, Task.Delay(TimeSpan.FromSeconds(2)));
+        Assert.Same(clear, winner);
+        await clear;
+        Assert.True(started.Elapsed < TimeSpan.FromSeconds(1), $"clear took {started.Elapsed}");
+        Assert.False(hanging.IsCompleted);
+        Assert.False(blocked.IsCompleted);
+
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => hanging);
+        var ok = await blocked;
+        Assert.Equal("general", ok.Rating?.Name);
+    }
+
     [Fact(Timeout = 30000)]
     public async Task TaggerSession_counts_failed_starts_per_job_and_does_not_start_once_capped()
     {

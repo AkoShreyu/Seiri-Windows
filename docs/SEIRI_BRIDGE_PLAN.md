@@ -243,7 +243,7 @@ Base: `https://<host>:47821/v1`. JSON UTF-8, camelCase. Header `X-Seiri-Protocol
 | `HEAD /jobs/{jobId}/items/{itemKey}/proxy` | yes | Returns `Upload-Offset` (bytes already stored) |
 | `GET /jobs/{jobId}/results?after=<seq>&limit=500` | yes | Incremental results |
 | `POST /jobs/{jobId}/ack` `{upToSeq}` | yes | Phone has written results ≤ seq; PC may purge |
-| `POST /jobs/{jobId}/cancel` | yes | Stop after current image; finished results stay fetchable |
+| `POST /jobs/{jobId}/cancel` | yes | Cancel now; open items, including the image in progress, are reported skipped/cancelled; finished results stay fetchable |
 | `DELETE /jobs/{jobId}` | yes | Forget the job and all its spool/results |
 | `PUT /jobs/{jobId}/items/{itemKey}/original?offset=N` + `HEAD` | yes | **Phase 6 only:** backup stage, same semantics as `proxy`. The first chunk (`offset=0`) requires `X-Content-SHA256`. Hash dedupe matches only files stored for the same device. |
 

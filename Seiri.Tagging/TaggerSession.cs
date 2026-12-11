@@ -8,12 +8,14 @@ namespace Seiri.Tagging;
 /// Keeps the worker warm across items. Crashes, retryable failures, and failed starts
 /// each count toward <see cref="TaggerWorkerClient.MaxRestartsPerJob"/> for that job id.
 /// A job's count survives a clean stop and other jobs. It is dropped when
-/// <see cref="ClearJobRestartsAsync"/> runs, or when the hello or worker executable changes.
+/// <see cref="ClearJobRestartsAsync"/> runs (that does not wait for an in-flight tag),
+/// or when the hello or worker executable changes.
 /// </summary>
 public sealed class TaggerSession : IAsyncDisposable
 {
     private readonly TaggerWorkerClient _client;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly object _restartLock = new();
     private readonly Dictionary<string, int> _restartsByJob = new(StringComparer.Ordinal);
     private TaggerHello? _hello;
     private string? _workerExePath;
@@ -49,7 +51,10 @@ public sealed class TaggerSession : IAsyncDisposable
             var sameConfig = IsSameConfig(hello, exe);
             if (!sameConfig)
             {
-                _restartsByJob.Clear();
+                lock (_restartLock)
+                {
+                    _restartsByJob.Clear();
+                }
             }
 
             _activeJobKey = jobKey;
@@ -198,23 +203,21 @@ public sealed class TaggerSession : IAsyncDisposable
 
     /// <summary>
     /// Drops one job's restart count. Call when that job finishes or is cancelled.
+    /// Does not take the tag gate, so cancel and delete stay immediate while a tag is in progress.
     /// </summary>
-    public async Task ClearJobRestartsAsync(string? jobId)
+    public Task ClearJobRestartsAsync(string? jobId)
     {
         if (_disposed || string.IsNullOrEmpty(jobId))
         {
-            return;
+            return Task.CompletedTask;
         }
 
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try
+        lock (_restartLock)
         {
             _restartsByJob.Remove(jobId);
         }
-        finally
-        {
-            _gate.Release();
-        }
+
+        return Task.CompletedTask;
     }
 
     public async ValueTask DisposeAsync()
@@ -234,14 +237,22 @@ public sealed class TaggerSession : IAsyncDisposable
         && string.Equals(_workerExePath, exe, StringComparison.OrdinalIgnoreCase)
         && string.Equals(TaggerProtocol.Write(_hello), TaggerProtocol.Write(hello), StringComparison.Ordinal);
 
-    private int RestartCount(string jobKey) =>
-        _restartsByJob.TryGetValue(jobKey, out var count) ? count : 0;
+    private int RestartCount(string jobKey)
+    {
+        lock (_restartLock)
+        {
+            return _restartsByJob.TryGetValue(jobKey, out var count) ? count : 0;
+        }
+    }
 
     private int IncrementRestarts(string jobKey)
     {
-        var count = RestartCount(jobKey) + 1;
-        _restartsByJob[jobKey] = count;
-        return count;
+        lock (_restartLock)
+        {
+            var count = (_restartsByJob.TryGetValue(jobKey, out var existing) ? existing : 0) + 1;
+            _restartsByJob[jobKey] = count;
+            return count;
+        }
     }
 
     private static bool IsCountedStartFailure(Exception ex, CancellationToken cancellationToken)

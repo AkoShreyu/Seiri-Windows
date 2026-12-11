@@ -129,8 +129,7 @@ public sealed class JobEngine : IAsyncDisposable
             var status = await _store.GetJobStatusAsync(jobId, ct: ct).ConfigureAwait(false);
             if (status is not null
                 && JobStates.IsTerminal(status.State)
-                && upToSeq >= status.LastSeq
-                && !await _store.HasTaggingItemAsync(jobId, ct).ConfigureAwait(false))
+                && upToSeq >= status.LastSeq)
             {
                 _spool.DeleteJobFolder(jobId);
             }
@@ -241,8 +240,9 @@ public sealed class JobEngine : IAsyncDisposable
 
     private async Task ProcessItemAsync(QueuedWorkItem item, CancellationToken ct)
     {
-        // Delete the spool only after the item is tagged or failed. A shutdown
-        // cancellation leaves the file so startup can requeue the still-tagging item.
+        // Delete the spool once this attempt finishes, including when cancel already
+        // stored skipped/cancelled and the late tag result is dropped. Shutdown
+        // cancellation leaves the file so startup can requeue a still-tagging item.
         var deleteSpool = false;
         try
         {
