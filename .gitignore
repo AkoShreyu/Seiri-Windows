@@ -3,7 +3,6 @@
 [Oo]bj/
 [Dd]ebug/
 [Rr]elease/
-Seiri.Tests/
 .vs/
 *.user
 *.suo
@@ -59,9 +58,11 @@ dist/
 references/
 screenshots/
 *.ps1
+!PublishPortable.ps1
 *.bat
+!PublishPortable.bat
 *.json
 *.md
 !CHANGELOG.md
 !README.md
-test-library/
+test-library/thumbnail/

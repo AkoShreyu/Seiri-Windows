@@ -43,4 +43,8 @@
     <Platform Solution="*|x64" Project="Any CPU" />
     <Platform Solution="*|ARM64" Project="Any CPU" />
   </Project>
+  <Project Path="tools/PatchSqlitePackageProbe/PatchSqlitePackageProbe.csproj">
+    <Platform Solution="*|x64" Project="Any CPU" />
+    <Platform Solution="*|ARM64" Project="Any CPU" />
+  </Project>
 </Solution>
