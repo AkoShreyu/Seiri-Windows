@@ -41,8 +41,14 @@ internal static class Program
 
                 if (hello.Provider.Equals("FatalOnHello", StringComparison.OrdinalIgnoreCase))
                 {
+                    File.AppendAllText(Path.Combine(appHome, "fatal-hello-starts.log"), "1\n");
                     await stdout.WriteLineAsync(TaggerProtocol.Write(new TaggerFatal { Message = "Simulated hello failure" }));
                     return 2;
+                }
+
+                if (hello.Provider.Equals("SlowHello", StringComparison.OrdinalIgnoreCase))
+                {
+                    await Task.Delay(700).ConfigureAwait(false);
                 }
 
                 var ready = new TaggerReady
@@ -71,7 +77,7 @@ internal static class Program
             if (op.Equals(TaggerProtocol.Tag, StringComparison.OrdinalIgnoreCase))
             {
                 var tag = TaggerProtocol.Deserialize<TaggerTag>(json);
-                var action = Path.GetFileName(tag.Path);
+                var action = Path.GetFileName(tag.Path.Replace('\\', '/'));
                 if (File.Exists(tag.Path) && new FileInfo(tag.Path).Length <= 256)
                 {
                     var content = (await File.ReadAllTextAsync(tag.Path)).Trim();
@@ -79,6 +85,12 @@ internal static class Program
                     {
                         action = content;
                     }
+                }
+
+                if (action.StartsWith("hang", StringComparison.OrdinalIgnoreCase))
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan).ConfigureAwait(false);
+                    continue;
                 }
 
                 if (action.StartsWith("crash-always", StringComparison.OrdinalIgnoreCase))

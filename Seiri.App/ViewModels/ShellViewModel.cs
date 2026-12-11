@@ -28,7 +28,7 @@ public partial class ShellViewModel : ObservableObject
     private readonly object _rescanLock = new();
     private readonly SemaphoreSlim _libraryUi = new(1, 1);
     private bool _rescanRunning;
-    private string? _rescanQueued;
+    private readonly HashSet<string> _rescanQueued = new(StringComparer.OrdinalIgnoreCase);
     private int _libraryJobId;
     private int _libraryJobClosed;
     private long _lastLibraryReportMs;
@@ -718,11 +718,16 @@ public partial class ShellViewModel : ObservableObject
 
     public Task DeleteItemAsync(MediaItem item) => _libraries.DeleteItemAsync(item);
 
+    public Task<bool> RelPathExistsAsync(MediaItem item, string relPath) => _libraries.RelPathExistsAsync(item, relPath);
+
     public Task RenameItemAsync(MediaItem item, RenamePlan plan) => _libraries.RenameItemAsync(item, plan);
 
     public Task SetFavoriteAsync(MediaItem item, bool value) => _libraries.SetFavoriteAsync(item, value);
 
     public Task<IReadOnlyList<MediaItem>> QueryAsync(MediaQuery query) => _libraries.QueryAsync(query);
+
+    public Task<IReadOnlyList<MediaItem>> QueryOpenLibraryAsync(MediaQuery query) =>
+        _libraries.QueryOpenLibraryAsync(query);
 
     public Task<int> CountAsync(MediaQuery query) => _libraries.CountAsync(query);
 
@@ -958,39 +963,35 @@ public partial class ShellViewModel : ObservableObject
         {
             if (_rescanRunning)
             {
-                _rescanQueued = root;
+                _rescanQueued.Add(root);
                 return;
             }
 
             _rescanRunning = true;
         }
 
-        try
+        while (true)
         {
-            while (true)
+            try
             {
                 await RescanAsync(root).ConfigureAwait(true);
-                lock (_rescanLock)
-                {
-                    if (_rescanQueued is null)
-                    {
-                        _rescanRunning = false;
-                        return;
-                    }
-
-                    root = _rescanQueued;
-                    _rescanQueued = null;
-                }
             }
-        }
-        catch (Exception ex)
-        {
+            catch (Exception ex)
+            {
+                AppLog.Error($"watch rescan {root}", ex);
+            }
+
             lock (_rescanLock)
             {
-                _rescanRunning = false;
-            }
+                if (_rescanQueued.Count == 0)
+                {
+                    _rescanRunning = false;
+                    return;
+                }
 
-            AppLog.Error($"watch rescan {root}", ex);
+                root = _rescanQueued.First();
+                _rescanQueued.Remove(root);
+            }
         }
     }
 
@@ -1135,11 +1136,9 @@ public partial class ShellViewModel : ObservableObject
         var cts = _taggingCts = new CancellationTokenSource();
         _hasher.Pause();
         var yieldGpu = ExecutionProviders.WantsDirectMl(Settings.ExecutionProvider);
-        var previousHardware = Settings.HardwareAcceleration;
         if (yieldGpu)
         {
             GpuWork.BeginUiYield();
-            Settings.HardwareAcceleration = false;
             Gallery.NotifyImageSourceChanged();
             TaggingMessage = "Preparing GPU…";
             await Task.Delay(1000);
@@ -1199,7 +1198,6 @@ public partial class ShellViewModel : ObservableObject
             _hasher.Resume();
             if (yieldGpu)
             {
-                Settings.HardwareAcceleration = previousHardware;
                 GpuWork.EndUiYield();
                 Gallery.NotifyImageSourceChanged();
             }

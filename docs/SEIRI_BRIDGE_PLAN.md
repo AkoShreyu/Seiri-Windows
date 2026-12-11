@@ -243,9 +243,9 @@ Base: `https://<host>:47821/v1`. JSON UTF-8, camelCase. Header `X-Seiri-Protocol
 | `HEAD /jobs/{jobId}/items/{itemKey}/proxy` | yes | Returns `Upload-Offset` (bytes already stored) |
 | `GET /jobs/{jobId}/results?after=<seq>&limit=500` | yes | Incremental results |
 | `POST /jobs/{jobId}/ack` `{upToSeq}` | yes | Phone has written results ≤ seq; PC may purge |
-| `POST /jobs/{jobId}/cancel` | yes | Stop after current image; finished results stay fetchable |
+| `POST /jobs/{jobId}/cancel` | yes | Cancel now; open items, including the image in progress, are reported skipped/cancelled; finished results stay fetchable |
 | `DELETE /jobs/{jobId}` | yes | Forget the job and all its spool/results |
-| `PUT /jobs/{jobId}/items/{itemKey}/original?offset=N` + `HEAD` | yes | **Phase 6 only:** backup stage, same semantics as `proxy` |
+| `PUT /jobs/{jobId}/items/{itemKey}/original?offset=N` + `HEAD` | yes | **Phase 6 only:** backup stage, same semantics as `proxy`. The first chunk (`offset=0`) requires `X-Content-SHA256`. Hash dedupe matches only files stored for the same device. |
 
 No WebSocket/SSE in v1: polling `GET /jobs/{id}` every ~2 s plus `results?after=` is enough on a LAN and survives process kills. (SSE can be added later without breaking v1.)
 
@@ -325,7 +325,7 @@ Item: `declared → uploading → queued → tagging → tagged | failed | skipp
 `sidecar` is the **exact text to write** (profile applied on the PC). `tagCount` lets the phone show the badge without parsing. `modelSig` is stored for provenance (Phase 7) and shown in the job summary.
 
 ### 5.6 Errors
-`{"error":{"code":"hash_mismatch","message":"...","retryAfterSec":null}}` with HTTP status. Codes: `unauthorized`, `device_revoked`, `pairing_closed`, `pairing_failed`, `protocol_unsupported`, `busy`, `too_many_jobs`, `too_large`, `unsupported_type`, `hash_mismatch`, `disk_full`, `not_found`, `model_missing`, `decode_failed`, `worker_crashed`, `cancelled`.
+`{"error":{"code":"hash_mismatch","message":"...","retryAfterSec":null}}` with HTTP status. Codes: `unauthorized`, `backup_unavailable`, `device_revoked`, `pairing_closed`, `pairing_failed`, `protocol_unsupported`, `busy`, `too_many_jobs`, `too_large`, `unsupported_type`, `hash_mismatch`, `disk_full`, `not_found`, `model_missing`, `decode_failed`, `worker_crashed`, `cancelled`.
 
 ### 5.7 Versioning and compatibility
 - `GET /info` → `protocol:{min,max}`; the phone sends the version it speaks. Within a major version only **additive** changes (new optional fields, new endpoints); unknown JSON fields are ignored on both sides.
@@ -379,10 +379,10 @@ Produced by the existing `SidecarFormat.Format(IReadOnlyList<TagRecord>, AppSett
 - Command line: `--settings` (or a second-instance handshake) brings the settings window to the front. The WinUI app uses this from its "Phone tagging" section (§6.10).
 
 ### 6.7 Backup (Phase 6, optional)
-- Gate: global "Allow backups from phones" (default **off**) + per-device `allowBackup` + a **backup root** folder (user chosen) + quota (default: stop and warn below 5 GB free).
+- Gate: global "Allow backups from phones" (default **off**) + per-device `allowBackup` + a **backup root** folder (user chosen) + quota (default: stop and warn below 5 GB free). Backup disabled, device not allowed, or a missing/empty backup root returns HTTP 403 `backup_unavailable` (not `unauthorized`). `GET /info` reports `backup.allowed=false` in those cases.
 - Layout: `<BackupRoot>\<DeviceName>\<albumRelPath>\<fileName>` where `albumRelPath` = the album's path relative to the phone's shared storage root (e.g. `Pictures\Reddit`, `DCIM\Instagram`, `Download`), **sanitized** per §4. Using the relative path (not just the leaf name) avoids two different albums both called `Download`.
-- **Dedupe:** `backup_index(sha256_original, relPath)` in `bridge.db`. If the same hash is already stored anywhere ⇒ skip upload (`state:"stored"`) and record the new path as an alias (don't copy twice). Same name, different hash ⇒ `name (2).ext` (or `name~<hash8>.ext`).
-- The `.txt` next to each backed-up image is written with the **desktop** profile via `SidecarStore.AtomicWrite`, so the copy is a ready-to-open Seiri library. If a `.txt` already exists there, apply `retagPolicy` from `bridge.json` (default **merge**: parse + append unique tags, keep file order; **replace** overwrites). The tray offers "Open backup folder"; adding it as a library in the full app is manual (the bridge never edits `libraries.json`).
+- **Dedupe:** `backup_index(sha256_original, relPath)` in `bridge.db`. If the same hash is already stored **for the same device** ⇒ skip upload (`state:"stored"`) and record the new path as an alias (don't copy twice). A dedupe hit never returns or rewrites another device's file. Same name, different hash ⇒ `name (2).ext` (or `name~<hash8>.ext`). The first chunk (`offset=0`) requires `X-Content-SHA256`.
+- The `.txt` next to each backed-up image is written with the **desktop** profile via `SidecarStore.AtomicWrite`, so the copy is a ready-to-open Seiri library. If a `.txt` already exists there, apply the job's stored `options.policy` (**merge**: parse + append unique tags, keep file order; **replace** overwrites). If the job has no policy, fall back to `retagPolicy` in `bridge.json` (default **merge**). The tray offers "Open backup folder"; adding it as a library in the full app is manual (the bridge never edits `libraries.json`).
 - Originals are uploaded **after** tagging completes for that item, with lower priority, resumable (`PUT …/original?offset=`), verified by SHA-256, `fsync` + atomic move into place.
 
 ### 6.8 Windows Firewall / network
@@ -414,7 +414,7 @@ The tray settings window is the place that edits every key below. Defaults are l
 | `port` | `47821` | Restart the listener after a change. |
 | `allowTailscale` | `false` | Adds `100.64.0.0/10` to the LAN filter. |
 | Devices | (none) | Stored in `bridge.db`. UI: name, platform, last seen, **Revoke**, `requireApproval` (default false), `allowBackup` (default = global backup flag). |
-| `retagPolicy` | `"merge"` | `merge` or `replace`. Used when writing a **backup** `.txt` over an existing file. The phone has its own write-back setting. |
+| `retagPolicy` | `"merge"` | `merge` or `replace`. Fallback when a job has no stored `options.policy`. Backup `.txt` files use the job's policy. The phone has its own write-back setting. |
 | `pauseOnFullscreen` | `true` | Pause tagging while a fullscreen game/app is running (§6.5). |
 | `lowPriority` | `true` | Worker process at `BelowNormal`. |
 | `keepAwakeDuringJobs` | `true` | `SetThreadExecutionState` while a job is queued or running. |

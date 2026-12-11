@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Seiri.Core.Models;
+using Seiri.Core.Tagging;
 using Seiri.Tagging;
 
 namespace Seiri.Bridge.Tests;
@@ -294,5 +295,528 @@ public class JobEngineTests : IDisposable
         var third = await store.TryDequeueNextWorkItemAsync(lastDeviceId: second.DeviceId);
         Assert.NotNull(third);
         Assert.Equal("dev-a", third.DeviceId);
+    }
+
+    [Fact]
+    public async Task CancelJob_writes_a_skipped_cancelled_result_for_each_open_item()
+    {
+        var home = SetupHomeWithInstalledModel();
+        var bridgeStore = new BridgeSettingsStore(home);
+        var settings = bridgeStore.Load();
+        var spool = new SpoolManager(home.ResolveSpoolDirectory(settings));
+        await using var store = new JobStore(home.BridgeDbPath);
+        await store.InitializeAsync();
+
+        var srcDir = Path.Combine(_tempDir, "cancel-src");
+        var taggedPath = CreateTestImage(srcDir, "tagged.png", "tagged-body");
+        var openPath = CreateTestImage(srcDir, "open.png", "open-body");
+        var taggedKey = Sha256Hex(taggedPath);
+        var openKey = Sha256Hex(openPath);
+        var declaredKey = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("declared-only")));
+
+        var created = await store.CreateOrGetJobAsync(
+            "dev-1",
+            Guid.NewGuid().ToString("D"),
+            new JobSourceSpec("Pictures/Cancel", "Cancel"),
+            new JobOptionsSpec("android", false, "merge"),
+            [
+                new JobItemInput(taggedKey, "png", "tagged.png", 4, 4, 8, 8, taggedPath),
+                new JobItemInput(openKey, "png", "open.png", 4, 4, 8, 8, openPath),
+                new JobItemInput(declaredKey, "png", "declared.png", 4, 4, 8, 8)
+            ],
+            new AppSettings(),
+            "sig",
+            30,
+            1024,
+            false,
+            spool);
+
+        await store.CompleteItemTaggedAsync(
+            new QueuedWorkItem(created.JobId, "dev-1", taggedKey, "android", string.Empty),
+            new TaggerOk
+            {
+                Id = taggedKey,
+                Tags = [new ScoredTag { Name = "1girl", Category = "general", Score = 0.9f, ModelId = "t" }]
+            },
+            "sig",
+            new AppSettings());
+
+        await store.CancelJobAsync(created.JobId);
+
+        var status = await store.GetJobStatusAsync(created.JobId);
+        Assert.NotNull(status);
+        Assert.Equal(JobStates.Cancelled, status.State);
+        Assert.Equal(1, status.Counts.Tagged);
+        Assert.Equal(2, status.Counts.Skipped);
+        Assert.Equal(3, status.LastSeq);
+
+        var page = await store.GetResultsAsync(created.JobId, 0, 50);
+        Assert.NotNull(page);
+        Assert.True(page.Done);
+        Assert.Equal(3, page.Results.Count);
+        Assert.Contains(page.Results, r => r.ItemKey == taggedKey && r.Status == ItemStates.Tagged && r.Error is null);
+        Assert.Contains(page.Results, r =>
+            r.ItemKey == openKey && r.Status == ItemStates.Skipped && r.Error == "cancelled");
+        Assert.Contains(page.Results, r =>
+            r.ItemKey == declaredKey && r.Status == ItemStates.Skipped && r.Error == "cancelled");
+    }
+
+    [Fact]
+    public async Task Cancel_settles_the_tagging_item_and_ignores_a_late_tag_result()
+    {
+        var home = new HomeResolver(_tempDir);
+        home.EnsureCreated();
+        var bridgeStore = new BridgeSettingsStore(home);
+        var settings = bridgeStore.Load();
+        settings.PauseOnFullscreen = false;
+        settings.DeleteSpoolAfterAck = true;
+        bridgeStore.Save(settings);
+        var appReader = new BridgeAppSettingsReader(home);
+        var spool = new SpoolManager(home.ResolveSpoolDirectory(settings));
+        var jobStore = new JobStore(home.BridgeDbPath);
+        var host = new BridgeTaggerHost(home, bridgeStore, appReader, "unused-worker.exe");
+        await using var engine = new JobEngine(home, bridgeStore, jobStore, spool, host);
+        await jobStore.InitializeAsync();
+
+        var srcDir = Path.Combine(_tempDir, "cancel-inflight");
+        var taggingPath = CreateTestImage(srcDir, "inflight.png", "inflight-body");
+        var queuedPath = CreateTestImage(srcDir, "waiting.png", "waiting-body");
+        var taggingKey = Sha256Hex(taggingPath);
+        var queuedKey = Sha256Hex(queuedPath);
+        var declaredKey = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("declared-only")));
+
+        var created = await jobStore.CreateOrGetJobAsync(
+            "dev-1",
+            Guid.NewGuid().ToString("D"),
+            new JobSourceSpec("Pictures/Cancel", "Cancel"),
+            new JobOptionsSpec("android", false, "merge"),
+            [
+                new JobItemInput(taggingKey, "png", "inflight.png", 4, 4, 8, 8, taggingPath),
+                new JobItemInput(queuedKey, "png", "waiting.png", 4, 4, 8, 8, queuedPath),
+                new JobItemInput(declaredKey, "png", "declared.png", 4, 4, 8, 8)
+            ],
+            new AppSettings(),
+            "sig",
+            30,
+            1024,
+            false,
+            spool);
+
+        var inflight = await jobStore.TryDequeueNextWorkItemAsync(lastDeviceId: null);
+        Assert.NotNull(inflight);
+        Assert.Equal(taggingKey, inflight.ItemKey);
+        var taggingSpool = spool.GetProxyPath(created.JobId, taggingKey, ".png");
+        var queuedSpool = spool.GetProxyPath(created.JobId, queuedKey, ".png");
+        Assert.True(File.Exists(taggingSpool));
+        Assert.True(File.Exists(queuedSpool));
+
+        await engine.CancelJobAsync(created.JobId);
+
+        // The in-flight file stays until TagAsync returns. The others are released now.
+        Assert.True(File.Exists(taggingSpool));
+        Assert.False(File.Exists(queuedSpool));
+
+        var status = await engine.GetJobStatusAsync(created.JobId);
+        Assert.NotNull(status);
+        Assert.Equal(JobStates.Cancelled, status.State);
+        Assert.Equal(3, status.Counts.Skipped);
+        Assert.Equal(0, status.Counts.Tagged);
+        Assert.Equal(3, status.LastSeq);
+
+        var mid = await engine.GetResultsAsync(created.JobId, 0, 50);
+        Assert.NotNull(mid);
+        Assert.True(mid.Done);
+        Assert.Equal(3, mid.LastSeq);
+        Assert.Equal(3, mid.Results.Count);
+        Assert.Contains(mid.Results, r =>
+            r.ItemKey == taggingKey && r.Status == ItemStates.Skipped && r.Error == "cancelled");
+        Assert.Contains(mid.Results, r =>
+            r.ItemKey == queuedKey && r.Status == ItemStates.Skipped && r.Error == "cancelled");
+        Assert.Contains(mid.Results, r =>
+            r.ItemKey == declaredKey && r.Status == ItemStates.Skipped && r.Error == "cancelled");
+        var taggingSeq = mid.Results.Single(r => r.ItemKey == taggingKey).Seq;
+
+        var poll = await engine.GetResultsAsync(created.JobId, mid.LastSeq, 50);
+        Assert.NotNull(poll);
+        Assert.Empty(poll.Results);
+        Assert.True(poll.Done);
+
+        await jobStore.CompleteItemTaggedAsync(
+            inflight,
+            new TaggerOk
+            {
+                Id = taggingKey,
+                Tags = [new ScoredTag { Name = "1girl", Category = "general", Score = 0.9f }]
+            },
+            "sig",
+            new AppSettings());
+        await jobStore.CompleteItemFailedAsync(inflight, "worker_crashed", "late failure", retryable: false);
+
+        var after = await engine.GetResultsAsync(created.JobId, 0, 50);
+        Assert.NotNull(after);
+        Assert.True(after.Done);
+        Assert.Equal(3, after.LastSeq);
+        Assert.Equal(3, after.Results.Count);
+        Assert.Contains(after.Results, r =>
+            r.ItemKey == taggingKey && r.Seq == taggingSeq && r.Status == ItemStates.Skipped && r.Error == "cancelled");
+        Assert.Equal(ItemStates.Skipped, await ReadItemStateForKeyAsync(home.BridgeDbPath, created.JobId, taggingKey));
+
+        var afterStatus = await engine.GetJobStatusAsync(created.JobId);
+        Assert.NotNull(afterStatus);
+        Assert.Equal(JobStates.Cancelled, afterStatus.State);
+        Assert.Equal(3, afterStatus.LastSeq);
+        Assert.Equal(3, afterStatus.Counts.Skipped);
+        Assert.Equal(0, afterStatus.Counts.Tagged);
+        Assert.Equal(0, afterStatus.Counts.Failed);
+    }
+
+    [Fact]
+    public async Task Restart_after_cancel_does_not_requeue_tagging_rows()
+    {
+        var home = new HomeResolver(_tempDir);
+        home.EnsureCreated();
+        var bridgeStore = new BridgeSettingsStore(home);
+        var settings = bridgeStore.Load();
+        settings.PauseOnFullscreen = false;
+        bridgeStore.Save(settings);
+        var appReader = new BridgeAppSettingsReader(home);
+        var spool = new SpoolManager(home.ResolveSpoolDirectory(settings));
+        var jobStore = new JobStore(home.BridgeDbPath);
+        var host = new BridgeTaggerHost(home, bridgeStore, appReader, "unused-worker.exe");
+        await using var engine = new JobEngine(home, bridgeStore, jobStore, spool, host);
+        await jobStore.InitializeAsync();
+
+        var srcDir = Path.Combine(_tempDir, "cancel-restart");
+        var taggingPath = CreateTestImage(srcDir, "inflight.png", "inflight-body");
+        var queuedPath = CreateTestImage(srcDir, "waiting.png", "waiting-body");
+        var taggingKey = Sha256Hex(taggingPath);
+        var queuedKey = Sha256Hex(queuedPath);
+        var declaredKey = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("declared-only")));
+
+        var created = await jobStore.CreateOrGetJobAsync(
+            "dev-1",
+            Guid.NewGuid().ToString("D"),
+            new JobSourceSpec("Pictures/Cancel", "Cancel"),
+            new JobOptionsSpec("android", false, "merge"),
+            [
+                new JobItemInput(taggingKey, "png", "inflight.png", 4, 4, 8, 8, taggingPath),
+                new JobItemInput(queuedKey, "png", "waiting.png", 4, 4, 8, 8, queuedPath),
+                new JobItemInput(declaredKey, "png", "declared.png", 4, 4, 8, 8)
+            ],
+            new AppSettings(),
+            "sig",
+            30,
+            1024,
+            false,
+            spool);
+
+        var inflight = await jobStore.TryDequeueNextWorkItemAsync(lastDeviceId: null);
+        Assert.NotNull(inflight);
+        Assert.Equal(taggingKey, inflight.ItemKey);
+        var taggingSpool = spool.GetProxyPath(created.JobId, taggingKey, ".png");
+        Assert.True(File.Exists(taggingSpool));
+
+        await engine.CancelJobAsync(created.JobId);
+        Assert.Equal(ItemStates.Skipped, await ReadItemStateForKeyAsync(home.BridgeDbPath, created.JobId, taggingKey));
+
+        var runningPath = CreateTestImage(srcDir, "still-running.png", "still-running");
+        var runningKey = Sha256Hex(runningPath);
+        var running = await jobStore.CreateOrGetJobAsync(
+            "dev-2",
+            Guid.NewGuid().ToString("D"),
+            new JobSourceSpec("Pictures/Live", "Live"),
+            new JobOptionsSpec("android", false, "merge"),
+            [new JobItemInput(runningKey, "png", "still-running.png", 4, 4, 8, 8, runningPath)],
+            new AppSettings(),
+            "sig",
+            30,
+            1024,
+            false,
+            spool);
+        var runningItem = await jobStore.TryDequeueNextWorkItemAsync(lastDeviceId: null);
+        Assert.NotNull(runningItem);
+        Assert.Equal(running.JobId, runningItem.JobId);
+        var runningSpool = spool.GetProxyPath(running.JobId, runningKey, ".png");
+        Assert.True(File.Exists(runningSpool));
+
+        await engine.DisposeAsync();
+
+        var leftoverJobId = Guid.NewGuid().ToString("D");
+        var leftoverKey = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("leftover-tagging")));
+        var leftoverSpool = spool.GetProxyPath(leftoverJobId, leftoverKey, ".png");
+        Directory.CreateDirectory(Path.GetDirectoryName(leftoverSpool)!);
+        await File.WriteAllTextAsync(leftoverSpool, "leftover");
+        var now = DateTimeOffset.UtcNow.ToString("O");
+        var skippedJson =
+            "{\"seq\":1,\"itemKey\":\"" + leftoverKey + "\",\"status\":\"skipped\",\"error\":\"cancelled\",\"message\":\"cancelled\"}";
+        await using (var conn = new SqliteConnection($"Data Source={home.BridgeDbPath};Pooling=False"))
+        {
+            await conn.OpenAsync();
+            await using (var pragma = conn.CreateCommand())
+            {
+                pragma.CommandText = "PRAGMA busy_timeout = 5000;";
+                await pragma.ExecuteNonQueryAsync();
+            }
+
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO jobs (job_id, client_job_id, device_id, state, profile, backup, policy, last_seq, created_at, updated_at)
+                VALUES ($jid, $cid, 'dev-3', 'cancelled', 'android', 0, 'merge', 1, $now, $now);
+                INSERT INTO job_items (
+                    job_id, item_key, state, ext, orig_name, orig_bytes, proxy_bytes, spool_path,
+                    error, error_message, seq, result_json, created_at, updated_at)
+                VALUES (
+                    $jid, $key, 'tagging', 'png', 'leftover.png', 4, 4, $spool,
+                    'cancelled', 'cancelled', 1, $json, $now, $now);
+                """;
+            cmd.Parameters.AddWithValue("$jid", leftoverJobId);
+            cmd.Parameters.AddWithValue("$cid", Guid.NewGuid().ToString("D"));
+            cmd.Parameters.AddWithValue("$key", leftoverKey);
+            cmd.Parameters.AddWithValue("$spool", leftoverSpool);
+            cmd.Parameters.AddWithValue("$json", skippedJson);
+            cmd.Parameters.AddWithValue("$now", now);
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        await using var restarted = new JobStore(home.BridgeDbPath);
+        await restarted.InitializeAsync();
+        var active = await restarted.RecoverOnStartupAsync(30, 30);
+        Assert.DoesNotContain(created.JobId, active);
+        Assert.DoesNotContain(leftoverJobId, active);
+        Assert.Contains(running.JobId, active);
+
+        var cancelled = await restarted.GetJobStatusAsync(created.JobId);
+        Assert.NotNull(cancelled);
+        Assert.Equal(JobStates.Cancelled, cancelled.State);
+        Assert.Equal(3, cancelled.Counts.Skipped);
+        Assert.Equal(0, cancelled.Counts.Uploaded);
+        Assert.Equal(ItemStates.Skipped, await ReadItemStateForKeyAsync(home.BridgeDbPath, created.JobId, taggingKey));
+        Assert.Equal(ItemStates.Skipped, await ReadItemStateForKeyAsync(home.BridgeDbPath, created.JobId, queuedKey));
+        Assert.Equal(ItemStates.Tagging, await ReadItemStateForKeyAsync(home.BridgeDbPath, leftoverJobId, leftoverKey));
+        Assert.Equal(ItemStates.Queued, await ReadItemStateForKeyAsync(home.BridgeDbPath, running.JobId, runningKey));
+
+        var page = await restarted.GetResultsAsync(created.JobId, 0, 50);
+        Assert.NotNull(page);
+        Assert.True(page.Done);
+        Assert.Equal(3, page.Results.Count);
+
+        var next = await restarted.TryDequeueNextWorkItemAsync(lastDeviceId: null);
+        Assert.NotNull(next);
+        Assert.Equal(running.JobId, next.JobId);
+        Assert.Equal(runningKey, next.ItemKey);
+        Assert.Null(await restarted.TryDequeueNextWorkItemAsync(next.DeviceId));
+
+        spool.SweepOrphans(active, TimeSpan.FromHours(24));
+        Assert.False(File.Exists(taggingSpool));
+        Assert.False(File.Exists(leftoverSpool));
+        Assert.True(File.Exists(runningSpool));
+    }
+
+    [Fact]
+    public async Task Engine_model_missing_fails_the_job_and_writes_retryable_result_rows()
+    {
+        var home = new HomeResolver(_tempDir);
+        home.EnsureCreated();
+        File.WriteAllText(
+            home.SettingsPath,
+            JsonSerializer.Serialize(
+                new AppSettings { ExecutionProvider = "CPU", EnabledModelIds = [], MaxTags = 32 },
+                new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
+
+        var bridgeStore = new BridgeSettingsStore(home);
+        var settings = bridgeStore.Load();
+        settings.PauseOnFullscreen = false;
+        bridgeStore.Save(settings);
+        var appReader = new BridgeAppSettingsReader(home);
+        var spool = new SpoolManager(home.ResolveSpoolDirectory(settings));
+        var jobStore = new JobStore(home.BridgeDbPath);
+        var host = new BridgeTaggerHost(home, bridgeStore, appReader, "unused-worker.exe");
+        await using var engine = new JobEngine(home, bridgeStore, jobStore, spool, host);
+        await engine.StartAsync();
+
+        var srcDir = Path.Combine(_tempDir, "nomodel");
+        var a = CreateTestImage(srcDir, "a.png", "a");
+        var b = CreateTestImage(srcDir, "b.png", "b");
+        var keyA = Sha256Hex(a);
+        var keyB = Sha256Hex(b);
+        var declaredKey = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("not-uploaded")));
+
+        var created = await engine.CreateJobAsync(
+            "dev-1",
+            Guid.NewGuid().ToString("D"),
+            new JobSourceSpec("Pictures/NoModel", "NoModel"),
+            new JobOptionsSpec("android", false, "merge"),
+            [
+                new JobItemInput(keyA, "png", "a.png", 4, 4, 8, 8, a),
+                new JobItemInput(keyB, "png", "b.png", 4, 4, 8, 8, b),
+                new JobItemInput(declaredKey, "png", "c.png", 4, 4, 8, 8)
+            ]);
+
+        var status = await engine.WaitForJobAsync(created.JobId);
+        Assert.Equal(JobStates.Failed, status.State);
+        Assert.Contains("model_missing", status.Message, StringComparison.Ordinal);
+        Assert.Equal(2, status.Counts.Failed);
+        Assert.Equal(2, status.LastSeq);
+
+        var page = await engine.GetResultsAsync(created.JobId, 0, 50);
+        Assert.NotNull(page);
+        Assert.True(page.Done);
+        Assert.Equal(2, page.Results.Count);
+        Assert.Contains(page.Results, r =>
+            r.ItemKey == keyA && r.Status == ItemStates.Failed && r.Error == "model_missing" && r.Retryable == true);
+        Assert.Contains(page.Results, r =>
+            r.ItemKey == keyB && r.Status == ItemStates.Failed && r.Error == "model_missing" && r.Retryable == true);
+        Assert.DoesNotContain(page.Results, r => r.ItemKey == declaredKey);
+    }
+
+    [Fact(Timeout = 60000)]
+    public async Task Engine_keeps_spool_file_when_shutdown_cancels_an_in_flight_item()
+    {
+        var home = SetupHomeWithInstalledModel();
+        var bridgeStore = new BridgeSettingsStore(home);
+        var appReader = new BridgeAppSettingsReader(home);
+        var settings = bridgeStore.Load();
+        settings.PauseOnFullscreen = false;
+        bridgeStore.Save(settings);
+        var spool = new SpoolManager(home.ResolveSpoolDirectory(settings));
+        var jobStore = new JobStore(home.BridgeDbPath);
+        var host = new BridgeTaggerHost(home, bridgeStore, appReader, FakeWorkerPath());
+        await using var engine = new JobEngine(home, bridgeStore, jobStore, spool, host);
+        await engine.StartAsync();
+
+        var srcDir = Path.Combine(_tempDir, "shutdown");
+        var img = CreateTestImage(srcDir, "hang.png", "hang");
+        var key = Sha256Hex(img);
+        var created = await engine.CreateJobAsync(
+            "dev-1",
+            Guid.NewGuid().ToString("D"),
+            new JobSourceSpec("Pictures/Shutdown", "Shutdown"),
+            new JobOptionsSpec("android", false, "merge"),
+            [new JobItemInput(key, "png", "hang.png", 4, 4, 8, 8, img)]);
+
+        var spoolPath = spool.GetProxyPath(created.JobId, key, ".png");
+        var sawTagging = false;
+        for (var i = 0; i < 100; i++)
+        {
+            if (await ReadItemStateAsync(home.BridgeDbPath, created.JobId) == ItemStates.Tagging)
+            {
+                sawTagging = true;
+                break;
+            }
+
+            await Task.Delay(50);
+        }
+
+        Assert.True(sawTagging, "Item never reached tagging.");
+        await Task.Delay(200);
+        await engine.DisposeAsync();
+
+        Assert.True(File.Exists(spoolPath));
+        Assert.Equal(ItemStates.Tagging, await ReadItemStateAsync(home.BridgeDbPath, created.JobId));
+
+        await File.WriteAllTextAsync(spoolPath, "ready-image");
+        var jobStore2 = new JobStore(home.BridgeDbPath);
+        var host2 = new BridgeTaggerHost(home, bridgeStore, appReader, FakeWorkerPath());
+        await using var engine2 = new JobEngine(home, bridgeStore, jobStore2, spool, host2);
+        await engine2.StartAsync();
+
+        var status = await engine2.WaitForJobAsync(created.JobId);
+        Assert.Equal(JobStates.Completed, status.State);
+        Assert.Equal(1, status.Counts.Tagged);
+        var spoolDeleted = false;
+        for (var i = 0; i < 50 && !spoolDeleted; i++)
+        {
+            spoolDeleted = !File.Exists(spoolPath);
+            if (!spoolDeleted)
+            {
+                await Task.Delay(20);
+            }
+        }
+
+        Assert.True(spoolDeleted);
+    }
+
+    private static async Task<string?> ReadItemStateAsync(string dbPath, string jobId)
+    {
+        await using var conn = new SqliteConnection($"Data Source={dbPath};Pooling=False");
+        await conn.OpenAsync();
+        await using (var pragma = conn.CreateCommand())
+        {
+            pragma.CommandText = "PRAGMA busy_timeout = 5000;";
+            await pragma.ExecuteNonQueryAsync();
+        }
+
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT state FROM job_items WHERE job_id = $id;";
+        cmd.Parameters.AddWithValue("$id", jobId);
+        return await cmd.ExecuteScalarAsync() as string;
+    }
+
+    private static async Task<string?> ReadItemStateForKeyAsync(string dbPath, string jobId, string itemKey)
+    {
+        await using var conn = new SqliteConnection($"Data Source={dbPath};Pooling=False");
+        await conn.OpenAsync();
+        await using (var pragma = conn.CreateCommand())
+        {
+            pragma.CommandText = "PRAGMA busy_timeout = 5000;";
+            await pragma.ExecuteNonQueryAsync();
+        }
+
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT state FROM job_items WHERE job_id = $id AND item_key = $key;";
+        cmd.Parameters.AddWithValue("$id", jobId);
+        cmd.Parameters.AddWithValue("$key", itemKey);
+        return await cmd.ExecuteScalarAsync() as string;
+    }
+
+    [Fact(Timeout = 120000)]
+    public async Task Engine_stops_job_after_worker_restart_cap_and_writes_result_rows()
+    {
+        var home = SetupHomeWithInstalledModel();
+        var bridgeStore = new BridgeSettingsStore(home);
+        var appReader = new BridgeAppSettingsReader(home);
+        var settings = bridgeStore.Load();
+        settings.PauseOnFullscreen = false;
+        bridgeStore.Save(settings);
+        var spool = new SpoolManager(home.ResolveSpoolDirectory(settings));
+        var jobStore = new JobStore(home.BridgeDbPath);
+        var host = new BridgeTaggerHost(home, bridgeStore, appReader, FakeWorkerPath());
+
+        await using var engine = new JobEngine(home, bridgeStore, jobStore, spool, host);
+        await engine.StartAsync();
+
+        var srcDir = Path.Combine(_tempDir, "crash-src");
+        var count = TaggerWorkerClient.MaxRestartsPerJob + 2;
+        var inputs = new List<JobItemInput>();
+        for (var i = 1; i <= count; i++)
+        {
+            var path = CreateTestImage(srcDir, $"crash-always-{i}.png", $"crash-always-{i}");
+            inputs.Add(new JobItemInput(Sha256Hex(path), "png", $"crash-always-{i}.png", 10, 10, 448, 336, path));
+        }
+
+        var create = await engine.CreateJobAsync(
+            "dev-1",
+            Guid.NewGuid().ToString("D"),
+            new JobSourceSpec("Pictures/Test", "Test"),
+            new JobOptionsSpec("android", false, "merge"),
+            inputs);
+
+        var status = await engine.WaitForJobAsync(create.JobId);
+        Assert.Equal(JobStates.CompletedWithErrors, status.State);
+        Assert.Equal(count, status.Counts.Total);
+        Assert.Equal(0, status.Counts.Tagged);
+        Assert.Equal(count, status.Counts.Failed);
+        Assert.Equal(count, status.LastSeq);
+
+        var page = await engine.GetResultsAsync(create.JobId, 0, 500);
+        Assert.NotNull(page);
+        Assert.True(page.Done);
+        Assert.Equal(count, page.Results.Count);
+        Assert.All(page.Results, r => Assert.Equal("worker_crashed", r.Error));
+        Assert.Equal(2, page.Results.Count(r =>
+            r.Message != null && r.Message.Contains("crashed repeatedly", StringComparison.OrdinalIgnoreCase)));
+        Assert.All(
+            page.Results.Where(r => r.Message != null && r.Message.Contains("crashed repeatedly", StringComparison.OrdinalIgnoreCase)),
+            r => Assert.False(r.Retryable));
     }
 }

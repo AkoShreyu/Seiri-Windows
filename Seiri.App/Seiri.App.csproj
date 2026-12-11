@@ -134,6 +134,8 @@
     </PropertyGroup>
     <ItemGroup>
       <_BridgeFiles Include="$(_BridgeDir)\Seiri.Bridge.*" Condition="'$(_BridgeDir)' != ''" />
+      <!-- Bridge-only dependency (QR pairing window); Seiri.App does not reference it itself. -->
+      <_BridgeFiles Include="$(_BridgeDir)\Net.Codecrete.QrCodeGenerator.dll" Condition="'$(_BridgeDir)' != '' and Exists('$(_BridgeDir)\Net.Codecrete.QrCodeGenerator.dll')" />
     </ItemGroup>
     <Copy SourceFiles="@(_BridgeFiles)"
           DestinationFolder="$(OutDir)"

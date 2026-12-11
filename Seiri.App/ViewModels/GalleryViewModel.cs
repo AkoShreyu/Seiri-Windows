@@ -58,6 +58,9 @@ public partial class GalleryViewModel : ObservableObject
 
     private readonly HashSet<string> _selectedKeys = new(StringComparer.Ordinal);
 
+    private const string PeerLookupFailedMessage =
+        "Could not check whether another file uses this sidecar, so it was left in place.";
+
     [ObservableProperty]
     public partial MediaKindFilter KindFilter { get; set; } = MediaKindFilter.All;
 
@@ -999,17 +1002,17 @@ public partial class GalleryViewModel : ObservableObject
         if (query.DateExact is { } exact)
         {
             FilterDateMode = 3;
-            FilterDate = new DateTimeOffset(exact, TimeSpan.Zero);
+            FilterDate = LocalDay.AtLocalMidnight(exact);
         }
         else if (query.DateAfter is { } after)
         {
             FilterDateMode = 1;
-            FilterDate = new DateTimeOffset(after, TimeSpan.Zero);
+            FilterDate = LocalDay.AtLocalMidnight(after);
         }
         else if (query.DateBefore is { } before)
         {
             FilterDateMode = 2;
-            FilterDate = new DateTimeOffset(before, TimeSpan.Zero);
+            FilterDate = LocalDay.AtLocalMidnight(before);
         }
         else
         {
@@ -1703,24 +1706,7 @@ public partial class GalleryViewModel : ObservableObject
             return;
         }
 
-        _shell.PauseWatcher();
-        try
-        {
-            foreach (var item in items)
-            {
-                await DeleteFilesAsync(item, permanent);
-                await _shell.DeleteItemAsync(item);
-            }
-        }
-        catch (Exception ex)
-        {
-            AppLog.Error("DeleteSelected", ex);
-            _shell.ErrorMessage = "Could not delete every selected file.";
-        }
-        finally
-        {
-            _shell.ResumeWatcher();
-        }
+        await DeleteListedAsync(items, permanent, "DeleteSelected");
 
         _selectedKeys.Clear();
         SelectedItem = null;
@@ -1736,19 +1722,7 @@ public partial class GalleryViewModel : ObservableObject
             return;
         }
 
-        _shell.PauseWatcher();
-        try
-        {
-            foreach (var item in items)
-            {
-                await DeleteFilesAsync(item, permanent: false);
-                await _shell.DeleteItemAsync(item);
-            }
-        }
-        finally
-        {
-            _shell.ResumeWatcher();
-        }
+        await DeleteListedAsync(items, permanent: false, "RecycleItems");
 
         await RefreshAsync();
     }
@@ -1763,28 +1737,57 @@ public partial class GalleryViewModel : ObservableObject
 
         var item = SelectedItem;
         var plan = MediaPaths.PlanRename(item, stem);
-        var dest = GeneratedLayout.ToFullPath(item.LibraryRoot, plan.RelPath);
-        if (File.Exists(dest))
+        var destImage = GeneratedLayout.ToFullPath(item.LibraryRoot, plan.RelPath);
+        var sourceSidecar = GeneratedLayout.ToFullPath(item.LibraryRoot, MediaPaths.SidecarRelative(item));
+        var destSidecar = GeneratedLayout.ToFullPath(item.LibraryRoot, plan.SidecarRel);
+        var sourceThumb = item.ThumbFullPath;
+        var destThumb = GeneratedLayout.ToFullPath(item.LibraryRoot, plan.ThumbRel);
+        if (MediaRename.DestinationOccupied(item.FullPath, destImage)
+            || MediaRename.DestinationOccupied(sourceSidecar, destSidecar)
+            || MediaRename.DestinationOccupied(sourceThumb, destThumb))
         {
             _shell.ErrorMessage = "A file with that name already exists.";
             return;
         }
 
+        if (await _shell.RelPathExistsAsync(item, plan.RelPath))
+        {
+            _shell.ErrorMessage = "That name is already in the library.";
+            return;
+        }
+
+        var (peers, lookupFailed) = await LoadPeersAsync(item.LibraryRoot);
+        var sharedSidecar = !lookupFailed && SidecarFormat.SharedWithAnother(
+            item.RelPath,
+            item.SidecarRel,
+            peers.Select(i => (i.RelPath, i.SidecarRel)));
+        var moves = new List<MediaRename.Move>
+        {
+            new(item.FullPath, destImage),
+            new(sourceSidecar, destSidecar, lookupFailed || sharedSidecar)
+        };
+        if (!string.IsNullOrEmpty(sourceThumb))
+        {
+            moves.Add(new(sourceThumb, destThumb));
+        }
+
         _shell.PauseWatcher();
         try
         {
-            MoveIfExists(item.FullPath, dest);
-            MoveIfExists(
-                GeneratedLayout.ToFullPath(item.LibraryRoot, MediaPaths.SidecarRelative(item)),
-                GeneratedLayout.ToFullPath(item.LibraryRoot, plan.SidecarRel));
-            var oldThumb = item.ThumbFullPath;
-            var newThumb = GeneratedLayout.ToFullPath(item.LibraryRoot, plan.ThumbRel);
-            if (!string.IsNullOrEmpty(oldThumb))
+            await MediaRename.ApplyAsync(moves, () => _shell.RenameItemAsync(item, plan));
+            if (lookupFailed)
             {
-                MoveIfExists(oldThumb, newThumb);
+                _shell.ErrorMessage = PeerLookupFailedMessage;
             }
-
-            await _shell.RenameItemAsync(item, plan);
+            else if (sharedSidecar
+                && File.Exists(sourceSidecar)
+                && !string.Equals(
+                    Path.GetFullPath(sourceSidecar),
+                    Path.GetFullPath(destSidecar),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                _shell.ErrorMessage = $"Copied tags to {Path.GetFileName(destSidecar)}. {Path.GetFileName(sourceSidecar)} stays because another file in this folder uses it.";
+            }
         }
         catch (Exception ex)
         {
@@ -1799,49 +1802,189 @@ public partial class GalleryViewModel : ObservableObject
         await RefreshAsync();
     }
 
-    private static void MoveIfExists(string source, string dest)
+    private async Task DeleteListedAsync(IReadOnlyList<MediaItem> items, bool permanent, string logName)
     {
-        if (!File.Exists(source))
+        if (items.Count == 0)
         {
             return;
         }
 
-        var dir = Path.GetDirectoryName(dest);
-        if (!string.IsNullOrEmpty(dir))
+        var peers = new Dictionary<string, List<MediaItem>>(StringComparer.OrdinalIgnoreCase);
+        var failedRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var root in items.Select(i => i.LibraryRoot).Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            Directory.CreateDirectory(dir);
+            var (loaded, failed) = await LoadPeersAsync(root);
+            peers[root] = loaded;
+            if (failed)
+            {
+                failedRoots.Add(root);
+            }
         }
 
-        File.Move(source, dest, overwrite: false);
+        string? failure = null;
+        var keptPaths = new List<string>();
+        _shell.PauseWatcher();
+        try
+        {
+            foreach (var item in items)
+            {
+                try
+                {
+                    if (!peers.TryGetValue(item.LibraryRoot, out var indexed))
+                    {
+                        indexed = [];
+                        failedRoots.Add(item.LibraryRoot);
+                    }
+
+                    var lookupFailed = failedRoots.Contains(item.LibraryRoot);
+                    if (lookupFailed)
+                    {
+                        failure = PeerLookupFailedMessage;
+                    }
+
+                    var shared = !lookupFailed && SidecarFormat.SharedWithAnother(
+                        item.RelPath,
+                        item.SidecarRel,
+                        indexed.Select(i => (i.RelPath, i.SidecarRel)));
+                    await DeleteFilesAsync(item, permanent, keepSidecar: lookupFailed || shared);
+                    await _shell.DeleteItemAsync(item);
+                    if (!lookupFailed)
+                    {
+                        indexed.RemoveAll(i => i.Id == item.Id);
+                    }
+
+                    if (shared)
+                    {
+                        keptPaths.Add(GeneratedLayout.ToFullPath(item.LibraryRoot, MediaPaths.SidecarRelative(item)));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Error(logName, ex);
+                    failure = permanent
+                        ? $"Could not delete {item.FileName}."
+                        : $"Could not move {item.FileName} to the Recycle Bin. It was kept.";
+                }
+            }
+        }
+        finally
+        {
+            _shell.ResumeWatcher();
+        }
+
+        if (failure is not null)
+        {
+            _shell.ErrorMessage = failure;
+        }
+        else if (SidecarFormat.KeptSidecarMessage(keptPaths) is { } notice)
+        {
+            _shell.ErrorMessage = notice;
+        }
     }
 
-    private static async Task DeleteFilesAsync(MediaItem item, bool permanent)
+    private async Task<(List<MediaItem> Peers, bool Failed)> LoadPeersAsync(string root)
     {
-        var paths = new List<string> { item.FullPath };
-        var sidecar = GeneratedLayout.ToFullPath(item.LibraryRoot, MediaPaths.SidecarRelative(item));
-        paths.Add(sidecar);
-        if (!string.IsNullOrEmpty(item.ThumbFullPath))
+        try
         {
-            paths.Add(item.ThumbFullPath);
+            var peers = await _shell.QueryOpenLibraryAsync(new MediaQuery { LibraryRoot = root });
+            return (peers.ToList(), false);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"sidecar share {root}", ex);
+            return ([], true);
+        }
+    }
+
+    private static async Task DeleteFilesAsync(MediaItem item, bool permanent, bool keepSidecar = false)
+    {
+        var sidecar = GeneratedLayout.ToFullPath(item.LibraryRoot, MediaPaths.SidecarRelative(item));
+        var thumb = item.ThumbFullPath;
+        if (permanent)
+        {
+            if (File.Exists(item.FullPath))
+            {
+                File.Delete(item.FullPath);
+            }
+
+            if (!keepSidecar && File.Exists(sidecar))
+            {
+                File.Delete(sidecar);
+            }
+
+            if (!string.IsNullOrEmpty(thumb) && File.Exists(thumb))
+            {
+                File.Delete(thumb);
+            }
+
+            return;
         }
 
-        foreach (var path in paths.Where(File.Exists))
+        // Recycle the image first. A failure here must leave the sidecar and thumbnail alone.
+        if (File.Exists(item.FullPath))
         {
-            if (permanent)
-            {
-                File.Delete(path);
-                continue;
-            }
+            await RecycleFileAsync(item.FullPath);
+        }
 
-            try
-            {
-                var file = await StorageFile.GetFileFromPathAsync(path);
-                await file.DeleteAsync(StorageDeleteOption.Default);
-            }
-            catch
-            {
-                File.Delete(path);
-            }
+        if (!keepSidecar)
+        {
+            await TryRecycleCompanionAsync(sidecar);
+        }
+
+        await TryRecycleCompanionAsync(thumb);
+    }
+
+    private static async Task TryRecycleCompanionAsync(string? path)
+    {
+        if (string.IsNullOrEmpty(path) || !File.Exists(path))
+        {
+            return;
+        }
+
+        try
+        {
+            await RecycleFileAsync(path);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"recycle companion {path}", ex);
+        }
+    }
+
+    private static async Task RecycleFileAsync(string path)
+    {
+        try
+        {
+            var file = await StorageFile.GetFileFromPathAsync(path);
+            await file.DeleteAsync(StorageDeleteOption.Default);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"recycle {path}", ex);
+        }
+
+        if (!File.Exists(path))
+        {
+            return;
+        }
+
+        // Recycle Bin only. If this fallback fails or is unavailable, leave the file in place.
+        try
+        {
+            Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(
+                path,
+                Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
+                Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"recycle fallback {path}", ex);
+            throw new IOException($"Could not move \"{Path.GetFileName(path)}\" to the Recycle Bin.", ex);
+        }
+
+        if (File.Exists(path))
+        {
+            throw new IOException($"Could not move \"{Path.GetFileName(path)}\" to the Recycle Bin.");
         }
     }
 

@@ -61,7 +61,8 @@ public sealed class BridgeTaggerHost : IAsyncDisposable
         ResolvedTaggerConfig config,
         string imagePath,
         string itemKey,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? jobId = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (config.Models.Count == 0)
@@ -97,7 +98,7 @@ public sealed class BridgeTaggerHost : IAsyncDisposable
 
             try
             {
-                await _session.EnsureStartedAsync(hello, _workerExePath, ct).ConfigureAwait(false);
+                await _session.EnsureStartedAsync(hello, _workerExePath, ct, jobId).ConfigureAwait(false);
                 if (bridgeSettings.LowPriority && _session.ProcessId > 0)
                 {
                     TrySetProcessPriority(_session.ProcessId, ProcessPriorityClass.BelowNormal);
@@ -122,6 +123,16 @@ public sealed class BridgeTaggerHost : IAsyncDisposable
         }
     }
 
+    public Task ClearJobRestartsAsync(string? jobId)
+    {
+        if (_disposed)
+        {
+            return Task.CompletedTask;
+        }
+
+        return _session.ClearJobRestartsAsync(jobId);
+    }
+
     public async Task YieldLeaseIfNeededAsync(bool queueEmpty)
     {
         if (_disposed)
@@ -132,12 +143,29 @@ public sealed class BridgeTaggerHost : IAsyncDisposable
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (_lease is not null && (queueEmpty || _itemsOnCurrentLease >= _leaseYieldBatch))
+            if (_lease is null)
             {
-                await _lease.DisposeAsync().ConfigureAwait(false);
-                _lease = null;
-                _itemsOnCurrentLease = 0;
+                return;
             }
+
+            // Hold the lease for the whole life of the worker process, including the idle
+            // warm window. A batch yield stops the worker before the lease is released so
+            // the gallery cannot load a second model.
+            var workerRunning = _session.IsRunning;
+            if (workerRunning && (queueEmpty || _itemsOnCurrentLease < _leaseYieldBatch))
+            {
+                return;
+            }
+
+            if (workerRunning)
+            {
+                AppLog.Write("Bridge tagger yielding lease; stopping worker.");
+                await _session.StopAsync().ConfigureAwait(false);
+            }
+
+            await _lease.DisposeAsync().ConfigureAwait(false);
+            _lease = null;
+            _itemsOnCurrentLease = 0;
         }
         finally
         {

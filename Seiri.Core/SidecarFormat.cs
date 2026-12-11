@@ -130,6 +130,72 @@ public static class SidecarFormat
     public static string SidecarRelative(string mediaRelUnix) =>
         Path.ChangeExtension(mediaRelUnix, ".txt")!.Replace('\\', '/');
 
+    public static string ResolveSidecar(string relPath, string? sidecarRel) =>
+        string.IsNullOrEmpty(sidecarRel) ? SidecarRelative(relPath) : sidecarRel.Replace('\\', '/');
+
+    public static bool SharedWithAnother(
+        string relPath,
+        string? sidecarRel,
+        IEnumerable<(string RelPath, string? SidecarRel)> indexed)
+    {
+        var mine = ResolveSidecar(relPath, sidecarRel);
+        var folder = FolderKey(relPath);
+        var self = Normalize(relPath);
+        foreach (var other in indexed)
+        {
+            if (string.IsNullOrEmpty(other.RelPath))
+            {
+                continue;
+            }
+
+            if (string.Equals(Normalize(other.RelPath), self, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (!string.Equals(FolderKey(other.RelPath), folder, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (string.Equals(ResolveSidecar(other.RelPath, other.SidecarRel), mine, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Notice for a sidecar left in place. Null when none of the paths are still on disk,
+    /// so a batch that deletes the file with a later item does not keep the earlier message.
+    /// </summary>
+    public static string? KeptSidecarMessage(IEnumerable<string> sidecarPaths)
+    {
+        string? notice = null;
+        foreach (var path in sidecarPaths)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+            {
+                continue;
+            }
+
+            notice = $"Kept {Path.GetFileName(path)}. Another file in this folder uses that sidecar, so its tags were left in place.";
+        }
+
+        return notice;
+    }
+
+    private static string Normalize(string rel) => rel.Replace('\\', '/');
+
+    private static string FolderKey(string rel)
+    {
+        var unix = Normalize(rel);
+        var slash = unix.LastIndexOf('/');
+        return slash < 0 ? string.Empty : unix[..slash];
+    }
+
     public static string UiGroup(string? category) => category switch
     {
         "rating" => "rating",

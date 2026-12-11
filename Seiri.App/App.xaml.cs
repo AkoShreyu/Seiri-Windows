@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Xaml;
 using Seiri.Core;
@@ -12,7 +11,13 @@ namespace Seiri;
 
 public partial class App : Application
 {
+    private const string ActivateEventName = @"Local\Seiri.Activate";
+    private static readonly object _activateGate = new();
     private static Mutex? _instanceMutex;
+    private static EventWaitHandle? _activateEvent;
+    private static RegisteredWaitHandle? _activateWait;
+    private static int _activatePending;
+    private static bool _windowReady;
 
     public static Window Window { get; private set; } = null!;
     public static Microsoft.UI.Dispatching.DispatcherQueue DispatcherQueue { get; private set; } = null!;
@@ -36,50 +41,128 @@ public partial class App : Application
         }
     }
 
+    private const int SwShow = 5;
+    private const int SwRestore = 9;
+
+    // ASFW_ANY. The process the user just started still has foreground rights.
+    private const uint AsfwAny = 0xFFFFFFFFu;
+
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(nint hWnd);
 
     [DllImport("user32.dll")]
     private static extern bool ShowWindow(nint hWnd, int nCmdShow);
 
+    [DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(uint dwProcessId);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(nint hWnd);
+
     private static bool ActivateExistingInstance()
     {
-        _instanceMutex = new Mutex(true, @"Local\Seiri.SingleInstance", out var created);
-        if (created)
+        Mutex? mutex;
+        var created = false;
+        try
         {
-            return false;
+            mutex = new Mutex(true, @"Local\Seiri.SingleInstance", out created);
+        }
+        catch (AbandonedMutexException ex)
+        {
+            mutex = ex.Mutex;
+            created = mutex is not null;
         }
 
-        foreach (var process in Process.GetProcessesByName("Seiri"))
+        if (mutex is null)
         {
-            if (process.Id == Environment.ProcessId)
-            {
-                continue;
-            }
-
-            try
-            {
-                if (!process.Responding)
-                {
-                    process.Kill();
-                    continue;
-                }
-
-                var hwnd = process.MainWindowHandle;
-                if (hwnd != 0)
-                {
-                    ShowWindow(hwnd, 9);
-                    SetForegroundWindow(hwnd);
-                    return true;
-                }
-            }
-            catch (Exception ex)
-            {
-                AppLog.Error("ActivateExistingInstance", ex);
-            }
+            SignalExistingInstance();
+            return true;
         }
 
+        if (!created)
+        {
+            mutex.Dispose();
+            SignalExistingInstance();
+            return true;
+        }
+
+        _instanceMutex = mutex;
+        StartActivateListener();
         return false;
+    }
+
+    private static void StartActivateListener()
+    {
+        try
+        {
+            _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateEventName);
+            _activateWait = ThreadPool.RegisterWaitForSingleObject(
+                _activateEvent,
+                static (_, _) => RequestActivate(),
+                null,
+                Timeout.Infinite,
+                executeOnlyOnce: false);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("StartActivateListener", ex);
+        }
+    }
+
+    private static void SignalExistingInstance()
+    {
+        try
+        {
+            using var ev = EventWaitHandle.OpenExisting(ActivateEventName);
+            AllowSetForegroundWindow(AsfwAny);
+            ev.Set();
+        }
+        catch (Exception ex) when (ex is WaitHandleCannotBeOpenedException or UnauthorizedAccessException)
+        {
+            AppLog.Error("SignalExistingInstance", ex);
+        }
+    }
+
+    private static void RequestActivate()
+    {
+        Microsoft.UI.Dispatching.DispatcherQueue? queue;
+        lock (_activateGate)
+        {
+            if (!_windowReady)
+            {
+                _activatePending = 1;
+                return;
+            }
+
+            queue = DispatcherQueue;
+        }
+
+        queue?.TryEnqueue(ActivateThisWindowOnUi);
+    }
+
+    private static void ActivateThisWindowOnUi()
+    {
+        try
+        {
+            var window = Window;
+            if (ReferenceEquals(window, null))
+            {
+                return;
+            }
+
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
+            if (hwnd == 0)
+            {
+                return;
+            }
+
+            ShowWindow(hwnd, IsIconic(hwnd) ? SwRestore : SwShow);
+            SetForegroundWindow(hwnd);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("ActivateThisWindow", ex);
+        }
     }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
@@ -109,13 +192,28 @@ public partial class App : Application
             Shell = new ShellViewModel(libraries, settingsStore, thumbs, appHome, downloader, tagging, catalog);
             Window = new MainWindow(Shell);
             DispatcherQueue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+            var activateNow = false;
+            lock (_activateGate)
+            {
+                _windowReady = true;
+                activateNow = _activatePending == 1;
+                _activatePending = 0;
+            }
+
             Window.Closed += async (_, _) =>
             {
                 try
                 {
                     AppLog.Write("Seiri closing");
+                    lock (_activateGate)
+                    {
+                        _windowReady = false;
+                    }
+
                     Shell.DisposeWatcher();
                     await libraries.DisposeAsync();
+                    _activateWait?.Unregister(null);
+                    _activateEvent?.Dispose();
                     _instanceMutex?.ReleaseMutex();
                     _instanceMutex?.Dispose();
                     AppLog.Flush();
@@ -126,6 +224,10 @@ public partial class App : Application
                 }
             };
             Window.Activate();
+            if (activateNow)
+            {
+                ActivateThisWindowOnUi();
+            }
             AppLog.Write("Seiri started");
             AppLog.Run(() => StartAsync(), "StartAsync");
         }

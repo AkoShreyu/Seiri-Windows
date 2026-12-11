@@ -140,7 +140,7 @@ public static class GalleryGrouping
 
     private static GroupBucket DateBucket(DateTimeOffset value)
     {
-        var local = value.ToLocalTime().Date;
+        var local = LocalDay.CalendarDate(value);
         return new GroupBucket(local.ToString("MMMM d, yyyy"), local.Ticks);
     }
 

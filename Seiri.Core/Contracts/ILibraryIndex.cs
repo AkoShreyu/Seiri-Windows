@@ -33,6 +33,7 @@ public interface ILibraryIndex : IAsyncDisposable
     Task<IReadOnlyList<(MediaItem Item, float[] Vector)>> ListEmbeddingsAsync(string modelId, CancellationToken cancellationToken = default);
     Task MarkMissingExceptAsync(IReadOnlyCollection<string> presentRelPaths, CancellationToken cancellationToken = default);
     Task DeleteMediaAsync(long id, CancellationToken cancellationToken = default);
+    Task<bool> RelPathExistsAsync(string relPath, long exceptMediaId, CancellationToken cancellationToken = default);
     Task UpdatePathsAsync(long id, RenamePlan plan, CancellationToken cancellationToken = default);
     Task CheckpointAsync(CancellationToken cancellationToken = default);
     Task RecalcUseCountsAsync(CancellationToken cancellationToken = default);

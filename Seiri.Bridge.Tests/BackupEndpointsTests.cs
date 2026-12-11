@@ -194,7 +194,7 @@ public class BackupEndpointsTests : IDisposable
         createResp.EnsureSuccessStatusCode();
         var job = (await createResp.Content.ReadFromJsonAsync<CreateJobResponseDto>(BridgeJson.Options))!;
 
-        // Explicitly turn off per-device backup while global BackupEnabled is true -> 403 unauthorized.
+        // Explicitly turn off per-device backup while global BackupEnabled is true -> 403 backup_unavailable.
         await fx.Store.SetDeviceFlagsAsync(pair.DeviceId, allowBackup: false, requireApproval: false);
         var infoDisabled = await client.GetFromJsonAsync<BridgeInfoResponseDto>("/v1/info", BridgeJson.Options);
         Assert.False(infoDisabled!.Backup!.Allowed);
@@ -202,8 +202,10 @@ public class BackupEndpointsTests : IDisposable
         using var deniedReq = new ByteArrayContent(orig);
         var deniedResp = await client.PutAsync($"/v1/jobs/{job.JobId}/items/{key}/original?offset=0", deniedReq);
         Assert.Equal(HttpStatusCode.Forbidden, deniedResp.StatusCode);
+        var deniedErr = await deniedResp.Content.ReadFromJsonAsync<BridgeErrorResponseDto>(BridgeJson.Options);
+        Assert.Equal("backup_unavailable", deniedErr!.Error.Code);
 
-        // Enable per-device backup, then disable global backup -> still 403.
+        // Enable per-device backup, then disable global backup -> still 403 backup_unavailable.
         await fx.Store.SetDeviceFlagsAsync(pair.DeviceId, allowBackup: true, requireApproval: false);
         var settings = fx.SettingsStore.Load();
         settings.BackupEnabled = false;
@@ -212,6 +214,20 @@ public class BackupEndpointsTests : IDisposable
         using var globalOffReq = new ByteArrayContent(orig);
         var globalOffResp = await client.PutAsync($"/v1/jobs/{job.JobId}/items/{key}/original?offset=0", globalOffReq);
         Assert.Equal(HttpStatusCode.Forbidden, globalOffResp.StatusCode);
+        var globalOffErr = await globalOffResp.Content.ReadFromJsonAsync<BridgeErrorResponseDto>(BridgeJson.Options);
+        Assert.Equal("backup_unavailable", globalOffErr!.Error.Code);
+
+        // Empty backup root is not "allowed", even when backup is otherwise enabled.
+        settings.BackupEnabled = true;
+        settings.BackupRoot = "";
+        fx.SettingsStore.Save(settings);
+        var infoEmptyRoot = await client.GetFromJsonAsync<BridgeInfoResponseDto>("/v1/info", BridgeJson.Options);
+        Assert.False(infoEmptyRoot!.Backup!.Allowed);
+        using var emptyRootReq = new ByteArrayContent(orig);
+        var emptyRootResp = await client.PutAsync($"/v1/jobs/{job.JobId}/items/{key}/original?offset=0", emptyRootReq);
+        Assert.Equal(HttpStatusCode.Forbidden, emptyRootResp.StatusCode);
+        var emptyRootErr = await emptyRootResp.Content.ReadFromJsonAsync<BridgeErrorResponseDto>(BridgeJson.Options);
+        Assert.Equal("backup_unavailable", emptyRootErr!.Error.Code);
     }
 
     [Fact]
@@ -253,6 +269,7 @@ public class BackupEndpointsTests : IDisposable
         var split = orig1.Length / 2;
         using (var c1 = new ByteArrayContent(orig1[..split]))
         {
+            c1.Headers.Add("X-Content-SHA256", orig1Sha);
             var r1 = await client.PutAsync($"/v1/jobs/{job1.JobId}/items/{key1}/original?offset=0", c1);
             r1.EnsureSuccessStatusCode();
             var d1 = await r1.Content.ReadFromJsonAsync<UploadProgressResponseDto>(BridgeJson.Options);
@@ -341,6 +358,7 @@ public class BackupEndpointsTests : IDisposable
 
         using (var o2 = new ByteArrayContent(orig2))
         {
+            o2.Headers.Add("X-Content-SHA256", Convert.ToHexStringLower(SHA256.HashData(orig2)));
             var r = await client.PutAsync($"/v1/jobs/{job3.JobId}/items/{key2}/original?offset=0", o2);
             r.EnsureSuccessStatusCode();
         }
@@ -373,6 +391,7 @@ public class BackupEndpointsTests : IDisposable
         // Simulate 2 GB free (< 5 GB setting).
         fx.SimulatedFreeBytes = 2L * 1024 * 1024 * 1024;
         using var content = new ByteArrayContent(orig);
+        content.Headers.Add("X-Content-SHA256", Convert.ToHexStringLower(SHA256.HashData(orig)));
         var resp = await client.PutAsync($"/v1/jobs/{job!.JobId}/items/{key}/original?offset=0", content);
 
         Assert.Equal(HttpStatusCode.InsufficientStorage, resp.StatusCode);
@@ -449,6 +468,11 @@ public class BackupEndpointsTests : IDisposable
         var existingTxtPath = Path.Combine(targetDir, "merge_test.txt");
         await File.WriteAllTextAsync(existingTxtPath, "custom_tag, existing_tag");
 
+        // Bridge RetagPolicy is replace, but the job asked for merge. The job policy wins.
+        var settings = fx.SettingsStore.Load();
+        settings.RetagPolicy = "replace";
+        fx.SettingsStore.Save(settings);
+
         var job = await (await client.PostAsJsonAsync("/v1/jobs", new CreateJobRequestDto
         {
             ClientJobId = Guid.NewGuid().ToString("D"),
@@ -463,9 +487,10 @@ public class BackupEndpointsTests : IDisposable
         }
         await fx.Engine.WaitForJobAsync(job.JobId);
 
-        // With default RetagPolicy="merge", existing tags are preserved before newly tagged ones.
+        // Job policy "merge" keeps existing tags even though bridge.json says replace.
         using (var o = new ByteArrayContent(orig))
         {
+            o.Headers.Add("X-Content-SHA256", Convert.ToHexStringLower(SHA256.HashData(orig)));
             (await client.PutAsync($"/v1/jobs/{job.JobId}/items/{key}/original?offset=0", o)).EnsureSuccessStatusCode();
         }
 
@@ -474,9 +499,9 @@ public class BackupEndpointsTests : IDisposable
         Assert.Contains("existing tag", mergedText);
         Assert.Contains("1girl", mergedText);
 
-        // With RetagPolicy="replace", a fresh image overwrites pre-existing sidecar tags.
-        var settings = fx.SettingsStore.Load();
-        settings.RetagPolicy = "replace";
+        // Job policy "replace" overwrites, even when bridge.json is back to merge.
+        settings = fx.SettingsStore.Load();
+        settings.RetagPolicy = "merge";
         fx.SettingsStore.Save(settings);
 
         var origReplace = MakeValidPng(95, 95, Color.Magenta);
@@ -489,7 +514,7 @@ public class BackupEndpointsTests : IDisposable
         {
             ClientJobId = Guid.NewGuid().ToString("D"),
             Source = new CreateJobSourceDto { AlbumPath = "Pictures/Existing", AlbumName = "Existing" },
-            Options = new CreateJobOptionsDto { Profile = "android", Backup = true, Policy = "merge" },
+            Options = new CreateJobOptionsDto { Profile = "android", Backup = true, Policy = "replace" },
             Items = [new() { ItemKey = keyReplace, Ext = "png", OrigName = "replace_test.png", OrigBytes = origReplace.Length, ProxyBytes = proxyReplace.Length, Width = 64, Height = 64 }]
         }, BridgeJson.Options)).Content.ReadFromJsonAsync<CreateJobResponseDto>(BridgeJson.Options);
 
@@ -501,11 +526,40 @@ public class BackupEndpointsTests : IDisposable
 
         using (var o2 = new ByteArrayContent(origReplace))
         {
+            o2.Headers.Add("X-Content-SHA256", Convert.ToHexStringLower(SHA256.HashData(origReplace)));
             (await client.PutAsync($"/v1/jobs/{jobReplace.JobId}/items/{keyReplace}/original?offset=0", o2)).EnsureSuccessStatusCode();
         }
 
         var replacedText = await File.ReadAllTextAsync(replaceTxtPath);
         Assert.DoesNotContain("stale", replacedText);
         Assert.Contains("1girl", replacedText);
+    }
+
+    [Fact]
+    public async Task Original_backup_requires_content_sha256_on_the_first_chunk()
+    {
+        await using var fx = await BackupTestFixture.StartAsync(_tempDir, FakeWorkerPath());
+        using var client = fx.CreatePinnedClient();
+        var pair = await PairPhoneAsync(fx, client, "HashPhone");
+        await fx.Store.SetDeviceFlagsAsync(pair.DeviceId, allowBackup: true, requireApproval: false);
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", $"{pair.DeviceId}.{pair.Token}");
+
+        var orig = MakeValidPng(48, 48, Color.Orange);
+        var proxy = MakeValidPng(32, 32, Color.Orange);
+        var key = Convert.ToHexStringLower(SHA256.HashData(proxy));
+        var job = await (await client.PostAsJsonAsync("/v1/jobs", new CreateJobRequestDto
+        {
+            ClientJobId = Guid.NewGuid().ToString("D"),
+            Source = new CreateJobSourceDto { AlbumPath = "Pictures/Hash", AlbumName = "Hash" },
+            Options = new CreateJobOptionsDto { Profile = "android", Backup = true, Policy = "merge" },
+            Items = [new() { ItemKey = key, Ext = "png", OrigName = "need-hash.png", OrigBytes = orig.Length, ProxyBytes = proxy.Length, Width = 32, Height = 32 }]
+        }, BridgeJson.Options)).Content.ReadFromJsonAsync<CreateJobResponseDto>(BridgeJson.Options);
+
+        using var missing = new ByteArrayContent(orig);
+        var resp = await client.PutAsync($"/v1/jobs/{job!.JobId}/items/{key}/original?offset=0", missing);
+        Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+        var err = await resp.Content.ReadFromJsonAsync<BridgeErrorResponseDto>(BridgeJson.Options);
+        Assert.Equal("hash_mismatch", err!.Error.Code);
+        Assert.False(File.Exists(Path.Combine(fx.BackupRoot, "HashPhone", "Pictures", "Hash", "need-hash.png")));
     }
 }

@@ -23,6 +23,7 @@ public sealed partial class PreviewPane : UserControl
     private bool _barSync;
     private bool _barDrag;
     private bool _videoSeek;
+    private int _previewSerial;
     private DispatcherTimer? _videoTimer;
 
     public PreviewPane()
@@ -437,6 +438,7 @@ public sealed partial class PreviewPane : UserControl
 
     private async Task LoadPreviewMediaOnUiAsync()
     {
+        var serial = ++_previewSerial;
         StopPreviewPlayer();
         var item = Gallery.SelectedItem;
         if (!Gallery.ShowSinglePreview || item is null || item.Kind != MediaKind.Video || !File.Exists(item.FullPath))
@@ -444,20 +446,58 @@ public sealed partial class PreviewPane : UserControl
             return;
         }
 
+        var path = item.FullPath;
+        MediaPlayer? player = null;
         try
         {
-            var file = await StorageFile.GetFileFromPathAsync(item.FullPath);
-            var player = new MediaPlayer { AutoPlay = false, IsLoopingEnabled = false };
-            PreviewPlayer.SetMediaPlayer(player);
+            var file = await StorageFile.GetFileFromPathAsync(path);
+            if (serial != _previewSerial)
+            {
+                return;
+            }
+
+            player = new MediaPlayer { AutoPlay = false, IsLoopingEnabled = false };
             player.Source = MediaSource.CreateFromStorageFile(file);
+            if (serial != _previewSerial)
+            {
+                ReleaseUnattached(player);
+                return;
+            }
+
+            PreviewPlayer.SetMediaPlayer(player);
             player.PlaybackSession.PlaybackStateChanged += OnVideoStateChanged;
+            player = null;
             SizePreviewPlayer();
             StartVideoTimer();
             UpdateVideoChrome();
         }
         catch
         {
-            PreviewPlayer.SetMediaPlayer(null);
+            if (player is not null)
+            {
+                ReleaseUnattached(player);
+                if (serial == _previewSerial)
+                {
+                    PreviewPlayer.SetMediaPlayer(null);
+                }
+            }
+            else if (serial == _previewSerial)
+            {
+                StopPreviewPlayer();
+            }
+        }
+    }
+
+    private static void ReleaseUnattached(MediaPlayer player)
+    {
+        try
+        {
+            player.Source = null;
+            player.Dispose();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("preview player", ex);
         }
     }
 
