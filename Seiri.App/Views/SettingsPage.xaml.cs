@@ -393,6 +393,8 @@ public sealed partial class SettingsPage : Page
     public static Visibility BoolVis(bool value) =>
         value ? Visibility.Visible : Visibility.Collapsed;
 
+    public static bool NotBool(bool value) => !value;
+
     public static Visibility NotVis(bool value) =>
         value ? Visibility.Collapsed : Visibility.Visible;
 

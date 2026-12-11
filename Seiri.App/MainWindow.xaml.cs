@@ -709,4 +709,7 @@ public sealed partial class MainWindow : Window
         CapturePlacement();
         ViewModel.PersistSettings();
     }
+
+    private void OnUpdateBannerClosed(InfoBar sender, object args) =>
+        ViewModel.DismissUpdateBannerCommand.Execute(null);
 }

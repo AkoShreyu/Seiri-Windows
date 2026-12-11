@@ -43,6 +43,12 @@ public sealed class AppSettings
     /// When false (default), typing only updates suggestions; Enter or the search icon runs the query.
     /// </summary>
     public bool SearchAsYouType { get; set; }
+    public bool IncludePrereleases { get; set; }
+    public DateTimeOffset? LastUpdateCheckUtc { get; set; }
+    public string? UpdateEtag { get; set; }
+    public DateTimeOffset? LastUpdateBannerUtc { get; set; }
+    public string? DismissedUpdateVersion { get; set; }
+    public string? PendingUpdatedVersion { get; set; }
 }
 
 public sealed class LibrariesFile

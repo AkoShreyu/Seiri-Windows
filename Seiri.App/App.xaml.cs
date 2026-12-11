@@ -141,6 +141,7 @@ public partial class App : Application
         try
         {
             await Shell.InitializeAsync();
+            AppLog.Run(() => Shell.InitializeUpdaterOnLaunchAsync(), "InitializeUpdaterOnLaunch");
         }
         catch (Exception ex)
         {
