@@ -292,6 +292,65 @@
                     <Button Click="OnOpenBridge" Content="Open Seiri Bridge" />
                 </StackPanel>
             </controls:SettingsCard>
+
+            <TextBlock Margin="0,16,0,4" Style="{StaticResource SubtitleTextBlockStyle}" Text="About" />
+            <controls:SettingsCard
+                AutomationProperties.AutomationId="CardAboutVersion"
+                Description="Desktop photo gallery and local AI tagger"
+                Header="{x:Bind AppVersionText}"
+                HeaderIcon="{ui:FontIcon Glyph=&#xE946;}">
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button
+                        AutomationProperties.AutomationId="BtnCheckUpdates"
+                        Command="{x:Bind ViewModel.CheckForUpdatesCommand}"
+                        Content="Check for updates"
+                        IsEnabled="{x:Bind local:SettingsPage.NotBool(ViewModel.IsUpdateChecking), Mode=OneWay}" />
+                    <Button
+                        AutomationProperties.AutomationId="BtnDownloadUpdate"
+                        Command="{x:Bind ViewModel.DownloadUpdateCommand}"
+                        Content="Download"
+                        Style="{StaticResource AccentButtonStyle}"
+                        Visibility="{x:Bind local:SettingsPage.BoolVis(ViewModel.IsUpdateAvailable), Mode=OneWay}" />
+                    <Button
+                        AutomationProperties.AutomationId="BtnCancelUpdate"
+                        Command="{x:Bind ViewModel.CancelUpdateDownloadCommand}"
+                        Content="Cancel"
+                        Visibility="{x:Bind local:SettingsPage.BoolVis(ViewModel.IsUpdateDownloading), Mode=OneWay}" />
+                    <Button
+                        AutomationProperties.AutomationId="BtnRestartUpdate"
+                        Command="{x:Bind ViewModel.RestartToUpdateCommand}"
+                        Content="Restart to update"
+                        Style="{StaticResource AccentButtonStyle}"
+                        Visibility="{x:Bind local:SettingsPage.BoolVis(ViewModel.IsUpdateReadyToInstall), Mode=OneWay}" />
+                </StackPanel>
+            </controls:SettingsCard>
+            <controls:SettingsCard
+                Description="Check beta and pre-release tags in addition to stable releases."
+                Header="Include pre-releases"
+                HeaderIcon="{ui:FontIcon Glyph=&#xEBE8;}">
+                <ToggleSwitch
+                    AutomationProperties.AutomationId="TglIncludePrereleases"
+                    IsOn="{x:Bind ViewModel.IncludePrereleases, Mode=TwoWay}"
+                    OffContent="Off"
+                    OnContent="On" />
+            </controls:SettingsCard>
+            <StackPanel Margin="0,4,0,16" Spacing="6">
+                <TextBlock
+                    AutomationProperties.AutomationId="TxtUpdateStatus"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    Text="{x:Bind ViewModel.UpdateStatusText, Mode=OneWay}"
+                    TextWrapping="Wrap" />
+                <ProgressBar
+                    Maximum="100"
+                    Value="{x:Bind ViewModel.UpdateDownloadPercent, Mode=OneWay}"
+                    Visibility="{x:Bind local:SettingsPage.BoolVis(ViewModel.IsUpdateDownloading), Mode=OneWay}" />
+                <TextBlock
+                    FontSize="12"
+                    Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                    Text="{x:Bind ViewModel.UpdateNotesText, Mode=OneWay}"
+                    TextWrapping="Wrap"
+                    Visibility="{x:Bind local:SettingsPage.BoolVis(ViewModel.HasUpdateNotes), Mode=OneWay}" />
+            </StackPanel>
         </StackPanel>
     </ScrollViewer>
 </Page>

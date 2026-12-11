@@ -17,6 +17,11 @@
     <MSBuild Projects="$(MSBuildThisFileDirectory)tools\PatchSqlitePackageProbe\PatchSqlitePackageProbe.csproj"
              Properties="Configuration=Release"
              RemoveProperties="RuntimeIdentifier;RuntimeIdentifiers;Platform;SelfContained"
+             Targets="Restore"
+             Condition="'@(_SqliteProbeDll)' != '' and !Exists('$(MSBuildThisFileDirectory)tools\PatchSqlitePackageProbe\obj\project.assets.json')" />
+    <MSBuild Projects="$(MSBuildThisFileDirectory)tools\PatchSqlitePackageProbe\PatchSqlitePackageProbe.csproj"
+             Properties="Configuration=Release"
+             RemoveProperties="RuntimeIdentifier;RuntimeIdentifiers;Platform;SelfContained"
              Targets="Build"
              Condition="'@(_SqliteProbeDll)' != ''" />
     <Exec Command="dotnet exec &quot;$(MSBuildThisFileDirectory)tools\PatchSqlitePackageProbe\bin\Release\net10.0\PatchSqlitePackageProbe.dll&quot; &quot;%(_SqliteProbeDll.Identity)&quot;"

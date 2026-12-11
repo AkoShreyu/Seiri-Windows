@@ -1,0 +1,150 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'Directory.Build.*', 'nuget.config') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
+      - name: Resolve and verify version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [xml]$props = Get-Content Directory.Build.props
+          $propsVer = $props.Project.PropertyGroup.Version.Trim()
+          if (-not $propsVer) {
+            throw "Missing <Version> in Directory.Build.props"
+          }
+
+          if ($env:GITHUB_REF -like 'refs/tags/*') {
+            $tag = $env:GITHUB_REF_NAME
+            if ($tag -notmatch '^v(\d+\.\d+\.\d+)(?:-([0-9A-Za-z.-]+))?$') {
+              throw "Tag '$tag' must match vX.Y.Z or vX.Y.Z-prerelease"
+            }
+            $baseVer = $Matches[1]
+            $suffix = $Matches[2]
+            if ($baseVer -ne $propsVer) {
+              throw "Tag base version '$baseVer' does not match Directory.Build.props <Version> '$propsVer'"
+            }
+            $fullVer = $tag.Substring(1)
+            $isPre = [string]::IsNullOrEmpty($suffix) -eq $false
+            if ($isPre) {
+              "SEIRI_INFO_VERSION=$fullVer" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          } else {
+            $baseVer = $propsVer
+            $fullVer = $propsVer
+            $isPre = $false
+          }
+
+          "RELEASE_VER=$fullVer" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BASE_VER=$baseVer" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "IS_PRERELEASE=$($isPre.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Resolved release version: $fullVer (base=$baseVer, prerelease=$isPre)"
+
+      - name: Publish portable x64
+        shell: pwsh
+        run: ./PublishPortable.ps1 -Arch x64
+
+      - name: Package zip and SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zipName = "Seiri-$($env:RELEASE_VER)-win-x64.zip"
+          $zipPath = Join-Path "dist" $zipName
+          $shaPath = "$zipPath.sha256"
+
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path "dist\Seiri" -DestinationPath $zipPath -CompressionLevel Optimal
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content -Path $shaPath -Encoding ascii
+
+          $sizeMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
+          Write-Host "Packaged $zipPath ($sizeMb MB)"
+          Write-Host "SHA-256: $hash  $zipName"
+          "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SHA_PATH=$shaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: Seiri-${{ env.RELEASE_VER }}-win-x64
+          path: |
+            ${{ env.ZIP_PATH }}
+            ${{ env.SHA_PATH }}
+
+      - name: Extract changelog notes
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lines = Get-Content CHANGELOG.md
+          $headerPattern = "^## \[$([regex]::Escape($env:BASE_VER))\]"
+          $capturing = $false
+          $notes = [System.Collections.Generic.List[string]]::new()
+          foreach ($line in $lines) {
+            if (-not $capturing) {
+              if ($line -match $headerPattern) {
+                $capturing = $true
+              }
+              continue
+            }
+            if ($line -match '^## \[' -or $line -eq '---') {
+              break
+            }
+            $notes.Add($line)
+          }
+
+          $text = ($notes -join "`n").Trim()
+          if ($text) {
+            $notesPath = "dist\release-notes.md"
+            Set-Content -Path $notesPath -Value $text -Encoding utf8
+            "NOTES_PATH=$notesPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            "NOTES_PATH=" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $args = @(
+            "release", "create", $env:GITHUB_REF_NAME,
+            $env:ZIP_PATH, $env:SHA_PATH,
+            "--title", "Seiri $($env:RELEASE_VER)"
+          )
+          if ($env:IS_PRERELEASE -eq 'true') {
+            $args += "--prerelease"
+          }
+          if ($env:NOTES_PATH) {
+            $args += @("--notes-file", $env:NOTES_PATH)
+          } else {
+            $args += "--generate-notes"
+          }
+          gh @args

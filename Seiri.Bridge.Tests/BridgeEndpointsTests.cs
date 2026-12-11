@@ -186,7 +186,8 @@ public class BridgeEndpointsTests : IDisposable
         // 3. Authenticated /v1/info includes tagger & limits.
         var authInfo = await client.GetFromJsonAsync<BridgeInfoResponseDto>("/v1/info", BridgeJson.Options);
         Assert.NotNull(authInfo?.Tagger);
-        Assert.True(authInfo!.Tagger!.Ready);
+        Assert.Equal("0.6.0", authInfo!.BridgeVersion);
+        Assert.True(authInfo.Tagger!.Ready);
         Assert.Equal(448, authInfo.Limits!.TagInputEdge);
 
         // 4. Create job with 1 valid PNG (uploaded in 2 chunks) + 1 invalid itemKey.

@@ -207,14 +207,31 @@
             </Border>
         </Grid>
 
-        <InfoBar
+        <StackPanel
             Grid.Row="1"
             Canvas.ZIndex="30"
             VerticalAlignment="Bottom"
             Margin="16"
-            IsClosable="True"
-            IsOpen="{x:Bind local:MainWindow.HasText(ViewModel.ErrorMessage), Mode=OneWay}"
-            Message="{x:Bind ViewModel.ErrorMessage, Mode=OneWay}"
-            Severity="Error" />
+            Spacing="8">
+            <InfoBar
+                AutomationProperties.AutomationId="InfoUpdateBanner"
+                IsClosable="True"
+                IsOpen="{x:Bind ViewModel.IsUpdateBannerOpen, Mode=OneWay}"
+                Message="{x:Bind ViewModel.UpdateBannerMessage, Mode=OneWay}"
+                Severity="Informational"
+                CloseButtonClick="OnUpdateBannerClosed">
+                <InfoBar.ActionButton>
+                    <Button
+                        Command="{x:Bind ViewModel.OpenUpdatesInSettingsCommand}"
+                        Content="Open Settings"
+                        Visibility="{x:Bind local:MainWindow.BoolToVis(ViewModel.IsUpdateBannerActionVisible), Mode=OneWay}" />
+                </InfoBar.ActionButton>
+            </InfoBar>
+            <InfoBar
+                IsClosable="True"
+                IsOpen="{x:Bind local:MainWindow.HasText(ViewModel.ErrorMessage), Mode=OneWay}"
+                Message="{x:Bind ViewModel.ErrorMessage, Mode=OneWay}"
+                Severity="Error" />
+        </StackPanel>
     </Grid>
 </Window>

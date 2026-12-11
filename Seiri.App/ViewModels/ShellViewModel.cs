@@ -77,6 +77,7 @@ public partial class ShellViewModel : ObservableObject
         _watcher.Changed += OnWatchedLibraryChanged;
         ApplyTheme();
         NotifyTaggingState();
+        UpdateStatusText = $"Current version: {AppVersion.FromAssembly(typeof(ShellViewModel).Assembly)}";
     }
 
     public GalleryViewModel Gallery { get; }
@@ -756,9 +757,11 @@ public partial class ShellViewModel : ObservableObject
     public void DisposeWatcher()
     {
         _taggingCts?.Cancel();
+        _updateDownloadCts?.Cancel();
         _hashCts?.Cancel();
         _watcher.Dispose();
         Downloader.Dispose();
+        _updater.Dispose();
         AppLog.Run(() => _tagging.DisposeAsync().AsTask(), "dispose tagging");
         if (_embedder is not null)
         {
@@ -1203,8 +1206,316 @@ public partial class ShellViewModel : ObservableObject
 
             IsTagging = false;
             NotifyTaggingState();
+            if (_pendingInstallAfterTagging && _stagedUpdate is not null)
+            {
+                _pendingInstallAfterTagging = false;
+                ApplyStagedUpdate();
+            }
         }
     }
 
+    private readonly UpdateService _updater = new();
+    private CancellationTokenSource? _updateDownloadCts;
+    private ReleaseInfo? _availableRelease;
+    private StagedUpdate? _stagedUpdate;
+    private bool _pendingInstallAfterTagging;
+
+    [ObservableProperty]
+    public partial string UpdateStatusText { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial string UpdateNotesText { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial bool HasUpdateNotes { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsUpdateChecking { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsUpdateAvailable { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsUpdateDownloading { get; set; }
+
+    [ObservableProperty]
+    public partial double UpdateDownloadPercent { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsUpdateReadyToInstall { get; set; }
+
+    [ObservableProperty]
+    public partial string? UpdateBannerMessage { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsUpdateBannerOpen { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsUpdateBannerActionVisible { get; set; }
+
+    public bool IncludePrereleases
+    {
+        get => Settings.IncludePrereleases;
+        set
+        {
+            if (Settings.IncludePrereleases == value)
+            {
+                return;
+            }
+
+            Settings.IncludePrereleases = value;
+            Settings.UpdateEtag = null;
+            PersistSettings();
+            OnPropertyChanged();
+        }
+    }
+
+    private static SemVer CurrentSemVer()
+    {
+        var raw = AppVersion.FromAssembly(typeof(ShellViewModel).Assembly);
+        return SemVer.TryParse(raw, out var parsed) ? parsed : new SemVer(0, 0, 0);
+    }
+
+    public async Task InitializeUpdaterOnLaunchAsync()
+    {
+        var current = CurrentSemVer();
+        if (!string.IsNullOrWhiteSpace(Settings.PendingUpdatedVersion)
+            && SemVer.TryParse(Settings.PendingUpdatedVersion, out var pending))
+        {
+            Settings.PendingUpdatedVersion = null;
+            PersistSettings();
+            if (current >= pending)
+            {
+                _updater.CleanupOldUpdates();
+                await UiThread.RunAsync(() =>
+                {
+                    UpdateBannerMessage = $"Updated to Seiri {current}.";
+                    IsUpdateBannerActionVisible = false;
+                    IsUpdateBannerOpen = true;
+                });
+            }
+        }
+
+        await RunUpdateCheckAsync(forceCheck: false, showBannerIfNew: true);
+    }
+
+    [RelayCommand]
+    private Task CheckForUpdatesAsync() => RunUpdateCheckAsync(forceCheck: true, showBannerIfNew: false);
+
+    private async Task RunUpdateCheckAsync(bool forceCheck, bool showBannerIfNew)
+    {
+        if (IsUpdateChecking || IsUpdateDownloading)
+        {
+            return;
+        }
+
+        var current = CurrentSemVer();
+        if (forceCheck)
+        {
+            IsUpdateChecking = true;
+            IsUpdateAvailable = false;
+            IsUpdateReadyToInstall = false;
+            HasUpdateNotes = false;
+            UpdateNotesText = string.Empty;
+            UpdateStatusText = "Checking for updates…";
+        }
+
+        try
+        {
+            var result = await Task.Run(() => _updater.CheckForUpdatesAsync(current, Settings, forceCheck));
+            PersistSettings();
+
+            switch (result.Status)
+            {
+                case UpdateCheckStatus.Throttled:
+                    break;
+                case UpdateCheckStatus.UpToDate:
+                    _availableRelease = null;
+                    _stagedUpdate = null;
+                    IsUpdateAvailable = false;
+                    IsUpdateReadyToInstall = false;
+                    HasUpdateNotes = false;
+                    UpdateNotesText = string.Empty;
+                    if (forceCheck)
+                    {
+                        UpdateStatusText = $"Up to date (Seiri {current}).";
+                    }
+                    break;
+                case UpdateCheckStatus.UpdateAvailable when result.Release is { } release:
+                    _availableRelease = release;
+                    _stagedUpdate = null;
+                    IsUpdateReadyToInstall = false;
+                    IsUpdateAvailable = true;
+                    UpdateNotesText = release.ReleaseNotes;
+                    HasUpdateNotes = !string.IsNullOrWhiteSpace(release.ReleaseNotes);
+                    UpdateStatusText = $"v{release.Version} available";
+                    if (showBannerIfNew && ShouldShowLaunchBanner(release.Version.ToString()))
+                    {
+                        Settings.LastUpdateBannerUtc = DateTimeOffset.UtcNow;
+                        PersistSettings();
+                        UpdateBannerMessage = $"Seiri v{release.Version} is available.";
+                        IsUpdateBannerActionVisible = true;
+                        IsUpdateBannerOpen = true;
+                    }
+                    break;
+                case UpdateCheckStatus.CouldNotCheck:
+                    if (forceCheck)
+                    {
+                        UpdateStatusText = result.Message ?? "Couldn't check for updates.";
+                    }
+                    break;
+            }
+        }
+        finally
+        {
+            IsUpdateChecking = false;
+        }
+    }
+
+    private bool ShouldShowLaunchBanner(string version)
+    {
+        if (string.Equals(Settings.DismissedUpdateVersion, version, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return Settings.LastUpdateBannerUtc is not { } last
+            || DateTimeOffset.UtcNow - last >= UpdateService.AutoCheckInterval;
+    }
+
+    [RelayCommand]
+    private void DismissUpdateBanner()
+    {
+        IsUpdateBannerOpen = false;
+        if (IsUpdateBannerActionVisible && _availableRelease is not null)
+        {
+            Settings.DismissedUpdateVersion = _availableRelease.Version.ToString();
+            PersistSettings();
+        }
+    }
+
+    [RelayCommand]
+    private void OpenUpdatesInSettings()
+    {
+        IsUpdateBannerOpen = false;
+        IsSettingsOpen = true;
+    }
+
+    [RelayCommand]
+    private async Task DownloadUpdateAsync()
+    {
+        if (_availableRelease is not { } release || IsUpdateDownloading)
+        {
+            return;
+        }
+
+        IsUpdateDownloading = true;
+        IsUpdateAvailable = false;
+        IsUpdateReadyToInstall = false;
+        UpdateDownloadPercent = 0;
+        UpdateStatusText = $"Downloading v{release.Version}…";
+
+        _updateDownloadCts?.Cancel();
+        _updateDownloadCts?.Dispose();
+        var cts = _updateDownloadCts = new CancellationTokenSource();
+
+        var lastReport = 0L;
+        var progress = new Progress<UpdateDownloadProgress>(p =>
+        {
+            var now = Environment.TickCount64;
+            if (p.BytesReceived != p.TotalBytes && now - lastReport < 100)
+            {
+                return;
+            }
+
+            lastReport = now;
+            UpdateDownloadPercent = p.Percent;
+            var mbDone = p.BytesReceived / (1024.0 * 1024.0);
+            UpdateStatusText = p.TotalBytes is > 0
+                ? $"Downloading v{release.Version}… {mbDone:0.0} / {p.TotalBytes.Value / (1024.0 * 1024.0):0.0} MB"
+                : $"Downloading v{release.Version}… {mbDone:0.0} MB";
+        });
+
+        try
+        {
+            var staged = await Task.Run(() => _updater.DownloadAndStageAsync(release, CurrentSemVer(), progress, cts.Token), cts.Token);
+            _stagedUpdate = staged;
+            IsUpdateReadyToInstall = true;
+            UpdateStatusText = $"v{release.Version} downloaded and verified. Restart to update.";
+        }
+        catch (OperationCanceledException)
+        {
+            IsUpdateAvailable = _availableRelease is not null;
+            UpdateStatusText = "Download cancelled.";
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("DownloadUpdateAsync", ex);
+            IsUpdateAvailable = _availableRelease is not null;
+            UpdateStatusText = ex.Message;
+        }
+        finally
+        {
+            IsUpdateDownloading = false;
+        }
+    }
+
+    [RelayCommand]
+    private void CancelUpdateDownload() => _updateDownloadCts?.Cancel();
+
+    [RelayCommand]
+    private async Task RestartToUpdateAsync()
+    {
+        if (_stagedUpdate is null)
+        {
+            return;
+        }
+
+        if (IsTagging)
+        {
+            var dialog = new ContentDialog
+            {
+                Title = "Tagging in progress",
+                Content = "Update after tagging finishes?",
+                PrimaryButtonText = "Update after tagging",
+                CloseButtonText = "Not now",
+                DefaultButton = ContentDialogButton.Primary,
+                XamlRoot = App.Window.Content.XamlRoot
+            };
+
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+            {
+                _pendingInstallAfterTagging = true;
+                UpdateStatusText = "Waiting for tagging to finish before restarting…";
+            }
+
+            return;
+        }
+
+        ApplyStagedUpdate();
+    }
+
+    private void ApplyStagedUpdate()
+    {
+        if (_stagedUpdate is null)
+        {
+            return;
+        }
+
+        try
+        {
+            Settings.PendingUpdatedVersion = _stagedUpdate.Release.Version.ToString();
+            PersistSettings();
+            _updater.WriteAndLaunchApplyScript(_stagedUpdate, AppHome.Root);
+            Application.Current.Exit();
+        }
+        catch (Exception ex)
+        {
+            Settings.PendingUpdatedVersion = null;
+            PersistSettings();
+            AppLog.Error("ApplyStagedUpdate", ex);
+            UpdateStatusText = $"Could not start updater: {ex.Message}";
+        }
+    }
 }
 
