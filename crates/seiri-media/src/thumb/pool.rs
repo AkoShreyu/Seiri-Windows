@@ -121,6 +121,9 @@ impl ThumbPool {
             generation: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
         });
+        // Workers call `store` together. Creating the directory here avoids the
+        // Windows `create_dir_all` race (os error 5, "Access is denied").
+        std::fs::create_dir_all(disk.root())?;
         let disk = Arc::new(disk);
         let mut handles = Vec::with_capacity(worker_count);
         for index in 0..worker_count {
@@ -259,14 +262,20 @@ fn worker_loop(
                         }
                     }
                     Err(err) => {
-                        let _ = outcomes.send(failed(&request, err.to_string()));
+                        let _ = outcomes.send(failed(
+                            &request,
+                            format!("{}: {err}", request.path.display()),
+                        ));
                     }
                 }
             }
             Err(MediaError::Cancelled) => {}
             Err(err) => {
                 if !cancelled() {
-                    let _ = outcomes.send(failed(&request, err.to_string()));
+                    let _ = outcomes.send(failed(
+                        &request,
+                        format!("{}: {err}", request.path.display()),
+                    ));
                 }
             }
         }

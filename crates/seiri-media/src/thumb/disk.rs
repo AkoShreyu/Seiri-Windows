@@ -104,14 +104,12 @@ impl ThumbDisk {
     ///
     /// Returns an I/O or encode error.
     pub fn store(&self, key: &ThumbKey, thumb: &RgbaThumb) -> Result<CachedThumb, MediaError> {
-        fs::create_dir_all(&self.root)?;
+        ensure_dir(&self.root)?;
         let (bytes, ext) = encode(thumb)?;
         let file_name = format!("{}.{}", key.file_stem(), ext);
         let final_path = self.root.join(&file_name);
         let tmp = self.root.join(format!("{file_name}.tmp"));
-        fs::write(&tmp, &bytes)?;
-        let _ = fs::remove_file(&final_path);
-        fs::rename(&tmp, &final_path)?;
+        write_atomic(&tmp, &final_path, &bytes)?;
         self.misses.fetch_add(1, Ordering::Relaxed);
         let written = self
             .written_since_trim
@@ -199,6 +197,41 @@ struct Listed {
     modified: SystemTime,
 }
 
+/// `create_dir_all` on Windows can return "Access is denied" (os error 5)
+/// when several threads create the same missing directory together.
+fn ensure_dir(path: &Path) -> Result<(), MediaError> {
+    for attempt in 0..8 {
+        match fs::create_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 7 => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(MediaError::message("cache directory was not created"))
+}
+
+fn write_atomic(tmp: &Path, final_path: &Path, bytes: &[u8]) -> Result<(), MediaError> {
+    for attempt in 0..8 {
+        fs::write(tmp, bytes)?;
+        match fs::rename(tmp, final_path) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                ) && attempt < 7 =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(MediaError::message("cache file was not renamed"))
+}
+
 fn encode(thumb: &RgbaThumb) -> Result<(Vec<u8>, &'static str), MediaError> {
     if thumb.pixels.len() != thumb.width as usize * thumb.height as usize * 4 {
         return Err(MediaError::message(
@@ -278,7 +311,14 @@ fn list_entries(root: &Path) -> Vec<Listed> {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.ends_with(".tmp") {
-            let _ = fs::remove_file(&path);
+            // A store in another thread may still be writing this file. Only
+            // drop temps that have been sitting around.
+            if let Ok(meta) = entry.metadata()
+                && let Ok(modified) = meta.modified()
+                && modified.elapsed().unwrap_or(Duration::ZERO) >= Duration::from_secs(60)
+            {
+                let _ = fs::remove_file(&path);
+            }
             continue;
         }
         if !(name.ends_with(".jpg") || name.ends_with(".qoi")) {
@@ -414,6 +454,40 @@ mod tests {
         assert!(stats.files >= 1);
         let _ = fs::remove_dir_all(dir);
         let _ = fs::remove_dir_all(scratch);
+    }
+
+    #[test]
+    fn concurrent_stores_create_one_cache_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "seiri-disk-race-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let disk = std::sync::Arc::new(ThumbDisk::new(&dir, DEFAULT_LIMIT_BYTES));
+        let mut handles = Vec::new();
+        for index in 0..8 {
+            let disk = std::sync::Arc::clone(&disk);
+            handles.push(std::thread::spawn(move || {
+                disk.store(
+                    &ThumbKey {
+                        path: format!("f{index}.png"),
+                        byte_size: index,
+                        mtime_utc: "t".to_string(),
+                        edge_px: 16,
+                    },
+                    &solid(255),
+                )
+                .unwrap()
+            }));
+        }
+        for handle in handles {
+            let stored = handle.join().unwrap();
+            assert!(stored.path.is_file(), "{}", stored.file_name);
+        }
+        assert_eq!(disk.stats().files, 8);
+        let _ = fs::remove_dir_all(dir);
     }
 
     fn gradient(side: u32) -> RgbaThumb {

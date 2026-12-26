@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - Windows thumbnail workers bound Shell `IShellItemImageFactory::GetImage` to 3 seconds on a dedicated STA thread. A video the shell does not decode stores the sized poster instead of holding a worker. Two calls that do not return cause later shell requests to be skipped until those calls finish. Video files no longer go through WIC.
+- Thumbnail workers create the disk-cache directory before they start, and a concurrent `create_dir_all` on Windows is retried. That race returned "Access is denied" (os error 5) for one of the first thumbnails. In-progress `.tmp` cache files are no longer deleted by a trim running on another worker.
 
 ### Changed
 - Plan: defined the first testable Windows release as `v0.1.0-alpha.5` and added the in-app auto-updater requirement (ADR-007; tasks `M5-T05`–`M5-T07`) so every later version can be updated in-app.
