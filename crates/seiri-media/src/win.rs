@@ -402,7 +402,7 @@ fn hbitmap_rgba(hbmp: windows::Win32::Graphics::Gdi::HBITMAP) -> Result<RgbaThum
             return Err(MediaError::message("GetObjectW failed"));
         }
         let width = u32::try_from(section.dsBm.bmWidth).unwrap_or(0);
-        let height = u32::try_from(section.dsBm.bmHeight.unsigned_abs()).unwrap_or(0);
+        let height = section.dsBm.bmHeight.unsigned_abs();
         if width == 0 || height == 0 {
             return Err(MediaError::message("shell thumbnail was empty"));
         }
