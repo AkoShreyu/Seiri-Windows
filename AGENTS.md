@@ -111,3 +111,76 @@ Every agent MUST uphold these rules unless the user explicitly overrides them (a
 - **Every release** from `v0.1.0-alpha.5` onward MUST publish `Seiri-Windows-v<ver>-x86_64-portable.zip` **and** `SHA256SUMS.txt`, and include `seiri-update-helper.exe` in the zip. Never rename these assets without updating `seiri-updater` in the same change.
 - Keep update asset names, the GitHub Releases list endpoint, and SemVer/channel rules stable so older installed versions can always find and install newer ones.
 - Any change touching updater code requires the Windows end-to-end update test (older build → newer release) before tagging.
+
+---
+
+## 5. Recommended Agent Skills (GPUI & Rust)
+
+Install these skills before writing GPUI or Rust code for Seiri. They are guidance only: if a skill conflicts with this file, `PLAN.md`, or an ADR in `ISSUES.md`, the repository docs win. In particular, Seiri's UI kit is adapted from `rustyfiles/crates/rf-ui`, **not** Longbridge `gpui-component`, so do not introduce `gpui-component` APIs just because a skill mentions them.
+
+| Skill | Source | Why Seiri needs it |
+| --- | --- | --- |
+| `gpui` | [AprilNEA/gpui-skills](https://github.com/AprilNEA/gpui-skills) (MIT) | GPUI entity/context model, `Render` vs `RenderOnce`, `cx.notify()`, actions/focus, task lifecycle, `background_spawn`, and anti-patterns (dropped tasks/subscriptions, missing notify). Use for `seiri-ui` and `seiri-app`. |
+| `rust-best-practices` | [morganlinton/BeautifulRust](https://github.com/morganlinton/BeautifulRust) (`skills/rust-best-practices`, MIT) | Idiomatic Rust for writing and reviewing: ownership, error handling, clippy/`#[expect]`, testing, unsafe/FFI boundaries. Distilled from the Google Rust Style Guide, Rust API Guidelines, Effective Rust, and Microsoft Pragmatic Rust Guidelines. |
+| `rust-skills` | [leonardomso/rust-skills](https://github.com/leonardomso/rust-skills) (MIT) | Rule catalog current for the Rust 2024 edition (Seiri's edition), including 2024 `unsafe extern` / `#[unsafe(...)]` rules relevant to `windows` crate FFI, plus async, performance, and API guidelines. |
+
+Not installed, on purpose:
+- `gpui-component` from the same AprilNEA repo — Longbridge component-library conventions that do not match the `rf-ui` kit Seiri is adapting.
+- Windows-specific and SQLite/`rusqlite` skills found during the lookup — either Win32-desktop oriented rather than GPUI/`windows`-rs, bundled helper scripts, or too thin to be worth the extra context. Revisit only if a maintained, GPUI-relevant one appears.
+
+### Where each agent loads skills
+
+| Agent | User (global) | Project (repo) |
+| --- | --- | --- |
+| Grok Build | `~/.agents/skills/<skill>/` and `~/.grok/skills/<skill>/` | `.agents/skills/<skill>/` or `.grok/skills/<skill>/` |
+| Antigravity | `~/.gemini/config/skills/<skill>/` (also reads `~/.agents/skills/`) | `.agents/skills/<skill>/` |
+
+`npx skills add ... --agent grok` installs Grok Build skills into `~/.agents/skills/` globally. Confirm Grok sees them with `grok inspect` (they appear under **Skills** as `user`). A Grok Build session that was already running before the install may not pick them up until the next session.
+
+### Install commands
+
+**Grok Build** (global, this machine or any other):
+
+```bash
+npx --yes skills add AprilNEA/gpui-skills --skill gpui -g --agent grok --copy -y
+npx --yes skills add morganlinton/BeautifulRust --skill rust-best-practices -g --agent grok --copy -y
+npx --yes skills add leonardomso/rust-skills --skill rust-skills -g --agent grok --copy -y
+grok inspect   # expect gpui, rust-best-practices, rust-skills
+```
+
+**Antigravity** (global):
+
+```bash
+npx --yes skills add AprilNEA/gpui-skills --skill gpui -g --agent antigravity --copy -y
+npx --yes skills add morganlinton/BeautifulRust --skill rust-best-practices -g --agent antigravity --copy -y
+npx --yes skills add leonardomso/rust-skills --skill rust-skills -g --agent antigravity --copy -y
+```
+
+**Project-level install** (lands in `<repo>/.agents/skills/`, which both Grok Build and Antigravity read). Do this only if the skills should travel with the repo; do not commit them unless the user asks:
+
+```bash
+npx --yes skills add AprilNEA/gpui-skills --skill gpui -p --agent grok --agent antigravity --copy -y
+npx --yes skills add morganlinton/BeautifulRust --skill rust-best-practices -p --agent grok --agent antigravity --copy -y
+npx --yes skills add leonardomso/rust-skills --skill rust-skills -p --agent grok --agent antigravity --copy -y
+```
+
+**Manual fallback** (copy the skill folder, which must contain `SKILL.md` plus its `rules/` or `references/`):
+
+```bash
+git clone --depth 1 https://github.com/AprilNEA/gpui-skills.git /tmp/gpui-skills
+git clone --depth 1 https://github.com/morganlinton/BeautifulRust.git /tmp/BeautifulRust
+git clone --depth 1 https://github.com/leonardomso/rust-skills.git /tmp/rust-skills
+
+# Grok Build
+mkdir -p ~/.agents/skills
+cp -a /tmp/gpui-skills/gpui ~/.agents/skills/gpui
+cp -a /tmp/BeautifulRust/skills/rust-best-practices ~/.agents/skills/rust-best-practices
+mkdir -p ~/.agents/skills/rust-skills
+cp -a /tmp/rust-skills/SKILL.md /tmp/rust-skills/rules /tmp/rust-skills/references ~/.agents/skills/rust-skills/
+
+# Antigravity global
+mkdir -p ~/.gemini/config/skills
+cp -a ~/.agents/skills/gpui ~/.agents/skills/rust-best-practices ~/.agents/skills/rust-skills ~/.gemini/config/skills/
+```
+
+Inspect a skill's `SKILL.md` before installing it from anywhere else. Prefer these pinned sources over skills.sh "trending" copies.
