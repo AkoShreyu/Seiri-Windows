@@ -1,8 +1,8 @@
 # STATUS.md — Live Multi-Agent Tracker
 
-> **Last Updated:** 2026-12-26 20:40 IST (15:10 UTC)  
-> **Current Version:** `0.1.0-alpha.0` (not bumped; M0 and M1 are in tree, no tag)  
-> **Current Milestone:** `M1 — Core Domain, Query AST & SQLite v6 Engine` (complete; next work is M2)
+> **Last Updated:** 2026-12-26 20:42 IST (15:12 UTC)  
+> **Current Version:** `0.1.0-alpha.0` (not bumped; M2 is in progress, no tag)  
+> **Current Milestone:** `M2 — Media Scanner, Watcher & Thumbnail Pipeline` (in progress)
 
 ---
 
@@ -12,7 +12,10 @@
 
 | Task ID | Agent | Branch | Started (UTC / IST) | Notes |
 | --- | --- | --- | --- | --- |
-| *(none)* | — | — | — | M0 and M1 are complete. Next claim is `M2-T01` or `M3-T01`. |
+| `M2-T01` | Grok Build | `main` | 2026-12-26 15:12 UTC (20:42 IST) | Scanner: walk, probe, incremental SQLite reconcile |
+| `M2-T02` | Grok Build | `main` | 2026-12-26 15:12 UTC (20:42 IST) | Debounced `notify` watcher; rename keeps tags via hash |
+| `M2-T03` | Grok Build | `main` | 2026-12-26 15:12 UTC (20:42 IST) | `ThumbPool` + 512 MB disk cache; Shell/WIC behind `cfg(windows)` |
+| `M2-T04` | Grok Build | `main` | 2026-12-26 15:12 UTC (20:42 IST) | Recycle-by-default delete, shell open/reveal, clipboard, sidecars |
 
 ---
 
