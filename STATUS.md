@@ -38,13 +38,13 @@
 | Task ID | Summary | Agent | Commit | Date (IST) | Verification |
 | --- | --- | --- | --- | --- | --- |
 | `M0-T01` | Rename legacy repo to `Seiri-Windows-Legacy`, create `AkoShreyu/Seiri-Windows`, author `PLAN.md`, `AGENTS.md`, `STATUS.md`, `ISSUES.md`, versioning scripts, CI/release workflows, and `seiri-core` skeleton | Chief of Staff | *(initial commit)* | 2026-12-26 | `cargo test --workspace` passed locally; CI triggered on push |
-| `M0-T02` | Pin `rf-gpui` `daa13689` and scaffold `seiri` MicaAlt window (`Seiri v{CARGO_PKG_VERSION}`) | Grok Build | `bd86248` | 2026-12-26 | Linux: GPUI cfg-gated, crate builds. Windows UI compile is `windows-latest` CI (`cargo clippy --workspace --all-targets`, `cargo test --workspace`) |
-| `M0-T03` | tracing daily log + panic hook (`crash.log`); startup logs version, renderer, adapter | Grok Build | `bd86248` | 2026-12-26 | `cargo test -p seiri-app` (5 tests) on Linux rustc 1.85.1; `cargo clippy --workspace --all-targets -- -D warnings` clean on rustc 1.101.0 |
-| `M1-T01` | Domain types, Danbooru normalizer, Settings TOML including `updates.*` | Grok Build | `bd86248` | 2026-12-26 | `cargo test -p seiri-core` |
-| `M1-T02` | `MediaQuery` AST, parser, pretty-printer (30+ tests) | Grok Build | `bd86248` | 2026-12-26 | `cargo test -p seiri-core` (65 tests, query module included) |
-| `M1-T03` | Natural sort, stable grouping, Grid / River / Masonry | Grok Build | `bd86248` | 2026-12-26 | `cargo test -p seiri-core` including 100k sort+group+layout budget (passed in debug) |
-| `M1-T04` | `seiri-db` SQLite v6, CRUD, distinct source upsert, v5→v6 backup migrator | Grok Build | `bd86248` | 2026-12-26 | `cargo test -p seiri-db --test db` (v5 fixture `crates/seiri-db/tests/fixtures/library_v5.sql`) |
-| `M1-T05` | MediaQuery SQL compiler, tag prefix search, CLIP cosine | Grok Build | `bd86248` | 2026-12-26 | `cargo test -p seiri-db --test db` (50k tag query within debug budget) |
+| `M0-T02` | Pin `rf-gpui` `daa13689` and scaffold `seiri` MicaAlt window (`Seiri v{CARGO_PKG_VERSION}`) | Grok Build | `02b0f87` | 2026-12-26 | Linux: GPUI cfg-gated, crate builds. Windows UI compile is `windows-latest` CI (`cargo clippy --workspace --all-targets`, `cargo test --workspace`) |
+| `M0-T03` | tracing daily log + panic hook (`crash.log`); startup logs version, renderer, adapter | Grok Build | `02b0f87` | 2026-12-26 | `cargo test -p seiri-app` (5 tests) on Linux rustc 1.85.1; `cargo clippy --workspace --all-targets -- -D warnings` clean on rustc 1.101.0 |
+| `M1-T01` | Domain types, Danbooru normalizer, Settings TOML including `updates.*` | Grok Build | `02b0f87` | 2026-12-26 | `cargo test -p seiri-core` |
+| `M1-T02` | `MediaQuery` AST, parser, pretty-printer (30+ tests) | Grok Build | `02b0f87` | 2026-12-26 | `cargo test -p seiri-core` (65 tests, query module included) |
+| `M1-T03` | Natural sort, stable grouping, Grid / River / Masonry | Grok Build | `02b0f87` | 2026-12-26 | `cargo test -p seiri-core` including 100k sort+group+layout budget (passed in debug) |
+| `M1-T04` | `seiri-db` SQLite v6, CRUD, distinct source upsert, v5→v6 backup migrator | Grok Build | `02b0f87` | 2026-12-26 | `cargo test -p seiri-db --test db` (v5 fixture `crates/seiri-db/tests/fixtures/library_v5.sql`) |
+| `M1-T05` | MediaQuery SQL compiler, tag prefix search, CLIP cosine | Grok Build | `02b0f87` | 2026-12-26 | `cargo test -p seiri-db --test db` (50k tag query within debug budget) |
 
 ---
 
