@@ -285,10 +285,10 @@ fn recycle_on_sta(paths: &[PathBuf]) -> Result<(), MediaError> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
             .map_err(|err| MediaError::message(format!("file operation: {err}")))?;
-        let flags = FOF_ALLOWUNDO.0 as u32
-            | FOF_NOCONFIRMATION.0 as u32
-            | FOF_NOERRORUI.0 as u32
-            | FOF_SILENT.0 as u32
+        let flags = FOF_ALLOWUNDO.0
+            | FOF_NOCONFIRMATION.0
+            | FOF_NOERRORUI.0
+            | FOF_SILENT.0
             | FOFX_RECYCLEONDELETE.0;
         op.SetOperationFlags(FILEOPERATION_FLAGS(flags))
             .map_err(|err| MediaError::message(err.to_string()))?;
@@ -366,20 +366,24 @@ pub fn set_clipboard(payload: &ClipboardPayload) -> Result<(), MediaError> {
     Ok(())
 }
 
-unsafe fn set_global(format: u32, bytes: &[u8]) -> Result<(), MediaError> {
+fn set_global(format: u32, bytes: &[u8]) -> Result<(), MediaError> {
     use windows::Win32::System::DataExchange::SetClipboardData;
-    let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len())
-        .map_err(|err| MediaError::message(format!("GlobalAlloc: {err}")))?;
-    let locked = GlobalLock(handle);
-    if locked.is_null() {
-        let _ = GlobalFree(Some(handle));
-        return Err(MediaError::message("GlobalLock failed"));
-    }
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked.cast(), bytes.len());
-    let _ = GlobalUnlock(handle);
-    if SetClipboardData(format, Some(HANDLE(handle.0))).is_err() {
-        let _ = GlobalFree(Some(handle));
-        return Err(MediaError::message("SetClipboardData failed"));
+    // SAFETY: the HGLOBAL is allocated for this call. On success the clipboard owns it.
+    // On failure it is freed before return. `locked` is the buffer from GlobalLock.
+    unsafe {
+        let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len())
+            .map_err(|err| MediaError::message(format!("GlobalAlloc: {err}")))?;
+        let locked = GlobalLock(handle);
+        if locked.is_null() {
+            let _ = GlobalFree(Some(handle));
+            return Err(MediaError::message("GlobalLock failed"));
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked.cast(), bytes.len());
+        let _ = GlobalUnlock(handle);
+        if SetClipboardData(format, Some(HANDLE(handle.0))).is_err() {
+            let _ = GlobalFree(Some(handle));
+            return Err(MediaError::message("SetClipboardData failed"));
+        }
     }
     Ok(())
 }
@@ -429,7 +433,7 @@ fn hbitmap_rgba(hbmp: windows::Win32::Graphics::Gdi::HBITMAP) -> Result<RgbaThum
         if lines != i32::try_from(height).unwrap_or(i32::MAX) {
             return Err(MediaError::message("GetDIBits failed"));
         }
-        for pixel in data.chunks_exact_mut(4) {
+        for pixel in data.as_chunks_mut::<4>().0 {
             if pixel[3] == 0 {
                 pixel[3] = 255;
             }
@@ -443,7 +447,7 @@ fn hbitmap_rgba(hbmp: windows::Win32::Graphics::Gdi::HBITMAP) -> Result<RgbaThum
 }
 
 fn bgra_to_rgba(mut pixels: Vec<u8>) -> Vec<u8> {
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     pixels
@@ -538,7 +542,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("gone.txt");
         std::fs::write(&path, b"recycle-me").unwrap();
-        recycle_to_bin(&[path.clone()]).unwrap();
+        recycle_to_bin(std::slice::from_ref(&path)).unwrap();
         assert!(!path.exists(), "recycle must remove the original path");
         let _ = std::fs::remove_dir_all(dir);
     }

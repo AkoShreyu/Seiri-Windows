@@ -118,7 +118,7 @@ fn fit_thumb(thumb: &RgbaThumb, edge: u32) -> RgbaThumb {
         return thumb.clone();
     }
     let image = RgbaImage::from_raw(thumb.width, thumb.height, thumb.pixels.clone())
-        .map(|image| DynamicImage::ImageRgba8(image));
+        .map(DynamicImage::ImageRgba8);
     match image {
         Some(image) => fit_image(&image, edge),
         None => thumb.clone(),
