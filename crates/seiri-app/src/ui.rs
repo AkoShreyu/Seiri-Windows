@@ -28,7 +28,7 @@ impl Render for Splash {
 
 pub fn run() -> Result<(), String> {
     gpui_platform::application().run(|cx: &mut App| {
-        cx.set_window_appearance(WindowAppearance::Dark);
+        cx.set_window_appearance(Some(WindowAppearance::Dark));
         let label: SharedString = format!("Seiri v{}", env!("CARGO_PKG_VERSION")).into();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(960.0), px(640.0)), cx)),

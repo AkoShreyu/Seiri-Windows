@@ -86,7 +86,7 @@ pub fn init_logging() -> LogGuard {
 /// Structured startup line. `version` is `CARGO_PKG_VERSION`, never a hardcoded string.
 pub fn log_startup(gpu_renderer: &str, gpu_adapter: Option<&str>) {
     tracing::info!(
-        version = env!("CARGO_PKG_VERSION"),
+        version = seiri_core::VERSION,
         gpu_renderer,
         gpu_adapter = gpu_adapter.unwrap_or("unknown"),
         "seiri starting"

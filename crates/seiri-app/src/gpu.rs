@@ -1,6 +1,10 @@
 //! Best-effort primary DXGI adapter name for the startup log.
 //! The GPUI window itself is rendered with the D3D11 backend from `rf-gpui`.
 
+#[expect(
+    unsafe_code,
+    reason = "DXGI EnumAdapters1 has no safe wrapper; pointers are dropped with the COM interfaces"
+)]
 pub fn adapter_name() -> Option<String> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1};
     // SAFETY: CreateDXGIFactory1 / EnumAdapters1 / GetDesc1 are the documented DXGI
