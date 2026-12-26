@@ -12,6 +12,7 @@ use std::process::Command;
 use std::sync::Mutex;
 
 use crate::error::MediaError;
+#[cfg(not(windows))]
 use crate::timefmt::format_system_time;
 
 /// How a delete should remove a file.

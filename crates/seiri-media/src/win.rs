@@ -9,7 +9,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{FILETIME, HANDLE, HWND};
+use windows::Win32::Foundation::{FILETIME, GlobalFree, HANDLE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DIBSECTION, DeleteObject, GetDC,
     GetDIBits, GetObjectW, HGDIOBJ, ReleaseDC,
@@ -26,9 +26,7 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
     CoCreateInstance, CoInitializeEx,
 };
-use windows::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock,
-};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
@@ -37,9 +35,9 @@ use windows::Win32::UI::Shell::{
     FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
     FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IShellItem, IShellItemImageFactory,
     SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT,
-    SIIGBF_THUMBNAILONLY,
+    SIIGBF_THUMBNAILONLY, ShellExecuteW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNORMAL, ShellExecuteW};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{Interface, PCWSTR, w};
 
 use crate::error::MediaError;
@@ -338,9 +336,7 @@ pub fn open_with_default(path: &Path) -> Result<(), MediaError> {
 }
 
 pub fn set_clipboard(payload: &ClipboardPayload) -> Result<(), MediaError> {
-    use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-    };
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard};
     use windows::Win32::System::Ole::CF_UNICODETEXT;
     // SAFETY: the clipboard is opened and closed on this thread. On success the system
     // owns the HGLOBAL. On failure it is freed here.
