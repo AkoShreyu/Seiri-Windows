@@ -12,7 +12,14 @@
 
 | Task ID | Agent | Branch | Started (UTC / IST) | Notes |
 | --- | --- | --- | --- | --- |
-| *(none)* | — | — | — | Ready for next agent to claim `M0-T02` or `M1-T01` |
+| `M0-T02` | Grok Build | main | 2026-12-26 14:21 UTC (19:51 IST) | Pin `rf-gpui` rev `daa13689` and scaffold `seiri-app` MicaAlt window |
+| `M0-T03` | Grok Build | main | 2026-12-26 14:21 UTC (19:51 IST) | tracing rolling log + panic hook (depends on `M0-T02`) |
+| `M0-CI` | Grok Build | main | 2026-12-26 14:21 UTC (19:51 IST) | Keep windows-latest CI building the GPUI app; frugal path filters |
+| `M1-T01` | Grok Build | main | 2026-12-26 14:21 UTC (19:51 IST) | Domain types, Danbooru normalizer, Settings TOML |
+| `M1-T02` | Grok Build | main | 2026-12-26 14:21 UTC (19:51 IST) | MediaQuery AST, parser, pretty-printer (after `M1-T01`) |
+| `M1-T03` | Grok Build | main | 2026-12-26 14:21 UTC (19:51 IST) | Natural sort, grouping, Grid/River/Masonry (after `M1-T01`) |
+| `M1-T04` | Grok Build | main | 2026-12-26 14:21 UTC (19:51 IST) | `seiri-db` SQLite v6, CRUD, v5→v6 migrator (after `M1-T01`) |
+| `M1-T05` | Grok Build | main | 2026-12-26 14:21 UTC (19:51 IST) | MediaQuery SQL compiler, autocomplete, CLIP cosine (after `M1-T02`, `M1-T04`) |
 
 ---
 
