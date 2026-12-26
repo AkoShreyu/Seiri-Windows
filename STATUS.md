@@ -1,8 +1,8 @@
 # STATUS.md — Live Multi-Agent Tracker
 
-> **Last Updated:** 2026-12-26 20:42 IST (15:12 UTC)  
-> **Current Version:** `0.1.0-alpha.0` (not bumped; M2 is in progress, no tag)  
-> **Current Milestone:** `M2 — Media Scanner, Watcher & Thumbnail Pipeline` (in progress)
+> **Last Updated:** 2026-12-26 21:55 IST (16:25 UTC)  
+> **Current Version:** `0.1.0-alpha.0` (not bumped; M2 is in tree, no tag)  
+> **Current Milestone:** `M2 — Media Scanner, Watcher & Thumbnail Pipeline` (complete; next work is M3)
 
 ---
 
@@ -12,10 +12,7 @@
 
 | Task ID | Agent | Branch | Started (UTC / IST) | Notes |
 | --- | --- | --- | --- | --- |
-| `M2-T01` | Grok Build | `main` | 2026-12-26 15:12 UTC (20:42 IST) | Scanner: walk, probe, incremental SQLite reconcile |
-| `M2-T02` | Grok Build | `main` | 2026-12-26 15:12 UTC (20:42 IST) | Debounced `notify` watcher; rename keeps tags via hash |
-| `M2-T03` | Grok Build | `main` | 2026-12-26 15:12 UTC (20:42 IST) | `ThumbPool` + 512 MB disk cache; Shell/WIC behind `cfg(windows)` |
-| `M2-T04` | Grok Build | `main` | 2026-12-26 15:12 UTC (20:42 IST) | Recycle-by-default delete, shell open/reveal, clipboard, sidecars |
+| *(none)* | — | — | — | M2 is complete. Next claim is `M3-T01`. |
 
 ---
 
@@ -25,7 +22,7 @@
 | --- | --- | --- | --- | --- |
 | **M0** | Bootstrap, Repo & GPUI Windows Toolchain | Complete | 3 / 3 | `0.1.0-alpha.0` |
 | **M1** | Core Domain, Query AST & SQLite v6 Engine | Complete | 5 / 5 | `0.1.0-alpha.1` |
-| **M2** | Media Scanner, Watcher & Thumbnail Pipeline | Not Started | 0 / 4 | `0.1.0-alpha.2` |
+| **M2** | Media Scanner, Watcher & Thumbnail Pipeline | Complete | 4 / 4 | `0.1.0-alpha.2` |
 | **M3** | `seiri-ui` Kit, Theme System & Fluent Shell | Not Started | 0 / 5 | `0.1.0-alpha.3` |
 | **M4** | Gallery Views (Grid, River, Masonry) & Search UX | Not Started | 0 / 5 | `0.1.0-alpha.4` |
 | **M5** | Preview Pane, Overlay-HWND Video, Lightbox & In-App Updater | Not Started | 0 / 7 | `0.1.0-alpha.5` (**first testable release**) |
@@ -48,6 +45,10 @@
 | `M1-T03` | Natural sort, stable grouping, Grid / River / Masonry | Grok Build | `02b0f87` | 2026-12-26 | `cargo test -p seiri-core` including 100k sort+group+layout budget (passed in debug) |
 | `M1-T04` | `seiri-db` SQLite v6, CRUD, distinct source upsert, v5→v6 backup migrator | Grok Build | `02b0f87` | 2026-12-26 | `cargo test -p seiri-db --test db` (v5 fixture `crates/seiri-db/tests/fixtures/library_v5.sql`) |
 | `M1-T05` | MediaQuery SQL compiler, tag prefix search, CLIP cosine | Grok Build | `02b0f87` | 2026-12-26 | `cargo test -p seiri-db --test db` (50k tag query within debug budget) |
+| `M2-T01` | `seiri-media` multi-root incremental scanner: hash, dimensions, EXIF, duration, color bucket, missing reconcile | Grok Build | `25f26ab` | 2026-12-26 | `cargo test -p seiri-media` on Linux, including a 10k-file rescan that skips unchanged rows and stores width/height |
+| `M2-T02` | Debounced `notify` watcher; rename rebinds the row by BLAKE3 hash and keeps tags | Grok Build | `25f26ab` | 2026-12-26 | Watcher integration test applied add, rename, and delete within 500 ms |
+| `M2-T03` | `ThumbPool` (2–4 workers), JPEG/QOI disk cache defaulting to 512 MB, Shell/WIC behind `cfg(windows)` | Grok Build | `25f26ab` | 2026-12-26 | JPG/PNG/WebP/GIF/HEIC-with-embedded-JPEG/MP4 poster cached; cap evicts oldest files to 90%; stale viewport generation is dropped |
+| `M2-T04` | Recycle-by-default delete, reveal/open commands, clipboard payload, sidecar `.txt` read/write | Grok Build | `25f26ab` | 2026-12-26 | Permanent delete without `ConfirmedPermanent` leaves the file; Linux recycle moves it into the trash dir |
 
 ---
 
@@ -55,20 +56,27 @@
 
 Tasks whose dependencies are satisfied and can be claimed immediately:
 
-1. **`M2-T01` (media scanner):** `crates/seiri-media` multi-folder scan into SQLite v6. Depends on `M1-T04` (done). Windows-native pieces belong behind `cfg(windows)`; keep a `walkdir` fallback so Linux tests of pure logic still run.
-2. **`M3-T01` (`seiri-ui` kit):** Adapt `rustyfiles/crates/rf-ui` now that `M0-T02` has pinned `rf-gpui`. Windows-only, same pattern as `seiri-app`.
-3. **`M5-T05` (release zip + `SHA256SUMS.txt`):** Unblocked by `M0-T02`, but do not tag anything. The updater crates (`M5-T06`, `M5-T07`) are still later; Settings already stores `updates.channel`, `updates.check_on_startup`, `updates.last_checked`, and `updates.skipped_version`.
+1. **`M3-T01` (`seiri-ui` kit):** Adapt `rustyfiles/crates/rf-ui` now that `M0-T02` has pinned `rf-gpui`. Windows-only, same pattern as `seiri-app`. Do not start M4 until the shell exists.
+2. **`M5-T05` (release zip + `SHA256SUMS.txt`):** Unblocked by `M0-T02`, but do not tag anything. The updater crates (`M5-T06`, `M5-T07`) are still later; Settings already stores `updates.channel`, `updates.check_on_startup`, `updates.last_checked`, and `updates.skipped_version`.
 
 ### Handoff Notes for Next Agent
 - Both reference repositories are available locally on the build box:
   - Legacy Seiri (C#/WinUI 3, commit `b1c4894`, v0.6.1): `/workspace/seiri-windows`
   - Rustyfiles (Rust/GPUI, commit `977e45b`, v1.3.5-beta.1, MIT): `/workspace/rustyfiles`
 - **In-app auto-update requirement (ADR-007, PLAN.md §1.3–§1.4):** the first testable Windows release is `v0.1.0-alpha.5` and must already include the in-app updater (`M5-T05` release zip + `SHA256SUMS.txt`, `M5-T06` `seiri-updater`, `M5-T07` helper + Updates UI + end-to-end test). Do not tag `v0.1.0-alpha.5` before those pass. The updater itself is not implemented; only the Settings fields exist.
-- **Linux vs Windows:**
-  - Verified on this box with system `rustc 1.85.1`: `cargo test --workspace` — `seiri-app` 5 tests, `seiri-core` 65 tests, `seiri-db` 9 integration tests. GPUI is not linked on Linux (`[target.'cfg(windows)'.dependencies]`). `seiri` prints the version and exits.
-  - `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings` were run with rustup stable `rustc 1.101.0` and were clean on Linux (GPUI code is `cfg(windows)`).
-  - Windows CI run [51963372539](https://github.com/AkoShreyu/Seiri-Windows/actions/runs/51963372539) on `f7ee66b` passed fmt, clippy, and `cargo test --workspace`, so the MicaAlt binary type-checks on `windows-latest`. It was not launched on a desktop here.
-  - Do not `cargo update -p time` past `0.3.36` if you still test on rustc 1.85. `time 0.3.55` (pulled by `tracing-appender 0.2`) requires rustc 1.88. The lockfile pins `0.3.36`.
+- **Not wired into `seiri-app` yet (no dead UI hooks were added):**
+  - `M3-T05` should call `scan_roots` and `LibraryWatcher::spawn` when library folders are added or the app starts.
+  - `M4-T01` should consume `ThumbPool` outcomes and call `record_thumb` plus `cx.drop_image` on GPU eviction.
+  - `M3-T04` context menus should call `delete_paths`, `reveal_path`, `open_path`, `copy_paths`, and the sidecar read/write helpers.
+- **Linux vs Windows (M2):**
+  - Verified on this box with rustup stable `rustc 1.101.0`: `cargo test --workspace` (before the final lint pass: `seiri-app` 5, `seiri-core` 65, `seiri-db` 10 integration tests, `seiri-media` 24 unit + 5 pipeline tests including the 10k rescan and the 500 ms watcher). After clippy fixes, `cargo clippy --workspace --all-targets -- -D warnings` was clean and the scanner/rename/thumbnail tests were re-run. The 10k debug scan is slow (several minutes) because each new file is hashed and decoded.
+  - `cargo check --target x86_64-pc-windows-msvc -p seiri-media` could not be finished here: blake3/sqlite build scripts need `ml64.exe` / `lib.exe`, which this Linux box does not have. Windows compilation of Shell, WIC, and `IFileOperation` is the `windows-latest` CI job. A cross-check of the `windows` 0.62 signatures was done against the downloaded crate, not by compiling `win.rs`.
+  - GPUI is still not linked on Linux. Do not `cargo update -p time` past `0.3.36` if you still test on rustc 1.85. The lockfile pins `0.3.36`.
+- **M2 behavior the next agent should keep:**
+  - `rel_path` stays globally unique. A second root with the same relative name is stored as `{root-dir}/{rel}`, then `{root-dir}-{hash8}/{rel}` (ADR-010).
+  - Unchanged rows (size, mtime, hash, and dimensions or video duration) are not probed again. A rename rebinds that id so manual tags stay.
+  - Recycle is the default. `DeleteMode::Permanent` requires `ConfirmedPermanent::after_explicit_confirm()`. Windows recycle times out after 8 seconds and must not fall back to `remove_file`.
+  - Disk cache default is `ThumbDisk::DEFAULT_LIMIT_BYTES` (512 MiB). JPEG when opaque, QOI when any pixel has alpha.
 - **Schema notes:** `rel_path` stays globally `UNIQUE` (PLAN.md §4.1) and `folder_id` is an extra nullable column. v5 sidecar rows whose media has no `sidecar_rel` become `source = 'manual'`. Model `replace_tags` deletes only `source = 'model'` (and only that `model_id` when one is passed).
 - **Query notes:** `TagWildcard` carries `min_confidence` so `*_hair conf>=0.4` survives parsing. Exact tags default `expand_implications` to true. `-is:fav` is `Favorite(false)`.
 - **River:** 4 px unit pitch from `rustyfiles` `photos.rs`, last-row stretch when natural width > 65% of the viewport (ADR-008).
