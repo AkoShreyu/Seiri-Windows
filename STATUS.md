@@ -1,8 +1,8 @@
 # STATUS.md — Live Multi-Agent Tracker
 
-> **Last Updated:** 2026-12-26 19:45 IST (14:15 UTC)  
-> **Current Version:** `0.1.0-alpha.0`  
-> **Current Milestone:** `M0 — Bootstrap & GPUI Windows Toolchain`
+> **Last Updated:** 2026-12-26 20:40 IST (15:10 UTC)  
+> **Current Version:** `0.1.0-alpha.0` (not bumped; M0 and M1 are in tree, no tag)  
+> **Current Milestone:** `M1 — Core Domain, Query AST & SQLite v6 Engine` (complete; next work is M2)
 
 ---
 
@@ -12,14 +12,7 @@
 
 | Task ID | Agent | Branch | Started (UTC / IST) | Notes |
 | --- | --- | --- | --- | --- |
-| `M0-T02` | Grok Build | main | 2026-12-26 14:21 UTC (19:51 IST) | Pin `rf-gpui` rev `daa13689` and scaffold `seiri-app` MicaAlt window |
-| `M0-T03` | Grok Build | main | 2026-12-26 14:21 UTC (19:51 IST) | tracing rolling log + panic hook (depends on `M0-T02`) |
-| `M0-CI` | Grok Build | main | 2026-12-26 14:21 UTC (19:51 IST) | Keep windows-latest CI building the GPUI app; frugal path filters |
-| `M1-T01` | Grok Build | main | 2026-12-26 14:21 UTC (19:51 IST) | Domain types, Danbooru normalizer, Settings TOML |
-| `M1-T02` | Grok Build | main | 2026-12-26 14:21 UTC (19:51 IST) | MediaQuery AST, parser, pretty-printer (after `M1-T01`) |
-| `M1-T03` | Grok Build | main | 2026-12-26 14:21 UTC (19:51 IST) | Natural sort, grouping, Grid/River/Masonry (after `M1-T01`) |
-| `M1-T04` | Grok Build | main | 2026-12-26 14:21 UTC (19:51 IST) | `seiri-db` SQLite v6, CRUD, v5→v6 migrator (after `M1-T01`) |
-| `M1-T05` | Grok Build | main | 2026-12-26 14:21 UTC (19:51 IST) | MediaQuery SQL compiler, autocomplete, CLIP cosine (after `M1-T02`, `M1-T04`) |
+| *(none)* | — | — | — | M0 and M1 are complete. Next claim is `M2-T01` or `M3-T01`. |
 
 ---
 
@@ -27,8 +20,8 @@
 
 | Milestone | Name | Status | Progress | Target Version |
 | --- | --- | --- | --- | --- |
-| **M0** | Bootstrap, Repo & GPUI Windows Toolchain | In Progress | 1 / 3 | `0.1.0-alpha.0` |
-| **M1** | Core Domain, Query AST & SQLite v6 Engine | Not Started | 0 / 5 | `0.1.0-alpha.1` |
+| **M0** | Bootstrap, Repo & GPUI Windows Toolchain | Complete | 3 / 3 | `0.1.0-alpha.0` |
+| **M1** | Core Domain, Query AST & SQLite v6 Engine | Complete | 5 / 5 | `0.1.0-alpha.1` |
 | **M2** | Media Scanner, Watcher & Thumbnail Pipeline | Not Started | 0 / 4 | `0.1.0-alpha.2` |
 | **M3** | `seiri-ui` Kit, Theme System & Fluent Shell | Not Started | 0 / 5 | `0.1.0-alpha.3` |
 | **M4** | Gallery Views (Grid, River, Masonry) & Search UX | Not Started | 0 / 5 | `0.1.0-alpha.4` |
@@ -45,6 +38,13 @@
 | Task ID | Summary | Agent | Commit | Date (IST) | Verification |
 | --- | --- | --- | --- | --- | --- |
 | `M0-T01` | Rename legacy repo to `Seiri-Windows-Legacy`, create `AkoShreyu/Seiri-Windows`, author `PLAN.md`, `AGENTS.md`, `STATUS.md`, `ISSUES.md`, versioning scripts, CI/release workflows, and `seiri-core` skeleton | Chief of Staff | *(initial commit)* | 2026-12-26 | `cargo test --workspace` passed locally; CI triggered on push |
+| `M0-T02` | Pin `rf-gpui` `daa13689` and scaffold `seiri` MicaAlt window (`Seiri v{CARGO_PKG_VERSION}`) | Grok Build | `bd86248` | 2026-12-26 | Linux: GPUI cfg-gated, crate builds. Windows UI compile is `windows-latest` CI (`cargo clippy --workspace --all-targets`, `cargo test --workspace`) |
+| `M0-T03` | tracing daily log + panic hook (`crash.log`); startup logs version, renderer, adapter | Grok Build | `bd86248` | 2026-12-26 | `cargo test -p seiri-app` (5 tests) on Linux rustc 1.85.1; `cargo clippy --workspace --all-targets -- -D warnings` clean on rustc 1.101.0 |
+| `M1-T01` | Domain types, Danbooru normalizer, Settings TOML including `updates.*` | Grok Build | `bd86248` | 2026-12-26 | `cargo test -p seiri-core` |
+| `M1-T02` | `MediaQuery` AST, parser, pretty-printer (30+ tests) | Grok Build | `bd86248` | 2026-12-26 | `cargo test -p seiri-core` (65 tests, query module included) |
+| `M1-T03` | Natural sort, stable grouping, Grid / River / Masonry | Grok Build | `bd86248` | 2026-12-26 | `cargo test -p seiri-core` including 100k sort+group+layout budget (passed in debug) |
+| `M1-T04` | `seiri-db` SQLite v6, CRUD, distinct source upsert, v5→v6 backup migrator | Grok Build | `bd86248` | 2026-12-26 | `cargo test -p seiri-db --test db` (v5 fixture `crates/seiri-db/tests/fixtures/library_v5.sql`) |
+| `M1-T05` | MediaQuery SQL compiler, tag prefix search, CLIP cosine | Grok Build | `bd86248` | 2026-12-26 | `cargo test -p seiri-db --test db` (50k tag query within debug budget) |
 
 ---
 
@@ -52,13 +52,20 @@
 
 Tasks whose dependencies are satisfied and can be claimed immediately:
 
-1. **`M0-T02` (Windows GPUI Toolchain Spike):** Pin `gelenmedya/rf-gpui` (rev `daa1368912dd9d7d5db97aeeb258a6f3fcca5f16`) in `Cargo.toml` and verify a minimal `seiri-app` window compiles and launches on Windows 11 with D3D11 + MicaAlt backdrop. *(Best run on a Windows machine or verified via `windows-latest` CI.)*
-2. **`M1-T01` (Core Domain Types — Pure Rust, runs on Linux or Windows):** Implement `MediaItem`, `MediaKind`, `Tag`, `TagCategory`, `TagSource` (`Manual` / `Sidecar` / `Model`), canonical Danbooru tag normalization, and settings structs in `crates/seiri-core`.
-3. **`M1-T02` (`MediaQuery` AST & Parser — Pure Rust, runs on Linux or Windows):** Implement the structured `MediaQuery` AST (`AND`, `OR` groups, `NOT`, category prefixes, wildcards, `conf>=`, rating/kind/favorite filters) and string parser + unit tests in `crates/seiri-core`.
+1. **`M2-T01` (media scanner):** `crates/seiri-media` multi-folder scan into SQLite v6. Depends on `M1-T04` (done). Windows-native pieces belong behind `cfg(windows)`; keep a `walkdir` fallback so Linux tests of pure logic still run.
+2. **`M3-T01` (`seiri-ui` kit):** Adapt `rustyfiles/crates/rf-ui` now that `M0-T02` has pinned `rf-gpui`. Windows-only, same pattern as `seiri-app`.
+3. **`M5-T05` (release zip + `SHA256SUMS.txt`):** Unblocked by `M0-T02`, but do not tag anything. The updater crates (`M5-T06`, `M5-T07`) are still later; Settings already stores `updates.channel`, `updates.check_on_startup`, `updates.last_checked`, and `updates.skipped_version`.
 
 ### Handoff Notes for Next Agent
 - Both reference repositories are available locally on the build box:
   - Legacy Seiri (C#/WinUI 3, commit `b1c4894`, v0.6.1): `/workspace/seiri-windows`
   - Rustyfiles (Rust/GPUI, commit `977e45b`, v1.3.5-beta.1, MIT): `/workspace/rustyfiles`
-- **In-app auto-update requirement (ADR-007, PLAN.md §1.3–§1.4):** the first testable Windows release is `v0.1.0-alpha.5` and must already include the in-app updater (`M5-T05` release zip + `SHA256SUMS.txt`, `M5-T06` `seiri-updater`, `M5-T07` helper + Updates UI + end-to-end test). Do not tag `v0.1.0-alpha.5` before those pass.
-- Note that the Linux build box has system `cargo 1.85.1` / `rustc 1.85.1` without `rustfmt`/`clippy` installed; GitHub Actions `ci.yml` runs full `fmt`, `clippy`, and `test` on `windows-latest`.
+- **In-app auto-update requirement (ADR-007, PLAN.md §1.3–§1.4):** the first testable Windows release is `v0.1.0-alpha.5` and must already include the in-app updater (`M5-T05` release zip + `SHA256SUMS.txt`, `M5-T06` `seiri-updater`, `M5-T07` helper + Updates UI + end-to-end test). Do not tag `v0.1.0-alpha.5` before those pass. The updater itself is not implemented; only the Settings fields exist.
+- **Linux vs Windows:**
+  - Verified on this box with system `rustc 1.85.1`: `cargo test --workspace` — `seiri-app` 5 tests, `seiri-core` 65 tests, `seiri-db` 9 integration tests. GPUI is not linked on Linux (`[target.'cfg(windows)'.dependencies]`). `seiri` prints the version and exits.
+  - `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings` were run with rustup stable `rustc 1.101.0` and were clean. GitHub Actions `windows-latest` still has to compile the D3D11 window (`ui.rs`, `gpu.rs`); that was not executed here.
+  - Do not `cargo update -p time` past `0.3.36` if you still test on rustc 1.85. `time 0.3.55` (pulled by `tracing-appender 0.2`) requires rustc 1.88. The lockfile pins `0.3.36`.
+- **Schema notes:** `rel_path` stays globally `UNIQUE` (PLAN.md §4.1) and `folder_id` is an extra nullable column. v5 sidecar rows whose media has no `sidecar_rel` become `source = 'manual'`. Model `replace_tags` deletes only `source = 'model'` (and only that `model_id` when one is passed).
+- **Query notes:** `TagWildcard` carries `min_confidence` so `*_hair conf>=0.4` survives parsing. Exact tags default `expand_implications` to true. `-is:fav` is `Favorite(false)`.
+- **River:** 4 px unit pitch from `rustyfiles` `photos.rs`, last-row stretch when natural width > 65% of the viewport (ADR-008).
+- Workspace version is still `0.1.0-alpha.0`. Do not tag. Bump with `./scripts/bump-version.sh` only when a milestone version is actually being cut.
