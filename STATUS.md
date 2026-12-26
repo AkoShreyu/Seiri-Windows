@@ -1,6 +1,6 @@
 # STATUS.md — Live Multi-Agent Tracker
 
-> **Last Updated:** 2026-12-26 21:55 IST (16:25 UTC)  
+> **Last Updated:** 2026-12-27 01:39 IST (2026-12-26 20:09 UTC)  
 > **Current Version:** `0.1.0-alpha.0` (not bumped; M2 is in tree, no tag)  
 > **Current Milestone:** `M2 — Media Scanner, Watcher & Thumbnail Pipeline` (complete; next work is M3)
 
@@ -45,10 +45,10 @@
 | `M1-T03` | Natural sort, stable grouping, Grid / River / Masonry | Grok Build | `02b0f87` | 2026-12-26 | `cargo test -p seiri-core` including 100k sort+group+layout budget (passed in debug) |
 | `M1-T04` | `seiri-db` SQLite v6, CRUD, distinct source upsert, v5→v6 backup migrator | Grok Build | `02b0f87` | 2026-12-26 | `cargo test -p seiri-db --test db` (v5 fixture `crates/seiri-db/tests/fixtures/library_v5.sql`) |
 | `M1-T05` | MediaQuery SQL compiler, tag prefix search, CLIP cosine | Grok Build | `02b0f87` | 2026-12-26 | `cargo test -p seiri-db --test db` (50k tag query within debug budget) |
-| `M2-T01` | `seiri-media` multi-root incremental scanner: hash, dimensions, EXIF, duration, color bucket, missing reconcile | Grok Build | `25f26ab` | 2026-12-26 | `cargo test -p seiri-media` on Linux, including a 10k-file rescan that skips unchanged rows and stores width/height |
-| `M2-T02` | Debounced `notify` watcher; rename rebinds the row by BLAKE3 hash and keeps tags | Grok Build | `25f26ab` | 2026-12-26 | Watcher integration test applied add, rename, and delete within 500 ms |
-| `M2-T03` | `ThumbPool` (2–4 workers), JPEG/QOI disk cache defaulting to 512 MB, Shell/WIC behind `cfg(windows)` | Grok Build | `25f26ab` | 2026-12-26 | JPG/PNG/WebP/GIF/HEIC-with-embedded-JPEG/MP4 poster cached; cap evicts oldest files to 90%; stale viewport generation is dropped |
-| `M2-T04` | Recycle-by-default delete, reveal/open commands, clipboard payload, sidecar `.txt` read/write | Grok Build | `25f26ab` | 2026-12-26 | Permanent delete without `ConfirmedPermanent` leaves the file; Linux recycle moves it into the trash dir |
+| `M2-T01` | `seiri-media` multi-root incremental scanner: hash, dimensions, EXIF, duration, color bucket, missing reconcile | Grok Build | `25f26ab` | 2026-12-26 | `cargo test -p seiri-media` on Linux, including a 10k-file rescan that skips unchanged rows and stores width/height. Windows `FindFirstFileExW` walk covered by CI run `51998050787` |
+| `M2-T02` | Debounced `notify` watcher; rename rebinds the row by BLAKE3 hash and keeps tags | Grok Build | `25f26ab` | 2026-12-26 | Watcher integration test applied add, rename, and delete within 500 ms on Linux and on `windows-latest` |
+| `M2-T03` | `ThumbPool` (2–4 workers), JPEG/QOI disk cache defaulting to 512 MB, Shell/WIC behind `cfg(windows)` | Grok Build | `25f26ab` (shell bound `c42aec3`, cache dir `a582317`) | 2026-12-26 | JPG/PNG/WebP/GIF/HEIC-with-embedded-JPEG/MP4 poster cached; cap evicts oldest files to 90%; stale viewport generation is dropped. Windows CI run `51998050787` passed this test |
+| `M2-T04` | Recycle-by-default delete, reveal/open commands, clipboard payload, sidecar `.txt` read/write | Grok Build | `25f26ab` | 2026-12-26 | Permanent delete without `ConfirmedPermanent` leaves the file; Linux recycle moves it into the trash dir. Windows unit test recycled a temp file (`IFileOperation`) in CI run `51998050787` |
 
 ---
 
@@ -69,14 +69,15 @@ Tasks whose dependencies are satisfied and can be claimed immediately:
   - `M4-T01` should consume `ThumbPool` outcomes and call `record_thumb` plus `cx.drop_image` on GPU eviction.
   - `M3-T04` context menus should call `delete_paths`, `reveal_path`, `open_path`, `copy_paths`, and the sidecar read/write helpers.
 - **Linux vs Windows (M2):**
-  - Verified on this box with rustup stable `rustc 1.101.0`: `cargo test --workspace` (before the final lint pass: `seiri-app` 5, `seiri-core` 65, `seiri-db` 10 integration tests, `seiri-media` 24 unit + 5 pipeline tests including the 10k rescan and the 500 ms watcher). After clippy fixes, `cargo clippy --workspace --all-targets -- -D warnings` was clean and the scanner/rename/thumbnail tests were re-run. The 10k debug scan is slow (several minutes) because each new file is hashed and decoded.
-  - `cargo check --target x86_64-pc-windows-msvc -p seiri-media` could not be finished here: blake3/sqlite build scripts need `ml64.exe` / `lib.exe`, which this Linux box does not have. Windows compilation of Shell, WIC, and `IFileOperation` is the `windows-latest` CI job. A cross-check of the `windows` 0.62 signatures was done against the downloaded crate, not by compiling `win.rs`.
-  - GPUI is still not linked on Linux. Do not `cargo update -p time` past `0.3.36` if you still test on rustc 1.85. The lockfile pins `0.3.36`.
+  - Verified on this box with rustup stable `rustc 1.101.0`: `cargo test --workspace` (`seiri-app` 5, `seiri-core` 65, `seiri-db` 10, `seiri-media` 24 unit + 5 pipeline, including the 10k rescan and the 500 ms watcher) and `cargo clippy --workspace --all-targets -- -D warnings`. After the cache-directory fix, thumbnail unit tests and the gallery-format pipeline test were re-run; the 10k scan was not repeated because that path did not change. The 10k debug scan takes about 10 minutes here.
+  - `windows-latest` CI run [`51998050787`](https://github.com/AkoShreyu/Seiri-Windows/actions/runs/51998050787) on `a582317` passed: fmt, clippy `-D warnings`, and `cargo test --workspace` (GPUI app compiled). That run is the Windows compile of Shell, WIC, and `IFileOperation`. Earlier runs `51981013997` (thumbnail wait, 5 of 6 ready) and `51993738649` (`Access is denied` from a raced `create_dir_all`) failed and are fixed on `main`.
+  - `cargo check --target x86_64-pc-windows-msvc` still cannot be finished on this Linux box (`ml64.exe` / `lib.exe` missing). Do not `cargo update -p time` past `0.3.36` if you test on rustc 1.85. The lockfile pins `0.3.36`.
 - **M2 behavior the next agent should keep:**
   - `rel_path` stays globally unique. A second root with the same relative name is stored as `{root-dir}/{rel}`, then `{root-dir}-{hash8}/{rel}` (ADR-010).
   - Unchanged rows (size, mtime, hash, and dimensions or video duration) are not probed again. A rename rebinds that id so manual tags stay.
   - Recycle is the default. `DeleteMode::Permanent` requires `ConfirmedPermanent::after_explicit_confirm()`. Windows recycle times out after 8 seconds and must not fall back to `remove_file`.
-  - Disk cache default is `ThumbDisk::DEFAULT_LIMIT_BYTES` (512 MiB). JPEG when opaque, QOI when any pixel has alpha.
+  - Disk cache default is `ThumbDisk::DEFAULT_LIMIT_BYTES` (512 MiB). JPEG when opaque, QOI when any pixel has alpha. Shell `GetImage` runs on an STA thread and is abandoned after 3 seconds; video then gets the sized poster. Two abandoned Shell calls skip further Shell requests until one returns.
+  - The thumbnail cache directory is created before workers start. Do not delete another worker's fresh `.tmp` during trim.
 - **Schema notes:** `rel_path` stays globally `UNIQUE` (PLAN.md §4.1) and `folder_id` is an extra nullable column. v5 sidecar rows whose media has no `sidecar_rel` become `source = 'manual'`. Model `replace_tags` deletes only `source = 'model'` (and only that `model_id` when one is passed).
 - **Query notes:** `TagWildcard` carries `min_confidence` so `*_hair conf>=0.4` survives parsing. Exact tags default `expand_implications` to true. `-is:fav` is `Favorite(false)`.
 - **River:** 4 px unit pitch from `rustyfiles` `photos.rs`, last-row stretch when natural width > 65% of the viewport (ADR-008).
