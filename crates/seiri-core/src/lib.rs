@@ -1,25 +1,31 @@
 //! Core domain types, canonical Danbooru tag helpers, `MediaQuery` AST,
 //! and pure-Rust layout/sorting algorithms for Seiri for Windows.
 
+mod layout;
+mod media;
+mod query;
+mod settings;
+mod sort;
+mod tag;
+
+pub use layout::{
+    GridLayout, LayoutRect, MasonryLayout, RIVER_GAP_PX, RIVER_UNIT_PX, RiverLayout, RiverRow,
+    layout_grid, layout_masonry, layout_river, stored_aspect_ratio,
+};
+pub use media::{MediaItem, MediaKind, MediaUpsert, Rating};
+pub use query::{QueryExpr, parse_query, pretty_query};
+pub use settings::{
+    AppearanceSettings, GalleryLayoutMode, GallerySettings, LibrarySettings, Settings,
+    SettingsError, UpdateChannel, UpdateSettings,
+};
+pub use sort::{
+    Group, GroupField, GroupInput, NaturalKey, group_label, group_stable, natural_cmp, natural_key,
+    sort_natural,
+};
+pub use tag::{Tag, TagCategory, TagSource, normalize_tag_list, normalize_tag_name};
+
 /// Application version sourced directly from the root Cargo workspace.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// Canonical Danbooru tag normalization (trim, lowercase, underscores to spaces,
-/// collapse repeated whitespace).
-#[must_use]
-pub fn normalize_tag_name(raw: &str) -> String {
-    let replaced = raw.trim().replace('_', " ");
-    let mut out = String::with_capacity(replaced.len());
-    for (idx, part) in replaced.split_whitespace().enumerate() {
-        if idx > 0 {
-            out.push(' ');
-        }
-        for ch in part.chars().flat_map(char::to_lowercase) {
-            out.push(ch);
-        }
-    }
-    out
-}
 
 #[cfg(test)]
 mod tests {
@@ -37,13 +43,5 @@ mod tests {
                 "non-numeric version segment in {VERSION}"
             );
         }
-    }
-
-    #[test]
-    fn normalize_tag_name_canonicalizes_danbooru_tags() {
-        assert_eq!(normalize_tag_name("  Black_Shirt  "), "black shirt");
-        assert_eq!(normalize_tag_name("finger___on   LIPS"), "finger on lips");
-        assert_eq!(normalize_tag_name("1girl"), "1girl");
-        assert_eq!(normalize_tag_name(""), "");
     }
 }

@@ -1,0 +1,398 @@
+use std::path::PathBuf;
+use std::time::Instant;
+
+use rusqlite::Connection;
+use seiri_core::{MediaKind, MediaUpsert, QueryExpr, TagCategory, TagSource, parse_query};
+use seiri_db::{LibraryDb, ScoredTag};
+
+fn scratch(name: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("seiri-db-{name}-{nanos}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("library.db")
+}
+
+fn sample(rel: &str, kind: MediaKind) -> MediaUpsert {
+    MediaUpsert {
+        folder_id: None,
+        rel_path: rel.to_string(),
+        file_name: rel.to_string(),
+        ext: "png".to_string(),
+        kind,
+        byte_size: 10,
+        width: Some(100),
+        height: Some(80),
+        duration_ms: None,
+        content_hash: None,
+        mtime_utc: "2024-01-01T00:00:00Z".to_string(),
+        taken_at: Some("2024-01-01T00:00:00Z".to_string()),
+        added_at: "2024-01-02T00:00:00Z".to_string(),
+        sidecar_rel: None,
+        sidecar_mtime: None,
+        thumb_rel: None,
+    }
+}
+
+fn tag(name: &str, category: TagCategory, confidence: Option<f32>) -> ScoredTag {
+    ScoredTag {
+        name: name.to_string(),
+        category,
+        confidence,
+        model_id: None,
+    }
+}
+
+#[test]
+fn fresh_database_is_v6_wal() {
+    let db = LibraryDb::open_in_memory().unwrap();
+    assert_eq!(db.schema_version().unwrap(), 6);
+    let mode: String = db
+        .connection()
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert!(mode.eq_ignore_ascii_case("wal") || mode.eq_ignore_ascii_case("memory"));
+    let fk: i64 = db
+        .connection()
+        .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(fk, 1);
+}
+
+#[test]
+fn v5_fixture_migrates_without_losing_rows_and_writes_a_backup() {
+    let path = scratch("v5");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(include_str!("fixtures/library_v5.sql"))
+        .unwrap();
+    drop(conn);
+
+    let db = LibraryDb::open(&path).unwrap();
+    assert_eq!(db.schema_version().unwrap(), 6);
+    let backup = {
+        let mut name = path.file_name().unwrap().to_os_string();
+        name.push(".v5.bak");
+        path.with_file_name(name)
+    };
+    assert!(backup.is_file(), "missing {}", backup.display());
+
+    let hutao = db.media_by_path("hutao.png").unwrap().unwrap();
+    assert!(hutao.is_favorite);
+    assert_eq!(hutao.rating.as_deref(), Some("sensitive"));
+    assert_eq!(hutao.color_bucket.as_deref(), Some("red"));
+    assert_eq!(hutao.width, Some(800));
+    assert_eq!(hutao.kind, MediaKind::Image);
+    let links = db.tags_for(hutao.id).unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].name, "hatsune miku");
+    assert_eq!(links[0].source, TagSource::Manual);
+
+    let clip = db.media_by_path("clip.mp4").unwrap().unwrap();
+    assert_eq!(clip.kind, MediaKind::Video);
+    assert_eq!(clip.duration_ms, Some(1500));
+    assert_eq!(clip.sidecar_rel.as_deref(), Some("clip.txt"));
+    let clip_tags = db.tags_for(clip.id).unwrap();
+    assert_eq!(clip_tags[0].source, TagSource::Sidecar);
+    assert_eq!(clip_tags[0].name, "smile");
+
+    let vector = db.embedding(hutao.id, "clip").unwrap().unwrap();
+    assert_eq!(vector.len(), 2);
+    assert!((vector[0] - 1.0).abs() < 1e-6);
+
+    let aliases: i64 = db
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'tag_aliases'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(aliases, 1);
+}
+
+#[test]
+fn model_retag_preserves_manual_tags() {
+    let db = LibraryDb::open_in_memory().unwrap();
+    let id = db.upsert_media(&sample("a.png", MediaKind::Image)).unwrap();
+    db.replace_tags(
+        id,
+        TagSource::Manual,
+        None,
+        &[tag("hat", TagCategory::General, None)],
+    )
+    .unwrap();
+    db.replace_tags(
+        id,
+        TagSource::Model,
+        Some("wd-eva02"),
+        &[
+            tag("shirt", TagCategory::General, Some(0.9)),
+            tag("skirt", TagCategory::General, Some(0.4)),
+        ],
+    )
+    .unwrap();
+    db.replace_tags(
+        id,
+        TagSource::Model,
+        Some("wd-eva02"),
+        &[tag("gloves", TagCategory::General, Some(0.8))],
+    )
+    .unwrap();
+    let mut names: Vec<_> = db
+        .tags_for(id)
+        .unwrap()
+        .into_iter()
+        .map(|link| (link.name, link.source.as_str()))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            ("gloves".to_string(), "model"),
+            ("hat".to_string(), "manual"),
+        ]
+    );
+    let media = db.media_by_id(id).unwrap().unwrap();
+    assert_eq!(media.tag_count, 2);
+}
+
+#[test]
+fn sidecar_replace_does_not_remove_manual_or_model_rows() {
+    let db = LibraryDb::open_in_memory().unwrap();
+    let id = db.upsert_media(&sample("b.png", MediaKind::Image)).unwrap();
+    db.replace_tags(
+        id,
+        TagSource::Manual,
+        None,
+        &[tag("hat", TagCategory::General, None)],
+    )
+    .unwrap();
+    db.replace_tags(
+        id,
+        TagSource::Model,
+        Some("pixai"),
+        &[tag("smile", TagCategory::General, Some(0.7))],
+    )
+    .unwrap();
+    db.replace_tags(
+        id,
+        TagSource::Sidecar,
+        None,
+        &[tag("solo", TagCategory::General, None)],
+    )
+    .unwrap();
+    db.replace_tags(id, TagSource::Sidecar, None, &[]).unwrap();
+    let sources: Vec<_> = db
+        .tags_for(id)
+        .unwrap()
+        .into_iter()
+        .map(|link| link.source)
+        .collect();
+    assert!(sources.contains(&TagSource::Manual));
+    assert!(sources.contains(&TagSource::Model));
+    assert!(!sources.contains(&TagSource::Sidecar));
+}
+
+#[test]
+fn upsert_keeps_favorite_and_updates_dimensions() {
+    let db = LibraryDb::open_in_memory().unwrap();
+    let id = db.upsert_media(&sample("c.png", MediaKind::Image)).unwrap();
+    db.set_favorite(id, true).unwrap();
+    let mut again = sample("c.png", MediaKind::Image);
+    again.width = Some(640);
+    again.height = None;
+    again.byte_size = 99;
+    let same = db.upsert_media(&again).unwrap();
+    assert_eq!(same, id);
+    let media = db.media_by_id(id).unwrap().unwrap();
+    assert!(media.is_favorite);
+    assert_eq!(media.width, Some(640));
+    assert_eq!(media.height, Some(80));
+    assert_eq!(media.byte_size, 99);
+}
+
+#[test]
+fn query_compiler_covers_and_or_not_alias_implication_and_confidence() {
+    let db = LibraryDb::open_in_memory().unwrap();
+    db.upsert_alias("miku", "hatsune miku").unwrap();
+    db.upsert_implication("black shirt", "shirt").unwrap();
+    db.upsert_implication("shirt", "clothing").unwrap();
+
+    let with_alias = db
+        .upsert_media(&sample("miku.png", MediaKind::Image))
+        .unwrap();
+    db.replace_tags(
+        with_alias,
+        TagSource::Manual,
+        None,
+        &[tag("hatsune miku", TagCategory::Character, None)],
+    )
+    .unwrap();
+    db.set_favorite(with_alias, true).unwrap();
+    db.set_rating(with_alias, Some("sensitive")).unwrap();
+
+    let implied = db
+        .upsert_media(&sample("shirt.png", MediaKind::Image))
+        .unwrap();
+    db.replace_tags(
+        implied,
+        TagSource::Model,
+        Some("wd"),
+        &[tag("black shirt", TagCategory::General, Some(0.2))],
+    )
+    .unwrap();
+
+    let confident = db
+        .upsert_media(&sample("ok.png", MediaKind::Video))
+        .unwrap();
+    db.replace_tags(
+        confident,
+        TagSource::Model,
+        Some("wd"),
+        &[tag("black shirt", TagCategory::General, Some(0.95))],
+    )
+    .unwrap();
+    db.set_color_bucket(confident, Some("blue")).unwrap();
+
+    let bare = db
+        .upsert_media(&sample("plain.png", MediaKind::Image))
+        .unwrap();
+    db.set_rating(bare, Some("explicit")).unwrap();
+
+    let ids = |expr: QueryExpr| -> Vec<i64> {
+        let mut found: Vec<_> = db
+            .search(&expr, 50, 0)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        found.sort_unstable();
+        found
+    };
+
+    assert_eq!(ids(parse_query("miku")), vec![with_alias]);
+    assert_eq!(ids(parse_query("shirt")), vec![implied, confident]);
+    assert_eq!(ids(parse_query("clothing")), vec![implied, confident]);
+    assert_eq!(ids(parse_query("black_shirt conf>=0.9")), vec![confident]);
+    assert_eq!(
+        ids(parse_query("shirt OR miku")),
+        vec![with_alias, implied, confident]
+    );
+    assert_eq!(ids(parse_query("shirt -black_shirt")), Vec::<i64>::new());
+    assert_eq!(ids(parse_query("is:fav")), vec![with_alias]);
+    assert_eq!(ids(parse_query("is:untagged")), vec![bare]);
+    assert_eq!(ids(parse_query("type:video")), vec![confident]);
+    assert_eq!(ids(parse_query("rating:explicit")), vec![bare]);
+    assert_eq!(ids(parse_query("color:blue")), vec![confident]);
+    assert_eq!(ids(parse_query("folder:shirt.png")), vec![implied]);
+    assert_eq!(ids(parse_query("file:miku")), vec![with_alias]);
+    assert_eq!(ids(parse_query("* shirt")), vec![implied, confident]);
+    assert!(ids(parse_query("black_shirt")).contains(&implied));
+    assert!(!ids(parse_query("black_shirt")).contains(&with_alias));
+}
+
+#[test]
+fn suggest_tags_is_a_prefix_search() {
+    let db = LibraryDb::open_in_memory().unwrap();
+    let id = db.upsert_media(&sample("d.png", MediaKind::Image)).unwrap();
+    db.replace_tags(
+        id,
+        TagSource::Manual,
+        None,
+        &[
+            tag("black shirt", TagCategory::General, None),
+            tag("blue eyes", TagCategory::General, None),
+            tag("blush", TagCategory::General, None),
+        ],
+    )
+    .unwrap();
+    let hits = db.suggest_tags("bl", 10).unwrap();
+    let names: Vec<_> = hits.into_iter().map(|hit| hit.name).collect();
+    assert_eq!(
+        names,
+        vec![
+            "black shirt".to_string(),
+            "blue eyes".to_string(),
+            "blush".to_string()
+        ]
+    );
+    let underscored = db.suggest_tags("black_", 5).unwrap();
+    assert_eq!(underscored[0].name, "black shirt");
+}
+
+#[test]
+fn cosine_ranks_the_closer_vector_first() {
+    let db = LibraryDb::open_in_memory().unwrap();
+    let near = db
+        .upsert_media(&sample("near.png", MediaKind::Image))
+        .unwrap();
+    let far = db
+        .upsert_media(&sample("far.png", MediaKind::Image))
+        .unwrap();
+    let query = [1.0f32, 0.0, 0.0];
+    db.upsert_embedding(near, "clip", &[0.9, 0.1, 0.0]).unwrap();
+    db.upsert_embedding(far, "clip", &[0.0, 1.0, 0.0]).unwrap();
+    let hits = db.similar("clip", &query, 2, None).unwrap();
+    assert_eq!(hits[0].media_id, near);
+    assert!(hits[0].score > hits[1].score);
+    assert_eq!(hits[1].media_id, far);
+    let excluded = db.similar("clip", &query, 2, Some(near)).unwrap();
+    assert_eq!(excluded.len(), 1);
+    assert_eq!(excluded[0].media_id, far);
+}
+
+#[test]
+fn tag_query_on_50k_rows_stays_within_budget() {
+    let db = LibraryDb::open_in_memory().unwrap();
+    let tx = db.connection().unchecked_transaction().unwrap();
+    tx.execute(
+        "INSERT INTO tags (name, category, use_count) VALUES ('solo', 'general', 0)",
+        [],
+    )
+    .unwrap();
+    let tag_id: i64 = tx
+        .query_row("SELECT id FROM tags WHERE name = 'solo'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    {
+        let mut insert = tx
+            .prepare(
+                "INSERT INTO media (rel_path, file_name, ext, kind, byte_size, mtime_utc, added_at, is_missing)
+                 VALUES (?1, ?1, 'png', 'image', 1, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z', 0)",
+            )
+            .unwrap();
+        let mut link = tx
+            .prepare("INSERT INTO media_tags (media_id, tag_id, source) VALUES (?1, ?2, 'manual')")
+            .unwrap();
+        for index in 0..50_000 {
+            insert
+                .execute(rusqlite::params![format!("f{index}.png")])
+                .unwrap();
+            if index % 2 == 0 {
+                let id = tx.last_insert_rowid();
+                link.execute(rusqlite::params![id, tag_id]).unwrap();
+            }
+        }
+    }
+    tx.execute(
+        "UPDATE tags SET use_count = (SELECT COUNT(DISTINCT media_id) FROM media_tags WHERE tag_id = ?1) WHERE id = ?1",
+        [tag_id],
+    )
+    .unwrap();
+    tx.execute(
+        "UPDATE media SET tag_count = (SELECT COUNT(DISTINCT tag_id) FROM media_tags WHERE media_id = media.id)",
+        [],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let started = Instant::now();
+    let found = db.search(&parse_query("solo"), 20, 0).unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(found.len(), 20);
+    let budget_ms: u128 = if cfg!(debug_assertions) { 200 } else { 20 };
+    assert!(elapsed.as_millis() < budget_ms, "query took {elapsed:?}");
+}

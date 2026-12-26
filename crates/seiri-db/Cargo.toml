@@ -1,0 +1,19 @@
+[package]
+name = "seiri-db"
+description = "SQLite v6 library index, v5 migrator, and MediaQuery compiler for Seiri"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+seiri-core = { path = "../seiri-core" }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }

@@ -1,0 +1,431 @@
+//! Media, tag, alias, implication, and embedding writes.
+
+use rusqlite::{OptionalExtension, params};
+
+use seiri_core::{MediaItem, MediaKind, MediaUpsert, TagCategory, TagSource, normalize_tag_name};
+
+use crate::schema::schema_version;
+use crate::{DbError, LibraryDb};
+
+/// A tag to attach to one media row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScoredTag {
+    pub name: String,
+    pub category: TagCategory,
+    pub confidence: Option<f32>,
+    pub model_id: Option<String>,
+}
+
+/// A tag currently linked to a media row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TagLink {
+    pub name: String,
+    pub category: TagCategory,
+    pub source: TagSource,
+    pub model_id: Option<String>,
+    pub confidence: Option<f32>,
+}
+
+const MEDIA_COLUMNS: &str = "id, folder_id, rel_path, file_name, ext, kind, byte_size, width, height, \
+duration_ms, content_hash, mtime_utc, taken_at, added_at, is_favorite, is_missing, sidecar_rel, \
+sidecar_mtime, tag_count, tagged_at, thumb_rel, rating, tag_error, color_bucket";
+
+impl LibraryDb {
+    pub fn schema_version(&self) -> Result<i64, DbError> {
+        schema_version(&self.conn)
+    }
+
+    pub fn upsert_folder(&self, root_path: &str, label: Option<&str>) -> Result<i64, DbError> {
+        self.conn
+            .query_row(
+                "INSERT INTO folders (root_path, label) VALUES (?1, ?2)
+             ON CONFLICT(root_path) DO UPDATE SET label = COALESCE(excluded.label, folders.label)
+             RETURNING id",
+                params![root_path, label],
+                |row| row.get(0),
+            )
+            .map_err(DbError::from)
+    }
+
+    pub fn upsert_media(&self, item: &MediaUpsert) -> Result<i64, DbError> {
+        self.conn
+            .query_row(
+                "INSERT INTO media (
+                    folder_id, rel_path, file_name, ext, kind, byte_size, width, height, duration_ms,
+                    content_hash, mtime_utc, taken_at, added_at, sidecar_rel, sidecar_mtime, thumb_rel
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 ON CONFLICT(rel_path) DO UPDATE SET
+                    folder_id = COALESCE(excluded.folder_id, media.folder_id),
+                    file_name = excluded.file_name,
+                    ext = excluded.ext,
+                    kind = excluded.kind,
+                    byte_size = excluded.byte_size,
+                    width = COALESCE(excluded.width, media.width),
+                    height = COALESCE(excluded.height, media.height),
+                    duration_ms = COALESCE(excluded.duration_ms, media.duration_ms),
+                    content_hash = COALESCE(excluded.content_hash, media.content_hash),
+                    mtime_utc = excluded.mtime_utc,
+                    taken_at = COALESCE(excluded.taken_at, media.taken_at),
+                    added_at = media.added_at,
+                    sidecar_rel = excluded.sidecar_rel,
+                    sidecar_mtime = excluded.sidecar_mtime,
+                    thumb_rel = COALESCE(excluded.thumb_rel, media.thumb_rel),
+                    is_missing = 0
+                 RETURNING id",
+                params![
+                    item.folder_id,
+                    item.rel_path,
+                    item.file_name,
+                    item.ext,
+                    item.kind.as_str(),
+                    item.byte_size,
+                    item.width,
+                    item.height,
+                    item.duration_ms,
+                    item.content_hash,
+                    item.mtime_utc,
+                    item.taken_at,
+                    item.added_at,
+                    item.sidecar_rel,
+                    item.sidecar_mtime,
+                    item.thumb_rel,
+                ],
+                |row| row.get(0),
+            )
+            .map_err(DbError::from)
+    }
+
+    pub fn media_by_id(&self, id: i64) -> Result<Option<MediaItem>, DbError> {
+        self.one_media(
+            &format!("SELECT {MEDIA_COLUMNS} FROM media WHERE id = ?1"),
+            [id],
+        )
+    }
+
+    pub fn media_by_path(&self, rel_path: &str) -> Result<Option<MediaItem>, DbError> {
+        self.one_media(
+            &format!("SELECT {MEDIA_COLUMNS} FROM media WHERE rel_path = ?1"),
+            [rel_path],
+        )
+    }
+
+    fn one_media<P: rusqlite::Params>(
+        &self,
+        sql: &str,
+        params: P,
+    ) -> Result<Option<MediaItem>, DbError> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = stmt.query(params)?;
+        match rows.next()? {
+            Some(row) => Ok(Some(read_media(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_favorite(&self, id: i64, favorite: bool) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE media SET is_favorite = ?1 WHERE id = ?2",
+            params![i64::from(favorite), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_rating(&self, id: i64, rating: Option<&str>) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE media SET rating = ?1 WHERE id = ?2",
+            params![rating, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_color_bucket(&self, id: i64, color: Option<&str>) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE media SET color_bucket = ?1 WHERE id = ?2",
+            params![color, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_missing(&self, id: i64, missing: bool) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE media SET is_missing = ?1 WHERE id = ?2",
+            params![i64::from(missing), id],
+        )?;
+        Ok(())
+    }
+
+    /// Replace every tag of `source` on this media. Model rows are limited to `model_id`
+    /// when it is `Some`. Manual and sidecar rows are never deleted by a model replace.
+    pub fn replace_tags(
+        &self,
+        media_id: i64,
+        source: TagSource,
+        model_id: Option<&str>,
+        tags: &[ScoredTag],
+    ) -> Result<(), DbError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut affected = tag_ids_for_source(&tx, media_id, source, model_id)?;
+        delete_source(&tx, media_id, source, model_id)?;
+        for tag in tags {
+            let name = normalize_tag_name(&tag.name);
+            if name.is_empty() {
+                return Err(DbError::EmptyTag);
+            }
+            let tag_id = ensure_tag(&tx, &name, tag.category)?;
+            affected.push(tag_id);
+            tx.execute(
+                "INSERT INTO media_tags (media_id, tag_id, source, model_id, confidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(media_id, tag_id, source) DO UPDATE SET
+                    model_id = excluded.model_id,
+                    confidence = excluded.confidence",
+                params![
+                    media_id,
+                    tag_id,
+                    source.as_str(),
+                    tag.model_id.as_deref().or(model_id),
+                    tag.confidence,
+                ],
+            )?;
+        }
+        affected.sort_unstable();
+        affected.dedup();
+        recompute_use_counts(&tx, &affected)?;
+        refresh_tag_count(&tx, media_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn tags_for(&self, media_id: i64) -> Result<Vec<TagLink>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.name, t.category, mt.source, mt.model_id, mt.confidence
+             FROM media_tags mt
+             JOIN tags t ON t.id = mt.tag_id
+             WHERE mt.media_id = ?1
+             ORDER BY t.name, mt.source",
+        )?;
+        let rows = stmt.query_map([media_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<f64>>(4)?,
+            ))
+        })?;
+        let mut links = Vec::new();
+        for row in rows {
+            let (name, category, source, model_id, confidence) = row?;
+            links.push(TagLink {
+                name,
+                category: TagCategory::parse(&category)
+                    .ok_or_else(|| DbError::UnknownCategory(category))?,
+                source: TagSource::parse(&source).ok_or_else(|| DbError::UnknownSource(source))?,
+                model_id,
+                confidence: confidence.map(|value| value as f32),
+            });
+        }
+        Ok(links)
+    }
+
+    pub fn upsert_alias(&self, alias: &str, canonical: &str) -> Result<(), DbError> {
+        let alias = normalize_tag_name(alias);
+        let canonical = normalize_tag_name(canonical);
+        if alias.is_empty() || canonical.is_empty() {
+            return Err(DbError::EmptyTag);
+        }
+        self.conn.execute(
+            "INSERT INTO tag_aliases (alias_name, canonical_name) VALUES (?1, ?2)
+             ON CONFLICT(alias_name) DO UPDATE SET canonical_name = excluded.canonical_name",
+            params![alias, canonical],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_implication(&self, antecedent: &str, consequent: &str) -> Result<(), DbError> {
+        let antecedent = normalize_tag_name(antecedent);
+        let consequent = normalize_tag_name(consequent);
+        if antecedent.is_empty() || consequent.is_empty() {
+            return Err(DbError::EmptyTag);
+        }
+        self.conn.execute(
+            "INSERT OR IGNORE INTO tag_implications (antecedent, consequent) VALUES (?1, ?2)",
+            params![antecedent, consequent],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_embedding(
+        &self,
+        media_id: i64,
+        model_id: &str,
+        vector: &[f32],
+    ) -> Result<(), DbError> {
+        let bytes = f32s_to_bytes(vector);
+        self.conn.execute(
+            "INSERT INTO embeddings (media_id, model_id, dim, vector) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(media_id, model_id) DO UPDATE SET
+                dim = excluded.dim,
+                vector = excluded.vector",
+            params![media_id, model_id, vector.len() as i64, bytes],
+        )?;
+        Ok(())
+    }
+
+    pub fn embedding(&self, media_id: i64, model_id: &str) -> Result<Option<Vec<f32>>, DbError> {
+        let row: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT vector FROM embeddings WHERE media_id = ?1 AND model_id = ?2",
+                params![media_id, model_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(row.map(|bytes| bytes_to_f32s(&bytes)))
+    }
+}
+
+fn tag_ids_for_source(
+    conn: &rusqlite::Connection,
+    media_id: i64,
+    source: TagSource,
+    model_id: Option<&str>,
+) -> Result<Vec<i64>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT tag_id FROM media_tags
+         WHERE media_id = ?1 AND source = ?2
+           AND (?3 IS NULL OR model_id IS ?3 OR (source != 'model'))",
+    )?;
+    // The predicate above keeps every manual/sidecar id and, for model, only the named model
+    // when model_id is Some. When model_id is None, every model row matches `?3 IS NULL`.
+    let rows = stmt.query_map(params![media_id, source.as_str(), model_id], |row| {
+        row.get(0)
+    })?;
+    let mut ids = Vec::new();
+    for id in rows {
+        ids.push(id?);
+    }
+    Ok(ids)
+}
+
+fn delete_source(
+    conn: &rusqlite::Connection,
+    media_id: i64,
+    source: TagSource,
+    model_id: Option<&str>,
+) -> Result<(), DbError> {
+    match (source, model_id) {
+        (TagSource::Model, Some(model)) => {
+            conn.execute(
+                "DELETE FROM media_tags WHERE media_id = ?1 AND source = 'model' AND model_id = ?2",
+                params![media_id, model],
+            )?;
+        }
+        _ => {
+            conn.execute(
+                "DELETE FROM media_tags WHERE media_id = ?1 AND source = ?2",
+                params![media_id, source.as_str()],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_tag(
+    conn: &rusqlite::Connection,
+    name: &str,
+    category: TagCategory,
+) -> Result<i64, DbError> {
+    conn.query_row(
+        "INSERT INTO tags (name, category, use_count) VALUES (?1, ?2, 0)
+         ON CONFLICT(name) DO UPDATE SET
+            category = CASE
+                WHEN tags.category = 'general' AND excluded.category != 'general' THEN excluded.category
+                ELSE tags.category
+            END
+         RETURNING id",
+        params![name, category.as_str()],
+        |row| row.get(0),
+    )
+    .map_err(DbError::from)
+}
+
+fn recompute_use_counts(conn: &rusqlite::Connection, tag_ids: &[i64]) -> Result<(), DbError> {
+    for id in tag_ids {
+        conn.execute(
+            "UPDATE tags SET use_count = (
+                SELECT COUNT(DISTINCT media_id) FROM media_tags WHERE tag_id = ?1
+             ) WHERE id = ?1",
+            [id],
+        )?;
+    }
+    Ok(())
+}
+
+fn refresh_tag_count(conn: &rusqlite::Connection, media_id: i64) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE media SET
+            tag_count = (SELECT COUNT(DISTINCT tag_id) FROM media_tags WHERE media_id = ?1),
+            tagged_at = CASE
+                WHEN (SELECT COUNT(DISTINCT tag_id) FROM media_tags WHERE media_id = ?1) > 0
+                THEN COALESCE(tagged_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                ELSE NULL
+            END
+         WHERE id = ?1",
+        [media_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn read_media(row: &rusqlite::Row<'_>) -> Result<MediaItem, DbError> {
+    let kind: String = row.get(5)?;
+    Ok(MediaItem {
+        id: row.get(0)?,
+        folder_id: row.get(1)?,
+        rel_path: row.get(2)?,
+        file_name: row.get(3)?,
+        ext: row.get(4)?,
+        kind: MediaKind::parse(&kind).ok_or_else(|| DbError::UnknownKind(kind))?,
+        byte_size: row.get(6)?,
+        width: row.get(7)?,
+        height: row.get(8)?,
+        duration_ms: row.get(9)?,
+        content_hash: row.get(10)?,
+        mtime_utc: row.get(11)?,
+        taken_at: row.get(12)?,
+        added_at: row.get(13)?,
+        is_favorite: row.get::<_, i64>(14)? != 0,
+        is_missing: row.get::<_, i64>(15)? != 0,
+        sidecar_rel: row.get(16)?,
+        sidecar_mtime: row.get(17)?,
+        tag_count: row.get(18)?,
+        tagged_at: row.get(19)?,
+        thumb_rel: row.get(20)?,
+        rating: row.get(21)?,
+        tag_error: row.get(22)?,
+        color_bucket: row.get(23)?,
+    })
+}
+
+pub(crate) fn f32s_to_bytes(values: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+pub(crate) fn bytes_to_f32s(bytes: &[u8]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(bytes.len() / 4);
+    let mut offset = 0;
+    while offset + 4 <= bytes.len() {
+        out.push(f32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]));
+        offset += 4;
+    }
+    out
+}

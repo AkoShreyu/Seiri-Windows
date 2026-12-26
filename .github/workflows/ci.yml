@@ -41,8 +41,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      # Clippy --all-targets and the test step both compile seiri-app, including the
+      # Windows-only GPUI/D3D11 window. A separate `cargo build` would compile that
+      # graph twice, so it is not a third step.
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Test workspace
+      - name: Test workspace (builds the GPUI app)
         run: cargo test --workspace

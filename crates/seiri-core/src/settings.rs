@@ -1,0 +1,220 @@
+//! Application settings persisted as TOML. The updater itself is `M5`; this schema
+//! only stores the fields it will read (`updates.channel`, `check_on_startup`,
+//! `last_checked`, `skipped_version`).
+
+use serde::{Deserialize, Serialize};
+
+/// Which GitHub Releases the in-app updater considers (ADR-007, PLAN.md §1.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpdateChannel {
+    /// `alpha` / `beta` / `rc` and stable releases.
+    PreRelease,
+    /// Non-prerelease versions only.
+    Stable,
+}
+
+impl UpdateChannel {
+    /// Pre-release while this build itself is a pre-release, otherwise stable.
+    #[must_use]
+    pub fn default_for_build() -> Self {
+        if env!("CARGO_PKG_VERSION").contains('-') {
+            Self::PreRelease
+        } else {
+            Self::Stable
+        }
+    }
+}
+
+impl Default for UpdateChannel {
+    fn default() -> Self {
+        Self::default_for_build()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateSettings {
+    pub channel: UpdateChannel,
+    #[serde(default = "default_true")]
+    pub check_on_startup: bool,
+    /// RFC3339 timestamp of the last successful update check, when one has run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_checked: Option<String>,
+    /// A version the user chose to skip, compared as SemVer by the updater later.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_version: Option<String>,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            channel: UpdateChannel::default(),
+            check_on_startup: true,
+            last_checked: None,
+            skipped_version: None,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LibrarySettings {
+    pub roots: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GalleryLayoutMode {
+    #[default]
+    Grid,
+    River,
+    Masonry,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GallerySettings {
+    pub layout: GalleryLayoutMode,
+    pub thumbnail_px: u32,
+}
+
+impl Default for GallerySettings {
+    fn default() -> Self {
+        Self {
+            layout: GalleryLayoutMode::Grid,
+            thumbnail_px: 180,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceSettings {
+    pub theme: String,
+    /// `mica-alt` matches the M0 window backdrop.
+    pub backdrop: String,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            theme: "dark".to_string(),
+            backdrop: "mica-alt".to_string(),
+        }
+    }
+}
+
+/// On-disk settings document.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub library: LibrarySettings,
+    pub appearance: AppearanceSettings,
+    pub gallery: GallerySettings,
+    pub updates: UpdateSettings,
+}
+
+/// TOML parse or write failure.
+#[derive(Debug)]
+pub enum SettingsError {
+    Parse(toml::de::Error),
+    Write(toml::ser::Error),
+}
+
+impl std::fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parse(err) => write!(f, "parse settings: {err}"),
+            Self::Write(err) => write!(f, "write settings: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for SettingsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Parse(err) => Some(err),
+            Self::Write(err) => Some(err),
+        }
+    }
+}
+
+impl Settings {
+    pub fn to_toml(&self) -> Result<String, SettingsError> {
+        toml::to_string_pretty(self).map_err(SettingsError::Write)
+    }
+
+    pub fn from_toml(text: &str) -> Result<Self, SettingsError> {
+        toml::from_str(text).map_err(SettingsError::Parse)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_settings_round_trip_through_toml() {
+        let settings = Settings::default();
+        let text = settings.to_toml().expect("serialize");
+        let back = Settings::from_toml(&text).expect("parse");
+        assert_eq!(back, settings);
+    }
+
+    #[test]
+    fn updates_block_keeps_channel_check_timestamp_and_skip() {
+        let text = r#"
+            [updates]
+            channel = "stable"
+            check_on_startup = false
+            last_checked = "2026-12-26T14:00:00Z"
+            skipped_version = "0.1.0-alpha.6"
+        "#;
+        let settings = Settings::from_toml(text).expect("parse");
+        assert_eq!(settings.updates.channel, UpdateChannel::Stable);
+        assert!(!settings.updates.check_on_startup);
+        assert_eq!(
+            settings.updates.last_checked.as_deref(),
+            Some("2026-12-26T14:00:00Z")
+        );
+        assert_eq!(
+            settings.updates.skipped_version.as_deref(),
+            Some("0.1.0-alpha.6")
+        );
+        let again = settings.to_toml().expect("serialize");
+        assert!(again.contains("channel = \"stable\""));
+        assert!(again.contains("check_on_startup = false"));
+        assert!(again.contains("last_checked = \"2026-12-26T14:00:00Z\""));
+        assert!(again.contains("skipped_version = \"0.1.0-alpha.6\""));
+    }
+
+    #[test]
+    fn missing_updates_fields_use_pre_release_defaults_on_an_alpha_build() {
+        let settings = Settings::from_toml("[library]\nroots = [\"D:/photos\"]\n").expect("parse");
+        assert_eq!(settings.library.roots, vec!["D:/photos".to_string()]);
+        assert_eq!(settings.updates.channel, UpdateChannel::PreRelease);
+        assert!(settings.updates.check_on_startup);
+        assert_eq!(settings.updates.last_checked, None);
+        assert_eq!(settings.updates.skipped_version, None);
+        assert_eq!(settings.appearance.backdrop, "mica-alt");
+    }
+
+    #[test]
+    fn pre_release_channel_spelling_is_kebab_case() {
+        let mut settings = Settings::default();
+        settings.updates.channel = UpdateChannel::PreRelease;
+        let text = settings.to_toml().expect("serialize");
+        assert!(text.contains("channel = \"pre-release\""));
+    }
+
+    #[test]
+    fn malformed_toml_is_an_error() {
+        let err = Settings::from_toml("updates = [").expect_err("bad toml");
+        assert!(err.to_string().contains("parse settings"));
+    }
+}

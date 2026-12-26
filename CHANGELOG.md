@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- Minimal Windows shell (`seiri`) that opens a dark Windows 11 MicaAlt window titled with `Seiri v{version}` from `CARGO_PKG_VERSION`. GPUI stays Windows-only; `cargo test --workspace` still runs on Linux.
+- Rolling structured logs under `%LOCALAPPDATA%\Seiri\logs` (or `$XDG_STATE_HOME/seiri/logs`) and a panic hook that appends `crash.log`.
+- `seiri-core` domain types, Danbooru tag normalization, and a TOML `Settings` document including `updates.channel`, `updates.check_on_startup`, `updates.last_checked`, and `updates.skipped_version` for the later in-app updater.
+- `MediaQuery` text syntax: AND, OR groups, NOT, category prefixes, wildcards, `conf>=`, `is:fav`, `is:untagged`, `type:`, and `rating:`.
+- Natural sort, stable Year/Month/Day/Folder/Rating/Color grouping, and Grid, River, and Masonry layout math.
+- SQLite v6 library database with distinct `manual` / `sidecar` / `model` tag sources, alias and implication tables, a non-destructive Legacy v5 migration (backup `library.db.v5.bak`), and a `MediaQuery` SQL compiler with tag autocomplete and CLIP cosine search.
+
 ### Changed
 - Plan: defined the first testable Windows release as `v0.1.0-alpha.5` and added the in-app auto-updater requirement (ADR-007; tasks `M5-T05`–`M5-T07`) so every later version can be updated in-app.
 

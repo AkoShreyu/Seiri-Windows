@@ -76,3 +76,15 @@
   5. UI: Settings → Updates (channel, check on startup, Check now, Update / Restart to apply, skip) plus a non-blocking update banner.
 - **Alternatives considered:** **Velopack** (MIT, used by `rustyfiles`) — good installer/delta story, but needs its install layout, `Update.exe`, `RELEASES`/`releases.<channel>.json` + `.nupkg` metadata, and startup hook; `rustyfiles` vendors a patched copy for Windows certificate-store trust. Heavier than needed for an unsigned portable alpha. Kept behind an `UpdateBackend` trait so it can be reconsidered at `M8-T03`.
 - **Consequences:** Tasks `M5-T05`, `M5-T06`, `M5-T07` must be completed, including the Windows end-to-end update test, **before** tagging `v0.1.0-alpha.5`. No release may be published without `SHA256SUMS.txt`.
+
+### ADR-008: River layout combines 4 px virtualization units with Legacy last-row stretch
+- **Date:** 2026-12-26
+- **Status:** Accepted
+- **Decision:** `seiri-core` River rows use `rustyfiles`' 4 px `uniform_list` pitch (gap included in the slice, widths taken from stored width/height) and stretch a trailing partial row only when its natural width exceeds 65% of the viewport, matching Legacy `GalleryLayoutMath`.
+- **Rationale:** `M1-T03` asks for both behaviors. Full rows still break by which height is closer to the target (the `rustyfiles` rule). The last-row rule is the Legacy one so a nearly full row does not sit short.
+
+### ADR-009: GPUI is a Windows-only dependency of `seiri-app`
+- **Date:** 2026-12-26
+- **Status:** Accepted
+- **Decision:** `gpui` and `gpui_platform` are declared under `[target.'cfg(windows)'.dependencies]` and patched to `gelenmedya/rf-gpui` rev `daa1368912dd9d7d5db97aeeb258a6f3fcca5f16`. On Linux, `seiri` logs and exits. `cargo test --workspace` on Linux builds `seiri-core`, `seiri-db`, and the non-UI part of `seiri-app`. Windows compilation of the MicaAlt window is the `windows-latest` CI job (`cargo clippy --workspace --all-targets` and `cargo test --workspace`).
+- **Rationale:** `rf-gpui`'s D3D11 backend does not build on Linux. Keeping it out of the Linux dependency graph lets the pure-Rust crates stay tested on the Linux build box (ADR-006).

@@ -1,0 +1,30 @@
+[package]
+name = "seiri-app"
+description = "Seiri for Windows desktop shell (GPUI on Windows)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "seiri_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "seiri"
+path = "src/main.rs"
+
+[dependencies]
+seiri-core = { path = "../seiri-core" }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std", "ansi"] }
+tracing-appender = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+gpui = { workspace = true }
+gpui_platform = { workspace = true }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dxgi"] }

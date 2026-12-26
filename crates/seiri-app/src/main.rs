@@ -1,0 +1,42 @@
+//! Seiri for Windows. On Windows this opens a dark MicaAlt GPUI window.
+//! On other operating systems it logs the version and exits so the workspace still builds.
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+#[cfg(windows)]
+mod gpu;
+#[cfg(windows)]
+mod ui;
+
+fn main() {
+    let guard = seiri_app::init_logging();
+    let code = dispatch();
+    tracing::info!("clean shutdown");
+    drop(guard);
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+#[cfg(windows)]
+fn dispatch() -> i32 {
+    let adapter = gpu::adapter_name();
+    seiri_app::log_startup("d3d11", adapter.as_deref());
+    match ui::run() {
+        Ok(()) => 0,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to open the Seiri window");
+            1
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn dispatch() -> i32 {
+    seiri_app::log_startup("none", Some("unavailable"));
+    eprintln!(
+        "Seiri v{} targets Windows (GPUI + D3D11). No window is opened on this OS.",
+        env!("CARGO_PKG_VERSION")
+    );
+    0
+}
