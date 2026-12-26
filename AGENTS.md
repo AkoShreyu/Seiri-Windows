@@ -105,3 +105,9 @@ Every agent MUST uphold these rules unless the user explicitly overrides them (a
 
 ### 4.7 GitHub Actions Frugality
 - Keep CI fast and economical: use `paths` filters so doc-only commits (`*.md`) spend **zero** Actions minutes, always enable `concurrency: cancel-in-progress: true`, cache Cargo/target with `Swatinem/rust-cache`, and keep artifact retention short (7–14 days).
+
+### 4.8 In-App Auto-Update (ADR-007)
+- **First testable release:** `v0.1.0-alpha.5` (PLAN.md §1.3). It MUST ship the in-app updater; `M5-T05`–`M5-T07` are release blockers for it.
+- **Every release** from `v0.1.0-alpha.5` onward MUST publish `Seiri-Windows-v<ver>-x86_64-portable.zip` **and** `SHA256SUMS.txt`, and include `seiri-update-helper.exe` in the zip. Never rename these assets without updating `seiri-updater` in the same change.
+- Keep update asset names, the GitHub Releases list endpoint, and SemVer/channel rules stable so older installed versions can always find and install newer ones.
+- Any change touching updater code requires the Windows end-to-end update test (older build → newer release) before tagging.

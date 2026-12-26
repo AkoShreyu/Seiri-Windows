@@ -17,6 +17,7 @@ Rebuild Seiri for Windows from the ground up in **Rust + GPUI** to deliver a fas
 - **Local ONNX Runtime + DirectML AI tagging** in an isolated worker process (`seiri-tagger-worker`) with full model catalog parity (WD EVA02-Large v3, WD SwinV2 v3, PixAI v0.9, PixAI v1.0, CLIP ViT-B/32 similarity, custom models), Union-Max multi-model merge, sidecar import/export, and CPU fallback.
 - **Exact Android Companion Bridge parity** (`seiri-bridge-contract/1.0` HTTPS REST + ECDSA TLS + mDNS + pairing).
 - **Seamless Legacy v5 → v6 SQLite migration** so existing libraries upgrade safely without losing tags, favorites, or embeddings.
+- **In-app auto-update from the very first testable release:** every release after the first one can be installed from inside Seiri (Settings → Updates / update banner) by downloading the GitHub Release portable zip, verifying its SHA-256 against the published `SHA256SUMS.txt`, and swapping files via a small updater helper that relaunches Seiri. See §1.3 and ADR-007.
 
 ### 1.2 Deferred Post-v1.0 Goal (`M9`)
 - **Natural-language-to-Danbooru-tags search:** Allow the user to type natural descriptions (e.g. *"I want images of a girl that has her fingers on her lips and wearing a black top"*), translate them via a lightweight self-trained uncensored model + Danbooru wiki into canonical Danbooru tags, display the resolved tag query in the search bar for optional tweaking, and execute it through Seiri's normal tag search.
@@ -24,6 +25,33 @@ Rebuild Seiri for Windows from the ground up in **Rust + GPUI** to deliver a fas
   1. Structured `MediaQuery` AST with `OR` groups, wildcards, category prefixes, and `conf>=` thresholds, decoupled from raw text parsing.
   2. SQLite v6 `tag_aliases` and `tag_implications` tables.
   3. Distinct `media_tags.source` (`'manual'`, `'sidecar'`, `'model'`) so retagging never erases manual edits.
+
+
+### 1.3 First Testable Release Target: `v0.1.0-alpha.5`
+The **first testable Windows release** is **`v0.1.0-alpha.5`** (end of `M5`, after the new `M5-T05`–`M5-T07` updater tasks). `v0.1.0-alpha.1` (end of `M1`) is **not** a testable release: `M1` only delivers pure-Rust domain/query/SQLite crates with no runnable gallery UI. Intermediate milestone versions (`0.1.0-alpha.0`–`0.1.0-alpha.4`) are internal checkpoints and are not published as GitHub Releases unless the user asks.
+
+`v0.1.0-alpha.5` must be a runnable Windows 10/11 GPUI build of Seiri containing:
+- **`rustyfiles`-inspired Fluent / MicaAlt UI shell** (`seiri-ui` kit, theme system, title bar/tabs, sidebar, command bar, status bar, Settings view) — `M3`.
+- **Multi-folder scanning**, debounced watcher, and SQLite **v6** library index — `M1`, `M2`.
+- **Thumbnailing** (Shell/WIC + disk cache) with bounded GPU texture LRU (`cx.drop_image`) — `M2`, `M4`.
+- **Grid, River, and Masonry** gallery views with sorting, grouping, and selection — `M4`.
+- **Preview pane** (image + metadata + grouped Danbooru tags), overlay-HWND **video playback**, and **Lightbox** — `M5`.
+- **Basic tagging & search:** manual tag editing (add/remove, rating, favorites) and `MediaQuery` tag search with autocomplete — `M4-T04`, `M5-T02`. (Local AI tagging arrives in `M6` / `v0.2.0-beta.0`.)
+- **In-app auto-updater already wired up** (`M5-T05`–`M5-T07`), with `release.yml` publishing the portable zip **and** `SHA256SUMS.txt`, so `v0.1.0-alpha.5` can update itself to `v0.2.0-beta.0` and every later version in-app.
+
+**Release gate:** do **not** tag `v0.1.0-alpha.5` until `M5-T05`, `M5-T06`, and `M5-T07` are complete and the end-to-end update test in `M5-T07` has passed. After release, notify the user that the first release is out and ready to test.
+
+### 1.4 In-App Auto-Updater Design (ADR-007)
+- **Source of truth:** GitHub Releases of the public repo, `https://api.github.com/repos/AkoShreyu/Seiri-Windows/releases` (list endpoint, so pre-releases are visible; `/releases/latest` excludes pre-releases and must not be used). Send a `User-Agent` header; unauthenticated rate limits are ample for periodic checks.
+- **Version compare:** parse each release `tag_name` (strip leading `v`) and compare with `semver` against `env!("CARGO_PKG_VERSION")`. Ignore drafts and tags that are not valid SemVer. Never hardcode the app version.
+- **Channels:** **Pre-release channel** (includes `alpha`/`beta`/`rc` releases) and **Stable channel** (only non-prerelease versions). Default: Pre-release while the running build is itself a pre-release (all `0.1.0-alpha.x` / `0.2.0-beta.x` builds) **or** the user opted in; otherwise Stable. Setting persisted in `Settings` TOML (`updates.channel`, `updates.check_on_startup`, `updates.last_checked`, `updates.skipped_version`).
+- **Packaging approach — chosen: self-contained portable zip + SHA-256 + swap-and-relaunch helper.**
+  - `release.yml` publishes, for every tag from the first release onward: `Seiri-Windows-v<ver>-x86_64-portable.zip` and `SHA256SUMS.txt` (sha256sum format: `<hex>  <filename>`).
+  - Update flow: check → user clicks **Update** (or automatic download if enabled) → download zip + `SHA256SUMS.txt` over HTTPS to `%LOCALAPPDATA%\Seiri\updates\<ver>\` → verify SHA-256 (abort and delete on mismatch) → extract to a staging folder → copy the bundled `seiri-update-helper.exe` to the updates folder and launch it → Seiri exits cleanly (flush SQLite WAL, stop video overlay/worker) → helper waits for the Seiri PID to exit, renames current files to `*.old` backups, moves staged files into the install folder, relaunches `seiri.exe`, and removes backups on success (rolls back from backups on failure). User data lives in `%LOCALAPPDATA%\Seiri` and is never touched by the swap.
+  - Works for unsigned builds on Windows 10/11 because nothing depends on Authenticode or an installer; SmartScreen may warn once on first manual download, which is acceptable for alpha testing.
+  - If the install folder is not writable (e.g. `Program Files`), the helper reports this and offers to open the release page instead of failing silently. Portable zip in a user-writable folder is the supported layout for the first releases.
+- **Alternative considered: Velopack** (MIT; used by `rustyfiles`, which vendors a patched copy). Velopack gives install/uninstall, shortcuts, and delta updates, but requires its install layout, `Update.exe`, `RELEASES`/`releases.<channel>.json` + `-full.nupkg` metadata, and `VelopackApp::build().run()` at startup; `rustyfiles` also had to vendor it for Windows certificate-store trust. It is heavier than needed for a portable alpha. Revisit at `M8-T03` if a full installer is wanted; the updater UI talks to a small `UpdateBackend` trait so the backend can be swapped without UI changes.
+- **Crates:** `seiri-updater` (pure Rust, testable on Linux with a mock HTTP server / fixture JSON) and `seiri-update-helper` (tiny Windows binary, no GPUI). UI in `seiri-app`: Settings → Updates section + non-blocking "Update available" banner in the shell.
 
 ---
 
@@ -57,12 +85,14 @@ seiri-app (GPUI binary)
  ├── seiri-media       (Windows Shell/WIC thumbs, EXIF/dims/color, scanner, notify watcher, 512MB disk cache, Recycle Bin)
  ├── seiri-tagger      (model catalog, downloader, Union-Max merge, sidecars, worker supervisor IPC)
  │    └── spawns ──> seiri-tagger-worker (isolated binary: ort + DirectML + CPU fallback + Reshape sanitizer)
- └── seiri-bridge      (axum + rustls HTTPS server for seiri-bridge-contract/1.0, JobStore SQLite, mDNS)
+ ├── seiri-bridge      (axum + rustls HTTPS server for seiri-bridge-contract/1.0, JobStore SQLite, mDNS)
+ ├── seiri-updater     (pure Rust: GitHub Releases check, SemVer compare, channel filter, download + SHA-256 verify, staging)
+ └── seiri-update-helper (tiny Windows binary: waits for Seiri to exit, swaps files, relaunches)
 ```
 
 ### Crate Responsibilities & Platform Rules
-- **Pure cross-platform crates** (must build and pass `cargo test` on both Linux and Windows): `seiri-core`, `seiri-db`, `seiri-bridge`, and core logic in `seiri-tagger`.
-- **Windows-native crates** (`cfg(windows)` / verified on Windows & `windows-latest` CI): `seiri-media` (WIC, Shell, Recycle Bin), `seiri-tagger-worker` (DirectML EP), `seiri-ui` (GPUI + MicaAlt), `seiri-app` (GPUI + overlay HWND video).
+- **Pure cross-platform crates** (must build and pass `cargo test` on both Linux and Windows): `seiri-core`, `seiri-db`, `seiri-bridge`, `seiri-updater`, and core logic in `seiri-tagger`.
+- **Windows-native crates** (`cfg(windows)` / verified on Windows & `windows-latest` CI): `seiri-media` (WIC, Shell, Recycle Bin), `seiri-tagger-worker` (DirectML EP), `seiri-ui` (GPUI + MicaAlt), `seiri-app` (GPUI + overlay HWND video), `seiri-update-helper` (file swap + relaunch).
 - Every crate inherits `version.workspace = true`, `edition.workspace = true`, and `license.workspace = true` from root `Cargo.toml`.
 
 ---
@@ -159,6 +189,9 @@ pub enum QueryExpr {
 | `M5-T02` | Implement inline manual tag editing (add/remove tags with autocomplete, batch tag/untag multi-selection, rating edit, sidecar sync) writing `source = 'manual'` | `M1-T04`, `M5-T01` | `M5-T01` | Manual edits persist immediately, survive model retagging, and update tag counts |
 | `M5-T03` | Implement owned popup HWND video host (`MFPlay` first, optional D3D11/rustdecoder path) synced to the GPUI preview rect with play/pause, scrub bar, volume, mute, loop, and DPI/resize/modal z-order handling | `rustyfiles/crates/rf-app/src/preview_host.rs`, `rf-win` | `M5-T01` | Plays H.264/HEVC/VP9/AV1 MP4/WebM/MKV in preview pane; hides cleanly behind modals/context menus |
 | `M5-T04` | Implement in-app DirectLook-style Lightbox (Space/Enter/double-click): full-window zoom/pan, fit-to-screen, 1:1 toggle, next/prev keyboard navigation, video overlay support, collapsible info/tag drawer, and animated GIF/WebP playback | `Seiri.App` Lightbox | `M5-T01`, `M5-T03` | Instant open/close with Space/Esc; smooth pan/zoom on 8K images |
+| `M5-T05` | **Release artifacts for updates:** extend `.github/workflows/release.yml` to package `seiri.exe` + `seiri-update-helper.exe` (+ later worker/DLLs) into `Seiri-Windows-v<ver>-x86_64-portable.zip`, generate `SHA256SUMS.txt`, upload both to the GitHub Release, mark pre-release when the version contains `-`, and fail if `seiri-update-helper.exe` is missing | `.github/workflows/release.yml` | `M0-T02` | A dry-run tag (or `workflow_dispatch` build) produces the zip and `SHA256SUMS.txt`; `sha256sum -c SHA256SUMS.txt` passes |
+| `M5-T06` | **`crates/seiri-updater` (pure Rust):** GitHub Releases client (list endpoint), SemVer comparison vs `CARGO_PKG_VERSION`, Pre-release/Stable channel filtering, asset selection (portable zip + `SHA256SUMS.txt`), download with progress, SHA-256 verification, zip extraction to staging, and `UpdateBackend` trait; update settings fields in `seiri-core` `Settings` | ADR-007, §1.4 | `M1-T01` | Unit tests on Linux with fixture release JSON + local HTTP server: newer/older/equal versions, alpha→beta ordering, channel filtering, checksum mismatch rejected, corrupt zip rejected |
+| `M5-T07` | **Updater helper + in-app UI:** `crates/seiri-update-helper` (`seiri-update-helper.exe`: wait for PID, backup/swap/rollback, relaunch, log to `%LOCALAPPDATA%\Seiri\logs`); Settings → Updates (current version, channel toggle, check on startup toggle, Check now, Update / Restart to apply, skip version, release notes link) and shell update banner; graceful shutdown before launching helper | ADR-007, §1.4 | `M5-T05`, `M5-T06`, `M3-T05` | **End-to-end on Windows 10/11:** install portable `v0.1.0-alpha.5` (or a pre-release test build), publish a newer test release, and confirm Seiri detects it, verifies SHA-256, swaps files, relaunches on the new version with library/settings intact. Must pass **before** tagging the first testable release `v0.1.0-alpha.5` |
 
 ### Milestone M6: Local AI Tagging Worker (ONNX + DirectML) & Tag UI (`0.2.0-beta.0`)
 | Task ID | Deliverable | Reference | Deps | Verification / Acceptance Criteria |
@@ -181,7 +214,7 @@ pub enum QueryExpr {
 | --- | --- | --- | --- | --- |
 | `M8-T01` | End-to-end Legacy v5 library migration wizard (detect existing `Seiri` DB, backup, migrate to v6, verify counts/favorites/tags) | `M1-T04` | `M4-T05`, `M6-T04` | Tested against a real production Legacy v5 database with zero data loss |
 | `M8-T02` | Performance & memory audit on 50k–100k item library (startup time, scroll FPS, VRAM ceiling, thumbnail disk budget, tagger throughput) | `ISSUES.md` risks | `M5-T04`, `M6-T04` | All targets met and documented in `STATUS.md` |
-| `M8-T03` | Windows packaging: portable `.zip` (with `seiri.exe` + `seiri-tagger-worker.exe` + DirectML/ORT DLLs + `THIRD-PARTY-NOTICES.md`), app icon/manifest, and installer / auto-update pipeline | `.github/workflows/release.yml` | `M8-T01` | Tagged release `v0.2.0-beta.1` / `v1.0.0` produces working signed/portable Windows artifact via GitHub Releases |
+| `M8-T03` | Windows packaging hardening: portable `.zip` (with `seiri.exe` + `seiri-update-helper.exe` + `seiri-tagger-worker.exe` + DirectML/ORT DLLs + `THIRD-PARTY-NOTICES.md`), app icon/manifest, optional installer, and verify the in-app updater (shipped since `v0.1.0-alpha.5`, ADR-007) still upgrades cleanly; evaluate Velopack only if a full installer is wanted | `.github/workflows/release.yml` | `M8-T01` | Tagged release `v0.2.0-beta.1` / `v1.0.0` produces working signed/portable Windows artifact via GitHub Releases |
 | `M8-T04` | Final UX polish, keyboard shortcut cheat sheet, accessibility pass, and `v1.0.0` release notes | `CHANGELOG.md` | `M8-T02`, `M8-T03` | All `M0`–`M8` tasks complete, zero open high-severity issues |
 
 ### Milestone M9 (Deferred — Post-v1.0): Natural-Language-to-Danbooru-Tags Search (`1.1.0+`)
@@ -199,5 +232,7 @@ pub enum QueryExpr {
   - `0.2.0-beta.0` → `0.2.0-beta.1`: Feature parity milestones `M6`–`M7` (AI tagging + Android Bridge).
   - `1.0.0`: Production release (`M8`) with Legacy migration, packaging, and 100k+ audit complete.
   - `1.1.0+`: Natural-language search (`M9`).
+  - **First testable Windows release: `v0.1.0-alpha.5`** (§1.3), which must already include the in-app auto-updater.
 - **Single Source of Truth:** Root `Cargo.toml` `[workspace.package].version`. Bump exclusively via `./scripts/bump-version.sh <ver>` or `.\scripts\bump-version.ps1 <ver>`.
-- **Releases:** Pushing a tag `vX.Y.Z` triggers `.github/workflows/release.yml`, which verifies the tag matches `Cargo.toml`, builds on `windows-latest`, packages the release zip, and publishes a GitHub Release.
+- **Releases:** Pushing a tag `vX.Y.Z` triggers `.github/workflows/release.yml`, which verifies the tag matches `Cargo.toml`, builds on `windows-latest`, packages the portable release zip **plus `SHA256SUMS.txt`**, and publishes a GitHub Release (pre-release when the version contains `-`). Every release from `v0.1.0-alpha.5` onward must ship `SHA256SUMS.txt` and `seiri-update-helper.exe` so in-app updates keep working.
+- **In-app updates:** see §1.4 and ADR-007. Never publish a release without `SHA256SUMS.txt`.

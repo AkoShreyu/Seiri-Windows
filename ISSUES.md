@@ -22,6 +22,7 @@
 | `RSK-004` | ONNX + DirectML Stability | DirectML can fail on `Reshape` nodes with `allowzero` (e.g. PixAI / dynamo exports) or hang on certain GPU drivers. | Port Legacy's `OnnxDmlSanitizer` into `seiri-tagger-worker`, run inference in an isolated child process with timeout/restart supervision, and fall back cleanly to CPU execution provider. |
 | `RSK-005` | GPUI Sprite Atlas VRAM Leak | Default GPUI `img()` caches textures indefinitely in the GPU sprite atlas, causing OOM on large photo libraries. | Enforce a bounded LRU `ImageCache` (default 64–128 MB) in `seiri-app` that explicitly invokes `cx.drop_image(...)` on every eviction, verified against a 10k+ synthetic library scroll test. |
 | `RSK-006` | Legacy DB Migration | Existing users have SQLite v5 databases from `Seiri-Windows-Legacy` where manual and sidecar tags both used `source = 'sidecar'`. | Provide a non-destructive v5 → v6 migrator in `seiri-db` (auto-backup `library.db.v5.bak` before migrating) and preserve all existing tags, favorites, embeddings, and metadata. |
+| `RSK-007` | In-App Updates | A broken updater shipped in the first release would strand testers on that version (manual re-download), and unsigned binaries / non-writable install folders / antivirus file locks can make the swap fail. | Ship the updater before `v0.1.0-alpha.5` (ADR-007), verify SHA-256 before staging, swap via backups with rollback, keep user data outside the install folder, support portable installs in user-writable folders, and run the Windows end-to-end update test (`M5-T07`) before every release that changes updater code. |
 
 ---
 
@@ -62,3 +63,16 @@
 - **Status:** Accepted
 - **Decision:** Root `Cargo.toml` `[workspace.package].version` is the single version source of truth (accessed via `env!("CARGO_PKG_VERSION")`). GitHub Actions `ci.yml` uses `paths` filters so documentation-only updates spend zero CI minutes.
 - **Rationale:** Prevents version drift across crates/installers and preserves GitHub Actions quota during active multi-agent planning and handoffs.
+
+### ADR-007: In-App Auto-Updater via Portable Zip + SHA-256 + Swap-and-Relaunch Helper (Required Before First Testable Release)
+- **Date:** 2026-12-26
+- **Status:** Accepted
+- **Context:** The user asked that the first testable release be reported when it is made and released, and that **every version after it can be updated in-app**. The first testable release is `v0.1.0-alpha.5` (PLAN.md §1.3); early releases are unsigned pre-releases (`0.1.0-alpha.x` / `0.2.0-beta.x`).
+- **Decision:** Build a self-contained updater instead of adopting Velopack for now:
+  1. `crates/seiri-updater` (pure Rust) queries `https://api.github.com/repos/AkoShreyu/Seiri-Windows/releases` (list endpoint, includes pre-releases), compares SemVer tags against `env!("CARGO_PKG_VERSION")`, and applies a **Pre-release / Stable channel** (default Pre-release while the running build is a pre-release or the user opts in).
+  2. It downloads `Seiri-Windows-v<ver>-x86_64-portable.zip` and `SHA256SUMS.txt`, verifies SHA-256, and extracts to a staging folder under `%LOCALAPPDATA%\Seiri\updates\`.
+  3. `seiri-update-helper.exe` (tiny Windows binary) is copied out of the install folder and launched; Seiri exits; the helper waits for the PID, backs up and swaps files (rollback on failure), and relaunches `seiri.exe`. User data in `%LOCALAPPDATA%\Seiri` is untouched.
+  4. `.github/workflows/release.yml` publishes the portable zip **and `SHA256SUMS.txt`** from the very first release onward.
+  5. UI: Settings → Updates (channel, check on startup, Check now, Update / Restart to apply, skip) plus a non-blocking update banner.
+- **Alternatives considered:** **Velopack** (MIT, used by `rustyfiles`) — good installer/delta story, but needs its install layout, `Update.exe`, `RELEASES`/`releases.<channel>.json` + `.nupkg` metadata, and startup hook; `rustyfiles` vendors a patched copy for Windows certificate-store trust. Heavier than needed for an unsigned portable alpha. Kept behind an `UpdateBackend` trait so it can be reconsidered at `M8-T03`.
+- **Consequences:** Tasks `M5-T05`, `M5-T06`, `M5-T07` must be completed, including the Windows end-to-end update test, **before** tagging `v0.1.0-alpha.5`. No release may be published without `SHA256SUMS.txt`.

@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- Plan: defined the first testable Windows release as `v0.1.0-alpha.5` and added the in-app auto-updater requirement (ADR-007; tasks `M5-T05`–`M5-T07`) so every later version can be updated in-app.
+
 ## [0.1.0-alpha.0] - 2026-12-26
 
 ### Added

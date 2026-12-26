@@ -25,7 +25,7 @@
 | **M2** | Media Scanner, Watcher & Thumbnail Pipeline | Not Started | 0 / 4 | `0.1.0-alpha.2` |
 | **M3** | `seiri-ui` Kit, Theme System & Fluent Shell | Not Started | 0 / 5 | `0.1.0-alpha.3` |
 | **M4** | Gallery Views (Grid, River, Masonry) & Search UX | Not Started | 0 / 5 | `0.1.0-alpha.4` |
-| **M5** | Preview Pane, Overlay-HWND Video & Lightbox | Not Started | 0 / 4 | `0.1.0-alpha.5` |
+| **M5** | Preview Pane, Overlay-HWND Video, Lightbox & In-App Updater | Not Started | 0 / 7 | `0.1.0-alpha.5` (**first testable release**) |
 | **M6** | Local AI Tagging Worker (ONNX + DirectML) & Tag UI | Not Started | 0 / 5 | `0.2.0-beta.0` |
 | **M7** | `seiri-bridge` Android Companion Protocol Parity | Not Started | 0 / 3 | `0.2.0-beta.1` |
 | **M8** | Packaging, Legacy Migration, Polish & v1.0 Release | Not Started | 0 / 4 | `1.0.0` |
@@ -53,4 +53,5 @@ Tasks whose dependencies are satisfied and can be claimed immediately:
 - Both reference repositories are available locally on the build box:
   - Legacy Seiri (C#/WinUI 3, commit `b1c4894`, v0.6.1): `/workspace/seiri-windows`
   - Rustyfiles (Rust/GPUI, commit `977e45b`, v1.3.5-beta.1, MIT): `/workspace/rustyfiles`
+- **In-app auto-update requirement (ADR-007, PLAN.md §1.3–§1.4):** the first testable Windows release is `v0.1.0-alpha.5` and must already include the in-app updater (`M5-T05` release zip + `SHA256SUMS.txt`, `M5-T06` `seiri-updater`, `M5-T07` helper + Updates UI + end-to-end test). Do not tag `v0.1.0-alpha.5` before those pass.
 - Note that the Linux build box has system `cargo 1.85.1` / `rustc 1.85.1` without `rustfmt`/`clippy` installed; GitHub Actions `ci.yml` runs full `fmt`, `clippy`, and `test` on `windows-latest`.
