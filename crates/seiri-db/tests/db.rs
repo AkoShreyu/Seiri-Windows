@@ -214,6 +214,70 @@ fn upsert_keeps_favorite_and_updates_dimensions() {
 }
 
 #[test]
+fn transaction_rollback_rebind_and_reconcile() {
+    let db = LibraryDb::open_in_memory().unwrap();
+    let folder = db.upsert_folder("/library", Some("Library")).unwrap();
+    let err = db
+        .in_transaction(|db| {
+            let mut item = sample("gone.png", MediaKind::Image);
+            item.folder_id = Some(folder);
+            db.upsert_media(&item)?;
+            Err::<(), _>(seiri_db::DbError::NotFound(1))
+        })
+        .unwrap_err();
+    assert!(matches!(err, seiri_db::DbError::NotFound(1)));
+    assert!(db.media_by_path("gone.png").unwrap().is_none());
+
+    let mut item = sample("a.png", MediaKind::Image);
+    item.folder_id = Some(folder);
+    item.content_hash = Some("abc".to_string());
+    let id = db.upsert_media(&item).unwrap();
+    db.set_favorite(id, true).unwrap();
+    db.replace_tags(
+        id,
+        TagSource::Manual,
+        None,
+        &[tag("smile", TagCategory::General, None)],
+    )
+    .unwrap();
+
+    let mut moved = item.clone();
+    moved.rel_path = "b.png".to_string();
+    moved.file_name = "b.png".to_string();
+    moved.byte_size = 12;
+    db.rebind_media(id, &moved).unwrap();
+    let row = db.media_by_id(id).unwrap().unwrap();
+    assert_eq!(row.rel_path, "b.png");
+    assert!(row.is_favorite);
+    assert_eq!(db.tags_for(id).unwrap()[0].name, "smile");
+    assert!(db.media_by_path("a.png").unwrap().is_none());
+    assert!(matches!(
+        db.rebind_media(404, &moved).unwrap_err(),
+        seiri_db::DbError::NotFound(404)
+    ));
+
+    let mut other = sample("c.png", MediaKind::Image);
+    other.folder_id = Some(folder);
+    other.content_hash = Some("abc".to_string());
+    db.upsert_media(&other).unwrap();
+    let stamps = db.media_with_hash(folder, "abc").unwrap();
+    assert_eq!(stamps.len(), 2);
+    assert_eq!(stamps[0].id, id);
+
+    let missing = db
+        .reconcile_present(folder, &["b.png".to_string()])
+        .unwrap();
+    assert_eq!(missing, 1);
+    assert!(!db.media_by_path("b.png").unwrap().unwrap().is_missing);
+    assert!(db.media_by_path("c.png").unwrap().unwrap().is_missing);
+    db.set_thumb_rel(id, Some("abc.jpg")).unwrap();
+    assert_eq!(
+        db.media_by_id(id).unwrap().unwrap().thumb_rel.as_deref(),
+        Some("abc.jpg")
+    );
+}
+
+#[test]
 fn query_compiler_covers_and_or_not_alias_implication_and_confidence() {
     let db = LibraryDb::open_in_memory().unwrap();
     db.upsert_alias("miku", "hatsune miku").unwrap();

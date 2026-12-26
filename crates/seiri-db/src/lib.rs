@@ -5,7 +5,7 @@ mod crud;
 mod schema;
 mod search;
 
-pub use crud::{ScoredTag, TagLink};
+pub use crud::{MediaStamp, ScoredTag, TagLink};
 pub use schema::MigrationKind;
 pub use search::{SimilarHit, TagHit};
 
@@ -29,6 +29,8 @@ pub enum DbError {
     UnknownSource(String),
     #[error("empty tag name")]
     EmptyTag,
+    #[error("media {0} was not found")]
+    NotFound(i64),
 }
 
 /// Open library database. File opens migrate Legacy v5 to v6 after a backup.
@@ -63,6 +65,28 @@ impl LibraryDb {
     #[must_use]
     pub fn connection(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Run `body` in one SQLite transaction. `Err` rolls the transaction back.
+    ///
+    /// # Errors
+    ///
+    /// Returns the body's error, or a SQLite error if the transaction cannot start or commit.
+    pub fn in_transaction<T>(
+        &self,
+        body: impl FnOnce(&Self) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        let tx = self.conn.unchecked_transaction()?;
+        match body(self) {
+            Ok(value) => {
+                tx.commit()?;
+                Ok(value)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
     }
 }
 

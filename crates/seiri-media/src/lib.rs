@@ -1,0 +1,53 @@
+//! Media scanning, watching, thumbnails, and safe file operations for Seiri.
+//!
+//! Windows Shell, WIC, and Recycle Bin calls live behind `cfg(windows)`. The
+//! scan, hash, color, disk-cache, and recycle-versus-permanent rules run on
+//! every platform.
+//!
+//! This crate is not called from `seiri-app` yet. Settings rescan (`M3-T05`)
+//! starts [`scan_roots`] and [`LibraryWatcher`]. The gallery cache (`M4-T01`)
+//! consumes [`ThumbPool`]. Context menus (`M3-T04`) call [`delete_paths`],
+//! [`reveal_path`], [`open_path`], and [`copy_paths`].
+
+mod classify;
+mod color;
+mod container;
+mod error;
+mod ops;
+mod probe;
+mod scan;
+mod sidecar;
+mod thumb;
+mod timefmt;
+mod walk;
+mod watch;
+
+#[cfg(windows)]
+mod win;
+
+pub use classify::classify_ext;
+pub use color::color_bucket_rgba;
+pub use container::{ContainerInfo, find_embedded_jpeg, probe_container};
+pub use error::MediaError;
+pub use ops::{
+    ClipboardPayload, ClipboardStore, ConfirmedPermanent, DeleteFlags, DeleteMode, DeleteReport,
+    Launch, MemoryClipboard, TrashLayout, clipboard_payload, copy_paths, delete_flags,
+    delete_paths, open_launch, open_path, reveal_launch, reveal_path, run_launch,
+};
+pub use probe::{Probe, probe_file};
+pub use scan::{
+    LibraryChange, ScanReport, ScanRoot, ScannedFolder, is_unchanged, scan_roots, sync_paths,
+};
+pub use sidecar::{
+    SidecarTag, format_sidecar, parse_sidecar, read_sidecar, sidecar_path_for, sidecar_rel_for,
+    write_sidecar,
+};
+pub use thumb::{
+    DEFAULT_EDGE_PX, DiskStats, FileThumbnailSource, RgbaThumb, ThumbDisk, ThumbDone, ThumbKey,
+    ThumbOutcome, ThumbPool, ThumbRequest, ThumbnailSource, decode_thumbnail, record_thumb,
+};
+pub use walk::{Walked, WalkedFile, walk_backend, walk_under};
+pub use watch::{DEFAULT_DEBOUNCE, LibraryWatcher};
+
+#[cfg(windows)]
+pub use ops::WindowsClipboard;

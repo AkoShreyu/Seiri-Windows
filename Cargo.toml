@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/seiri-core",
     "crates/seiri-db",
+    "crates/seiri-media",
     "crates/seiri-app",
 ]
 

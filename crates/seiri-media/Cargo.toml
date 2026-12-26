@@ -1,0 +1,39 @@
+[package]
+name = "seiri-media"
+description = "Folder scanner, debounced watcher, thumbnail pool, and safe file operations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+seiri-core = { path = "../seiri-core" }
+seiri-db = { path = "../seiri-db" }
+blake3 = "1"
+exif = { package = "kamadak-exif", version = "0.6" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
+notify = "6.1"
+qoi = "0.4"
+thiserror.workspace = true
+walkdir = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

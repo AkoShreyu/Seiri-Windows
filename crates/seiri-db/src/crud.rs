@@ -16,6 +16,20 @@ pub struct ScoredTag {
     pub model_id: Option<String>,
 }
 
+/// Filesystem identity of one media row, used by incremental scans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaStamp {
+    pub id: i64,
+    pub rel_path: String,
+    pub byte_size: i64,
+    pub mtime_utc: String,
+    pub content_hash: Option<String>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub duration_ms: Option<i64>,
+    pub is_missing: bool,
+}
+
 /// A tag currently linked to a media row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TagLink {
@@ -152,6 +166,132 @@ impl LibraryDb {
             params![i64::from(missing), id],
         )?;
         Ok(())
+    }
+
+    pub fn set_thumb_rel(&self, id: i64, thumb_rel: Option<&str>) -> Result<(), DbError> {
+        let changed = self.conn.execute(
+            "UPDATE media SET thumb_rel = ?1 WHERE id = ?2",
+            params![thumb_rel, id],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(id));
+        }
+        Ok(())
+    }
+
+    /// Rows in one library folder, ordered by `rel_path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite error if the query fails.
+    pub fn media_stamps(&self, folder_id: i64) -> Result<Vec<MediaStamp>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, rel_path, byte_size, mtime_utc, content_hash, width, height, duration_ms, is_missing
+             FROM media WHERE folder_id = ?1 ORDER BY rel_path",
+        )?;
+        let rows = stmt.query_map([folder_id], read_stamp)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    /// Rows in `folder_id` whose BLAKE3 `content_hash` matches, lowest id first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite error if the query fails.
+    pub fn media_with_hash(&self, folder_id: i64, hash: &str) -> Result<Vec<MediaStamp>, DbError> {
+        if hash.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, rel_path, byte_size, mtime_utc, content_hash, width, height, duration_ms, is_missing
+             FROM media WHERE folder_id = ?1 AND content_hash = ?2 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![folder_id, hash], read_stamp)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    /// Point an existing row at a new path. Tags, favorites, and `added_at` stay on the same id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::NotFound`] when `id` is missing, or a SQLite error on constraint failure.
+    pub fn rebind_media(&self, id: i64, item: &MediaUpsert) -> Result<(), DbError> {
+        let changed = self.conn.execute(
+            "UPDATE media SET
+                folder_id = COALESCE(?1, folder_id),
+                rel_path = ?2,
+                file_name = ?3,
+                ext = ?4,
+                kind = ?5,
+                byte_size = ?6,
+                width = COALESCE(?7, width),
+                height = COALESCE(?8, height),
+                duration_ms = COALESCE(?9, duration_ms),
+                content_hash = COALESCE(?10, content_hash),
+                mtime_utc = ?11,
+                taken_at = COALESCE(?12, taken_at),
+                sidecar_rel = ?13,
+                sidecar_mtime = ?14,
+                thumb_rel = COALESCE(?15, thumb_rel),
+                is_missing = 0
+             WHERE id = ?16",
+            params![
+                item.folder_id,
+                item.rel_path,
+                item.file_name,
+                item.ext,
+                item.kind.as_str(),
+                item.byte_size,
+                item.width,
+                item.height,
+                item.duration_ms,
+                item.content_hash,
+                item.mtime_utc,
+                item.taken_at,
+                item.sidecar_rel,
+                item.sidecar_mtime,
+                item.thumb_rel,
+                id,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(id));
+        }
+        Ok(())
+    }
+
+    /// Mark folder rows missing when their `rel_path` was not seen, and clear the flag when it was.
+    ///
+    /// Returns how many rows were newly marked missing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite error if the temporary table or the updates fail.
+    pub fn reconcile_present(&self, folder_id: i64, present: &[String]) -> Result<usize, DbError> {
+        self.conn.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS seiri_seen (rel TEXT PRIMARY KEY);
+             DELETE FROM seiri_seen;",
+        )?;
+        let mut insert = self
+            .conn
+            .prepare("INSERT OR IGNORE INTO seiri_seen (rel) VALUES (?1)")?;
+        for rel in present {
+            insert.execute([rel])?;
+        }
+        drop(insert);
+        let missing = self.conn.execute(
+            "UPDATE media SET is_missing = 1
+             WHERE folder_id = ?1 AND is_missing = 0
+               AND rel_path NOT IN (SELECT rel FROM seiri_seen)",
+            [folder_id],
+        )?;
+        self.conn.execute(
+            "UPDATE media SET is_missing = 0
+             WHERE folder_id = ?1 AND is_missing = 1
+               AND rel_path IN (SELECT rel FROM seiri_seen)",
+            [folder_id],
+        )?;
+        Ok(missing)
     }
 
     /// Replace every tag of `source` on this media. Model rows are limited to `model_id`
@@ -375,6 +515,20 @@ fn refresh_tag_count(conn: &rusqlite::Connection, media_id: i64) -> Result<(), D
         [media_id],
     )?;
     Ok(())
+}
+
+fn read_stamp(row: &rusqlite::Row<'_>) -> Result<MediaStamp, rusqlite::Error> {
+    Ok(MediaStamp {
+        id: row.get(0)?,
+        rel_path: row.get(1)?,
+        byte_size: row.get(2)?,
+        mtime_utc: row.get(3)?,
+        content_hash: row.get(4)?,
+        width: row.get(5)?,
+        height: row.get(6)?,
+        duration_ms: row.get(7)?,
+        is_missing: row.get::<_, i64>(8)? != 0,
+    })
 }
 
 pub(crate) fn read_media(row: &rusqlite::Row<'_>) -> Result<MediaItem, DbError> {

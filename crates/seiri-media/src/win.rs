@@ -1,0 +1,549 @@
+//! Windows Shell, WIC, Recycle Bin, and clipboard. Compiled only on Windows.
+
+#![expect(
+    unsafe_code,
+    reason = "Win32, WIC, and shell calls have no safe wrapper; each block documents the invariant"
+)]
+
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use windows::Win32::Foundation::{FILETIME, HANDLE, HWND};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DIBSECTION, DeleteObject, GetDC,
+    GetDIBits, GetObjectW, HGDIOBJ, ReleaseDC,
+};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH, FindClose,
+    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx,
+};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock,
+};
+use windows::Win32::System::Ole::CF_HDROP;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
+use windows::Win32::UI::Shell::{
+    FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+    FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IShellItem, IShellItemImageFactory,
+    SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT,
+    SIIGBF_THUMBNAILONLY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNORMAL, ShellExecuteW};
+use windows::core::{Interface, PCWSTR, w};
+
+use crate::error::MediaError;
+use crate::ops::ClipboardPayload;
+use crate::thumb::RgbaThumb;
+use crate::walk::{Walked, file_record};
+
+pub fn lower_thread_priority() {
+    // SAFETY: GetCurrentThread returns a pseudo-handle that SetThreadPriority accepts
+    // and that must not be closed. BELOW_NORMAL only changes this thread's priority.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+pub fn walk_tree(library_root: &Path, start: &Path) -> Result<Walked, MediaError> {
+    let mut walked = Walked::default();
+    walk_dir(library_root, start, &mut walked, true)?;
+    Ok(walked)
+}
+
+fn walk_dir(
+    library_root: &Path,
+    dir: &Path,
+    walked: &mut Walked,
+    is_root: bool,
+) -> Result<(), MediaError> {
+    let pattern = wide_pattern(dir);
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: pattern is NUL-terminated. `data` is a valid WIN32_FIND_DATAW out-parameter.
+    // The returned handle is closed before this function returns.
+    let handle = unsafe {
+        FindFirstFileExW(
+            PCWSTR(pattern.as_ptr()),
+            FindExInfoBasic,
+            &mut data as *mut _ as *mut _,
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    let handle = match handle {
+        Ok(handle) => handle,
+        Err(err) => {
+            if is_root {
+                return Err(MediaError::message(format!("{}: {err}", dir.display())));
+            }
+            walked.errors.push(format!("{}: {err}", dir.display()));
+            return Ok(());
+        }
+    };
+    let mut subdirs = Vec::new();
+    loop {
+        let name = wide_name(&data.cFileName);
+        if name != "." && name != ".." {
+            let absolute = dir.join(&name);
+            let attributes = data.dwFileAttributes;
+            let is_dir = attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+            let is_reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
+            if is_dir && !is_reparse && crate::walk::should_descend(&name, false) {
+                subdirs.push(absolute);
+            } else if !is_dir && !is_reparse {
+                let size = (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow);
+                if let Some(file) = file_record(
+                    library_root,
+                    &absolute,
+                    size,
+                    filetime_to_system(data.ftLastWriteTime),
+                ) {
+                    walked.files.push(file);
+                }
+            }
+        }
+        // SAFETY: `handle` is the open find handle and `data` is still valid.
+        if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
+            break;
+        }
+    }
+    // SAFETY: `handle` came from FindFirstFileExW and has not been closed.
+    unsafe {
+        let _ = FindClose(handle);
+    }
+    for sub in subdirs {
+        walk_dir(library_root, &sub, walked, false)?;
+    }
+    Ok(())
+}
+
+pub fn shell_thumbnail(path: &Path, edge: u32) -> Result<RgbaThumb, MediaError> {
+    ensure_mta();
+    let wide = wide_path(path);
+    // SAFETY: `wide` is NUL-terminated. The factory and bitmap are released below.
+    unsafe {
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)
+                .map_err(|err| MediaError::message(format!("shell item: {err}")))?;
+        let edge = i32::try_from(edge.max(1)).unwrap_or(i32::MAX);
+        let hbmp = factory
+            .GetImage(
+                windows::Win32::Foundation::SIZE { cx: edge, cy: edge },
+                SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0),
+            )
+            .map_err(|err| MediaError::message(format!("shell thumbnail: {err}")))?;
+        let thumb = hbitmap_rgba(hbmp);
+        let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        thumb
+    }
+}
+
+pub fn wic_rgba(path: &Path, edge: u32) -> Result<RgbaThumb, MediaError> {
+    let (width, height, pixels) = wic_pixels(path, Some(edge))?;
+    Ok(RgbaThumb {
+        width,
+        height,
+        pixels,
+    })
+}
+
+pub fn wic_size(path: &Path) -> Result<(u32, u32), MediaError> {
+    ensure_mta();
+    let wide = wide_path(path);
+    // SAFETY: `wide` is NUL-terminated. COM pointers drop with their Rust wrappers.
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|err| MediaError::message(format!("wic factory: {err}")))?;
+        let decoder = factory
+            .CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                windows::Win32::Foundation::GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .map_err(|err| MediaError::message(format!("wic decoder: {err}")))?;
+        let frame = decoder
+            .GetFrame(0)
+            .map_err(|err| MediaError::message(format!("wic frame: {err}")))?;
+        let mut width = 0u32;
+        let mut height = 0u32;
+        frame
+            .GetSize(&mut width, &mut height)
+            .map_err(|err| MediaError::message(format!("wic size: {err}")))?;
+        Ok((width, height))
+    }
+}
+
+fn wic_pixels(path: &Path, edge: Option<u32>) -> Result<(u32, u32, Vec<u8>), MediaError> {
+    ensure_mta();
+    let wide = wide_path(path);
+    // SAFETY: `wide` is NUL-terminated and the buffer passed to CopyPixels is exactly stride * height.
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|err| MediaError::message(err.to_string()))?;
+        let decoder = factory
+            .CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                windows::Win32::Foundation::GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .map_err(|err| MediaError::message(err.to_string()))?;
+        let frame = decoder
+            .GetFrame(0)
+            .map_err(|err| MediaError::message(err.to_string()))?;
+        let mut src_w = 0u32;
+        let mut src_h = 0u32;
+        frame
+            .GetSize(&mut src_w, &mut src_h)
+            .map_err(|err| MediaError::message(err.to_string()))?;
+        let converter = factory
+            .CreateFormatConverter()
+            .map_err(|err| MediaError::message(err.to_string()))?;
+        converter
+            .Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .map_err(|err| MediaError::message(err.to_string()))?;
+        let (width, height) = match edge {
+            Some(edge) => crate::thumb::fit_size(src_w, src_h, edge),
+            None => (src_w, src_h),
+        };
+        let source: windows::Win32::Graphics::Imaging::IWICBitmapSource =
+            if (width, height) != (src_w, src_h) {
+                let scaler = factory
+                    .CreateBitmapScaler()
+                    .map_err(|err| MediaError::message(err.to_string()))?;
+                scaler
+                    .Initialize(
+                        &converter,
+                        width,
+                        height,
+                        windows::Win32::Graphics::Imaging::WICBitmapInterpolationModeFant,
+                    )
+                    .map_err(|err| MediaError::message(err.to_string()))?;
+                scaler
+                    .cast()
+                    .map_err(|err| MediaError::message(err.to_string()))?
+            } else {
+                converter
+                    .cast()
+                    .map_err(|err| MediaError::message(err.to_string()))?
+            };
+        let stride = width.saturating_mul(4);
+        let mut bgra = vec![0u8; stride as usize * height as usize];
+        source
+            .CopyPixels(std::ptr::null(), stride, &mut bgra)
+            .map_err(|err| MediaError::message(err.to_string()))?;
+        Ok((width, height, bgra_to_rgba(bgra)))
+    }
+}
+
+pub fn recycle_to_bin(paths: &[PathBuf]) -> Result<(), MediaError> {
+    let flags = crate::ops::delete_flags(crate::ops::DeleteMode::Recycle);
+    if !flags.allow_undo || flags.permanent {
+        return Err(MediaError::message("refusing a recycle without undo"));
+    }
+    let paths = paths.to_vec();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let result = recycle_on_sta(&paths);
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(Duration::from_secs(8)) {
+        Ok(result) => {
+            let _ = worker.join();
+            result
+        }
+        Err(_) => Err(MediaError::message(
+            "recycle bin did not finish within 8s; the file was not permanently deleted",
+        )),
+    }
+}
+
+fn recycle_on_sta(paths: &[PathBuf]) -> Result<(), MediaError> {
+    // SAFETY: CoInitializeEx is process/thread local. IFileOperation is created and used
+    // on this STA thread, then released when `op` drops. Flags include ALLOWUNDO so the
+    // shell moves the file to the Recycle Bin instead of unlinking it.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
+            .map_err(|err| MediaError::message(format!("file operation: {err}")))?;
+        let flags = FOF_ALLOWUNDO.0 as u32
+            | FOF_NOCONFIRMATION.0 as u32
+            | FOF_NOERRORUI.0 as u32
+            | FOF_SILENT.0 as u32
+            | FOFX_RECYCLEONDELETE.0;
+        op.SetOperationFlags(FILEOPERATION_FLAGS(flags))
+            .map_err(|err| MediaError::message(err.to_string()))?;
+        for path in paths {
+            let wide = wide_path(path);
+            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)
+                .map_err(|err| MediaError::message(format!("{}: {err}", path.display())))?;
+            op.DeleteItem(&item, None)
+                .map_err(|err| MediaError::message(err.to_string()))?;
+        }
+        op.PerformOperations()
+            .map_err(|err| MediaError::message(format!("recycle: {err}")))?;
+    }
+    Ok(())
+}
+
+pub fn reveal_in_explorer(path: &Path) -> Result<(), MediaError> {
+    let launch = crate::ops::reveal_launch(path);
+    crate::ops::run_launch(&launch)
+}
+
+pub fn open_with_default(path: &Path) -> Result<(), MediaError> {
+    let wide = wide_path(path);
+    // SAFETY: `wide` is NUL-terminated. ShellExecuteW does not take ownership of it.
+    // A return value of 32 or less is an error code, not a window handle.
+    let code = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let raw = code.0 as isize;
+    if raw > 32 {
+        Ok(())
+    } else {
+        Err(MediaError::message(format!(
+            "ShellExecuteW returned {raw} for {}",
+            path.display()
+        )))
+    }
+}
+
+pub fn set_clipboard(payload: &ClipboardPayload) -> Result<(), MediaError> {
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+    // SAFETY: the clipboard is opened and closed on this thread. On success the system
+    // owns the HGLOBAL. On failure it is freed here.
+    unsafe {
+        OpenClipboard(None).map_err(|err| MediaError::message(format!("clipboard: {err}")))?;
+        let cleared = EmptyClipboard();
+        if cleared.is_err() {
+            let _ = CloseClipboard();
+            return Err(MediaError::message("EmptyClipboard failed"));
+        }
+        if let Err(err) = set_global(CF_HDROP.0 as u32, &payload.hdrop) {
+            let _ = CloseClipboard();
+            return Err(err);
+        }
+        let mut text: Vec<u8> = payload
+            .text
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        text.extend_from_slice(&0u16.to_le_bytes());
+        if let Err(err) = set_global(CF_UNICODETEXT.0 as u32, &text) {
+            let _ = CloseClipboard();
+            return Err(err);
+        }
+        let _ = CloseClipboard();
+    }
+    Ok(())
+}
+
+unsafe fn set_global(format: u32, bytes: &[u8]) -> Result<(), MediaError> {
+    use windows::Win32::System::DataExchange::SetClipboardData;
+    let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len())
+        .map_err(|err| MediaError::message(format!("GlobalAlloc: {err}")))?;
+    let locked = GlobalLock(handle);
+    if locked.is_null() {
+        let _ = GlobalFree(Some(handle));
+        return Err(MediaError::message("GlobalLock failed"));
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked.cast(), bytes.len());
+    let _ = GlobalUnlock(handle);
+    if SetClipboardData(format, Some(HANDLE(handle.0))).is_err() {
+        let _ = GlobalFree(Some(handle));
+        return Err(MediaError::message("SetClipboardData failed"));
+    }
+    Ok(())
+}
+
+fn hbitmap_rgba(hbmp: windows::Win32::Graphics::Gdi::HBITMAP) -> Result<RgbaThumb, MediaError> {
+    // SAFETY: `hbmp` is a live shell bitmap. GetDIBits writes into `data`, which is
+    // sized to width * height * 4. The DC from GetDC(None) is released before return.
+    unsafe {
+        let mut section = DIBSECTION::default();
+        let wrote = GetObjectW(
+            HGDIOBJ(hbmp.0),
+            i32::try_from(std::mem::size_of::<DIBSECTION>()).unwrap_or(i32::MAX),
+            Some((&mut section as *mut DIBSECTION).cast()),
+        );
+        if wrote <= 0 {
+            return Err(MediaError::message("GetObjectW failed"));
+        }
+        let width = u32::try_from(section.dsBm.bmWidth).unwrap_or(0);
+        let height = u32::try_from(section.dsBm.bmHeight.unsigned_abs()).unwrap_or(0);
+        if width == 0 || height == 0 {
+            return Err(MediaError::message("shell thumbnail was empty"));
+        }
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: u32::try_from(std::mem::size_of::<BITMAPINFOHEADER>()).unwrap_or(0),
+                biWidth: i32::try_from(width).unwrap_or(i32::MAX),
+                biHeight: -i32::try_from(height).unwrap_or(i32::MAX),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut data = vec![0u8; width as usize * height as usize * 4];
+        let dc = GetDC(None);
+        let lines = GetDIBits(
+            dc,
+            hbmp,
+            0,
+            height,
+            Some(data.as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        let _ = ReleaseDC(None, dc);
+        if lines != i32::try_from(height).unwrap_or(i32::MAX) {
+            return Err(MediaError::message("GetDIBits failed"));
+        }
+        for pixel in data.chunks_exact_mut(4) {
+            if pixel[3] == 0 {
+                pixel[3] = 255;
+            }
+        }
+        Ok(RgbaThumb {
+            width,
+            height,
+            pixels: bgra_to_rgba(data),
+        })
+    }
+}
+
+fn bgra_to_rgba(mut pixels: Vec<u8>) -> Vec<u8> {
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    pixels
+}
+
+fn ensure_mta() {
+    // SAFETY: initializing COM as MTA on this thread is idempotent enough for WIC.
+    // A second call that returns RPC_E_CHANGED_MODE is ignored.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn wide_pattern(dir: &Path) -> Vec<u16> {
+    let mut text = dir.display().to_string();
+    if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        text = stripped.to_string();
+    }
+    let pattern = format!(r"\\?\{text}\*");
+    pattern.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn wide_name(units: &[u16]) -> String {
+    let end = units
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
+
+fn filetime_to_system(time: FILETIME) -> std::time::SystemTime {
+    let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    const EPOCH_DIFF: u64 = 11_644_473_600 * 10_000_000;
+    if ticks < EPOCH_DIFF {
+        return std::time::UNIX_EPOCH;
+    }
+    let units = ticks - EPOCH_DIFF;
+    let secs = units / 10_000_000;
+    let nanos = (units % 10_000_000) * 100;
+    std::time::UNIX_EPOCH + Duration::new(secs, u32::try_from(nanos).unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wic_reads_a_png_and_shell_returns_pixels_or_a_structured_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "seiri-win-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pixel.png");
+        let image: image::ImageBuffer<image::Rgb<u8>, Vec<u8>> =
+            image::ImageBuffer::from_fn(12, 8, |_, _| image::Rgb([0, 180, 0]));
+        image.save(&path).unwrap();
+        let (width, height) = wic_size(&path).unwrap();
+        assert_eq!((width, height), (12, 8));
+        let thumb = wic_rgba(&path, 8).unwrap();
+        assert!(thumb.width > 0 && thumb.height > 0);
+        match shell_thumbnail(&path, 32) {
+            Ok(thumb) => assert!(thumb.width > 0 && thumb.height > 0),
+            Err(err) => assert!(!err.to_string().is_empty()),
+        }
+        let missing = dir.join("no-such-seiri-file.txt");
+        let err = open_with_default(&missing).unwrap_err();
+        assert!(err.to_string().contains("ShellExecuteW"), "{err}");
+        lower_thread_priority();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recycle_moves_a_temp_file_out_of_its_folder() {
+        let dir = std::env::temp_dir().join(format!(
+            "seiri-recycle-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gone.txt");
+        std::fs::write(&path, b"recycle-me").unwrap();
+        recycle_to_bin(&[path.clone()]).unwrap();
+        assert!(!path.exists(), "recycle must remove the original path");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

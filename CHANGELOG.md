@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- `seiri-media` scanner, debounced filesystem watcher, thumbnail pool, and safe file operations. Scans write width, height, duration, BLAKE3 hash, EXIF time, and a color bucket into SQLite before any gallery draw. Renames keep the same row (and its tags) when the content hash matches. The disk thumbnail cache defaults to 512 MB and evicts down to 90% of that cap. Delete recycles unless the caller passes an explicit permanent-delete confirmation. Shell, WIC, and Recycle Bin calls stay behind `cfg(windows)`. The gallery window does not call this crate yet.
 - Minimal Windows shell (`seiri`) that opens a dark Windows 11 MicaAlt window titled with `Seiri v{version}` from `CARGO_PKG_VERSION`. GPUI stays Windows-only; `cargo test --workspace` still runs on Linux.
 - Rolling structured logs under `%LOCALAPPDATA%\Seiri\logs` (or `$XDG_STATE_HOME/seiri/logs`) and a panic hook that appends `crash.log`.
 - `seiri-core` domain types, Danbooru tag normalization, and a TOML `Settings` document including `updates.channel`, `updates.check_on_startup`, `updates.last_checked`, and `updates.skipped_version` for the later in-app updater.

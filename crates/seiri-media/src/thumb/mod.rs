@@ -1,0 +1,30 @@
+//! Thumbnail decode, capped disk cache, and a small worker pool.
+//!
+//! The pool is not wired to GPUI. `M4-T01` attaches it to the in-memory image
+//! cache and calls [`record_thumb`] when a [`ThumbDone`] arrives.
+
+mod decode;
+mod disk;
+mod pool;
+
+#[cfg(windows)]
+pub use decode::fit_size;
+pub use decode::{DEFAULT_EDGE_PX, RgbaThumb, decode_thumbnail};
+pub use disk::{DiskStats, ThumbDisk, ThumbKey};
+pub use pool::{
+    FileThumbnailSource, ThumbDone, ThumbOutcome, ThumbPool, ThumbRequest, ThumbnailSource,
+};
+
+use seiri_db::LibraryDb;
+
+use crate::error::MediaError;
+
+/// Store the cache file name on the media row.
+///
+/// # Errors
+///
+/// Returns a database error when `done.media_id` does not exist.
+pub fn record_thumb(db: &LibraryDb, done: &ThumbDone) -> Result<(), MediaError> {
+    db.set_thumb_rel(done.media_id, Some(&done.file_name))?;
+    Ok(())
+}
