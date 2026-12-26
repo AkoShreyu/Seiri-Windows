@@ -1,0 +1,25 @@
+# Rust / Cargo
+/target
+**/*.rs.bk
+*.pdb
+
+# Windows / OS
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# IDEs & Editors
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+
+# Local runtime / models / test libraries
+*.db
+*.db-shm
+*.db-wal
+*.db.*.bak
+*.onnx
+/logs/
+/scratch/

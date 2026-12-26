@@ -1,0 +1,13 @@
+[package]
+name = "seiri-core"
+description = "Core domain types, MediaQuery AST, and layout math for Seiri for Windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

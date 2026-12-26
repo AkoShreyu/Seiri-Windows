@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to release (must match Cargo.toml workspace version, e.g. v0.1.0-alpha.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml workspace version
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $expected = $tag -replace '^v', ''
+          $toml = Get-Content Cargo.toml -Raw
+          if ($toml -notmatch '(?ms)\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+            throw "Could not parse [workspace.package].version from Cargo.toml"
+          }
+          $actual = $Matches[1]
+          if ($actual -ne $expected) {
+            throw "Tag '$tag' (expects '$expected') does not match Cargo.toml workspace version '$actual'"
+          }
+          echo "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+          echo "RELEASE_VERSION=$actual" >> $env:GITHUB_ENV
+          Write-Host "Verified release version: $actual (tag $tag)"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test workspace
+        run: cargo test --workspace --release
+
+      - name: Build release binaries
+        run: cargo build --workspace --release
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $stage = "release-stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item LICENSE, THIRD-PARTY-NOTICES.md, README.md $stage
+          Get-ChildItem target\release\*.exe -ErrorAction SilentlyContinue | Copy-Item -Destination $stage
+          $zipName = "Seiri-Windows-v$($env:RELEASE_VERSION)-x86_64-portable.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipName -Force
+          echo "ZIP_NAME=$zipName" >> $env:GITHUB_ENV
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Seiri-Windows-${{ env.RELEASE_TAG }}
+          path: ${{ env.ZIP_NAME }}
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ZIP_NAME }}
+          generate_release_notes: true
+          prerelease: ${{ contains(env.RELEASE_VERSION, '-') }}
