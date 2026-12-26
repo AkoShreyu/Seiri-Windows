@@ -289,16 +289,32 @@ fn thumb_pool_caches_gallery_formats_and_respects_cancellation_via_generation() 
         .unwrap();
     }
     let mut ready = Vec::new();
+    let mut failed = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while ready.len() < files.len() && Instant::now() < deadline {
-        if let Some(ThumbOutcome::Ready(done)) = pool.recv_timeout(Duration::from_millis(200)) {
-            assert_eq!(done.generation, 7);
-            assert!(done.cache_file.is_file(), "{}", done.file_name);
-            seiri_media::record_thumb(&db, &done).unwrap();
-            ready.push(done);
+    while ready.len() + failed.len() < files.len() && Instant::now() < deadline {
+        match pool.recv_timeout(Duration::from_millis(200)) {
+            Some(ThumbOutcome::Ready(done)) => {
+                assert_eq!(done.generation, 7);
+                assert!(done.cache_file.is_file(), "{}", done.file_name);
+                seiri_media::record_thumb(&db, &done).unwrap();
+                ready.push(done.media_id);
+            }
+            Some(ThumbOutcome::Failed {
+                media_id, message, ..
+            }) => failed.push(format!("{media_id}: {message}")),
+            None => {}
         }
     }
-    assert_eq!(ready.len(), files.len(), "missing thumbnails");
+    assert!(
+        failed.is_empty(),
+        "thumbnail decode failed: {}",
+        failed.join("; ")
+    );
+    assert_eq!(
+        ready.len(),
+        files.len(),
+        "missing thumbnails (ready ids {ready:?})"
+    );
     let hits_before = pool.disk().stats().hits;
     let png_meta = std::fs::metadata(&files[0]).unwrap();
     let png_row = db.media_by_path("a.png").unwrap().unwrap();

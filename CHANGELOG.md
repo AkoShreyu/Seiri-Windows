@@ -15,6 +15,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Natural sort, stable Year/Month/Day/Folder/Rating/Color grouping, and Grid, River, and Masonry layout math.
 - SQLite v6 library database with distinct `manual` / `sidecar` / `model` tag sources, alias and implication tables, a non-destructive Legacy v5 migration (backup `library.db.v5.bak`), and a `MediaQuery` SQL compiler with tag autocomplete and CLIP cosine search.
 
+### Fixed
+- Windows thumbnail workers bound Shell `IShellItemImageFactory::GetImage` to 3 seconds on a dedicated STA thread. A video the shell does not decode stores the sized poster instead of holding a worker. Two calls that do not return cause later shell requests to be skipped until those calls finish. Video files no longer go through WIC.
+
 ### Changed
 - Plan: defined the first testable Windows release as `v0.1.0-alpha.5` and added the in-app auto-updater requirement (ADR-007; tasks `M5-T05`–`M5-T07`) so every later version can be updated in-app.
 

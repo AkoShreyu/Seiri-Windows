@@ -7,6 +7,8 @@
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{FILETIME, GlobalFree, HANDLE};
@@ -126,11 +128,97 @@ fn walk_dir(
     Ok(())
 }
 
+/// How long `IShellItemImageFactory::GetImage` may run before the worker moves on.
+/// A video thumbnail provider that never returns must not stall the pool.
+const SHELL_THUMB_LIMIT: Duration = Duration::from_secs(3);
+
+/// Calls that were given up on and have not come back. Each one keeps a thread
+/// that cannot be cancelled, so two is the stop.
+const SHELL_GIVEN_UP_LIMIT: usize = 2;
+
+const SHELL_RUNNING: u8 = 0;
+const SHELL_GIVEN_UP: u8 = 1;
+const SHELL_BACK: u8 = 2;
+
+static SHELL_GIVEN_UP_OUT: AtomicUsize = AtomicUsize::new(0);
+
 pub fn shell_thumbnail(path: &Path, edge: u32) -> Result<RgbaThumb, MediaError> {
-    ensure_mta();
+    if SHELL_GIVEN_UP_OUT.load(Ordering::SeqCst) >= SHELL_GIVEN_UP_LIMIT {
+        return Err(MediaError::message(
+            "shell thumbnail skipped; earlier calls did not return",
+        ));
+    }
+    let path = path.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let state = Arc::new(AtomicU8::new(SHELL_RUNNING));
+    let thread_state = Arc::clone(&state);
+    let spawned = std::thread::Builder::new()
+        .name("seiri-shell-thumb".to_string())
+        .spawn(move || {
+            let _finish = ShellFinish(thread_state);
+            let result = shell_thumbnail_sta(&path, edge);
+            let _ = tx.send(result);
+        });
+    let handle = match spawned {
+        Ok(handle) => handle,
+        Err(err) => {
+            return Err(MediaError::message(format!(
+                "shell thumbnail thread: {err}"
+            )));
+        }
+    };
+    match rx.recv_timeout(SHELL_THUMB_LIMIT) {
+        Ok(result) => {
+            let _ = handle.join();
+            result
+        }
+        Err(_) => {
+            if state
+                .compare_exchange(
+                    SHELL_RUNNING,
+                    SHELL_GIVEN_UP,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                SHELL_GIVEN_UP_OUT.fetch_add(1, Ordering::SeqCst);
+                // Detach. Joining would pin the thumbnail worker to a provider
+                // that has already missed the limit.
+                drop(handle);
+                Err(MediaError::message(
+                    "shell thumbnail did not finish within 3s",
+                ))
+            } else if let Ok(result) = rx.recv() {
+                let _ = handle.join();
+                result
+            } else {
+                drop(handle);
+                Err(MediaError::message("shell thumbnail thread stopped"))
+            }
+        }
+    }
+}
+
+/// Clears a given-up Shell call when its thread ends, including on panic.
+struct ShellFinish(Arc<AtomicU8>);
+
+impl Drop for ShellFinish {
+    fn drop(&mut self) {
+        if self.0.swap(SHELL_BACK, Ordering::SeqCst) == SHELL_GIVEN_UP {
+            SHELL_GIVEN_UP_OUT.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+fn shell_thumbnail_sta(path: &Path, edge: u32) -> Result<RgbaThumb, MediaError> {
     let wide = wide_path(path);
-    // SAFETY: `wide` is NUL-terminated. The factory and bitmap are released below.
+    // SAFETY: this thread has not initialized COM yet. STA is required:
+    // GetImage from an MTA worker marshals to an STA and can wait forever
+    // when nothing pumps messages. The bitmap is converted and deleted here
+    // so no GDI object crosses threads.
     unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)
                 .map_err(|err| MediaError::message(format!("shell item: {err}")))?;

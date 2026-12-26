@@ -94,7 +94,7 @@
 - **Status:** Accepted
 - **Decision:** `seiri-media` keeps one code path for scan, hash, color, disk cache, debounce, sidecar text, and the recycle-versus-permanent rule. Windows-only calls sit behind `cfg(windows)`:
   1. Directory listing uses `FindFirstFileExW` on Windows and `walkdir` elsewhere.
-  2. Thumbnail order is the `image` crate, then an embedded JPEG preview, then Shell `IShellItemImageFactory`, then WIC, then a sized poster for video when no frame decoder is available.
+  2. Thumbnail order is the `image` crate, then an embedded JPEG preview, then Shell `IShellItemImageFactory`, then WIC for still images, then a sized poster for video. Shell runs on its own STA thread and is abandoned after 3 seconds (the call cannot be cancelled). After two abandoned calls, further Shell requests are skipped until one of them returns. WIC is not used for video.
   3. Recycle uses `IFileOperation` with `FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE` on Windows (8 second timeout, no permanent fallback). Other targets move the file into a caller-supplied trash directory with a `.trashinfo` record.
   4. Two library roots that share a relative path keep `rel_path` globally unique by prefixing the later file with the root directory name, then `name-<hash8>` if that still collides.
 - **Rationale:** M2 has to be tested on the Linux build box (ADR-006, ADR-009) and still match the Windows acceptance criteria. Full HEIC/AVIF/JXL/RAW bitmap decode stays on WIC (RSK-003). The gallery does not call `seiri-media` yet; `M3-T05` starts scan and watch, `M4-T01` attaches `ThumbPool`, and `M3-T04` calls the file operations from context menus.

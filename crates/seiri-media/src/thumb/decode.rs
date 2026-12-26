@@ -54,8 +54,9 @@ pub fn fit_size(width: u32, height: u32, edge: u32) -> (u32, u32) {
 
 /// Decode a thumbnail for `path`, longest side `edge`.
 ///
-/// Still images use the `image` crate. HEIC/RAW/video fall back to an embedded
-/// JPEG preview, then (on Windows) Shell and WIC, then a poster for video.
+/// Still images use the `image` crate. HEIC/RAW fall back to an embedded JPEG
+/// preview, then (on Windows) Shell and WIC. Video tries Shell, which gives up
+/// after a few seconds, then a sized poster. WIC is not a video decoder.
 ///
 /// # Errors
 ///
@@ -75,12 +76,18 @@ pub fn decode_thumbnail(path: &Path, edge: u32) -> Result<RgbaThumb, MediaError>
     if let Ok(thumb) = crate::win::shell_thumbnail(path, edge) {
         return Ok(thumb);
     }
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    let kind = classify_ext(ext);
+    // WIC registers still-image codecs (HEIC, AVIF, RAW). A video container
+    // can stall a codec lookup the same way Shell can, and it cannot supply
+    // the poster below.
     #[cfg(windows)]
-    if let Ok(thumb) = crate::win::wic_rgba(path, edge) {
+    if kind != Some(MediaKind::Video)
+        && let Ok(thumb) = crate::win::wic_rgba(path, edge)
+    {
         return Ok(fit_thumb(&thumb, edge));
     }
-    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
-    if classify_ext(ext) == Some(MediaKind::Video) {
+    if kind == Some(MediaKind::Video) {
         let info = probe_container(&window);
         let (width, height) = (info.width.unwrap_or(320), info.height.unwrap_or(180));
         return Ok(poster(width, height, edge));
