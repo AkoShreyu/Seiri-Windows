@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0-beta.1] - 2026-12-28
+
 ### Fixed
 - **AV1 / Fragmented-MP4 Video Support, Thumbnails & Async Codec Error Reporting (`seiri-media`, `seiri-tagger`, `seiri-app`):**
   - Updated `decode_thumbnail_checked` video fallback chain (`Shell` → `ffmpeg` single-frame extract → Media Foundation → synthetic poster) and tagged fallback posters (`is_placeholder = true`) so synthetic slate-blue posters are never written to `ThumbDisk` or `media.thumb_rel`, while auto-invalidating previously cached legacy solid-slate posters on load (`is_legacy_poster`).
