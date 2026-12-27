@@ -3,11 +3,17 @@
 //! - [`download`]: Resumable HuggingFace model downloader with byte progress, cancellation & SHA-256 verification.
 //! - [`labels`]: CSV / `config.json` Danbooru tag vocabulary parsers and multi-model Union-Max tag merging.
 //! - [`danbooru`]: Danbooru active alias & implication graph sync into `seiri-db`.
+//! - [`dml_sanitizer`]: Strips `allowzero` from `Reshape` nodes for DirectML compatibility (`RSK-004`).
+//! - [`preprocess`]: Model-specific `WdV3`, `PixaiV09`, `PixaiV10`, and `Clip224` tensor preprocessors.
+//! - [`protocol`]: Newline-delimited JSON IPC messages for `seiri-tagger-worker`.
 
 pub mod catalog;
 pub mod danbooru;
+pub mod dml_sanitizer;
 pub mod download;
 pub mod labels;
+pub mod preprocess;
+pub mod protocol;
 
 use std::path::{Path, PathBuf};
 

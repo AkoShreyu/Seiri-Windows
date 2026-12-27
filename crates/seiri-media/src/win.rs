@@ -549,6 +549,189 @@ fn ensure_mta() {
     }
 }
 
+/// Extract up to `count` evenly spaced RGB32 keyframes from a video file using Media Foundation
+/// (`M6-T03`). Falls back cleanly via `Err` so callers can fall back to `decode_thumbnail`.
+pub fn extract_video_keyframes_mf(
+    path: &Path,
+    count: u32,
+    max_edge: u32,
+) -> Result<Vec<RgbaThumb>, MediaError> {
+    use windows::Win32::Media::MediaFoundation::{
+        IMFMediaType, IMFSourceReader, MF_API_VERSION, MF_E_END_OF_STREAM, MF_MT_FRAME_SIZE,
+        MF_MT_SUBTYPE, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+        MF_SOURCE_READER_FIRST_VIDEO_STREAM, MFCreateAttributes, MFCreateMediaType,
+        MFCreateSourceReaderFromURL, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
+        MFVideoFormat_RGB32,
+    };
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::core::GUID;
+
+    const MF_PD_DURATION: GUID = GUID::from_u128(0x6c990d33_bb8e_477a_8598_0d5d96fcd88a);
+    const GUID_NULL: GUID = GUID::zeroed();
+
+    ensure_mta();
+    let count = count.clamp(1, 8);
+
+    // SAFETY: balanced MFStartup/MFShutdown pairing for this synchronous worker call.
+    unsafe { MFStartup(MF_API_VERSION, MFSTARTUP_NOSOCKET) }
+        .map_err(|e| MediaError::message(format!("MFStartup: {e}")))?;
+
+    struct MfGuard;
+    impl Drop for MfGuard {
+        fn drop(&mut self) {
+            // SAFETY: pairs the MFStartup call directly above.
+            unsafe {
+                let _ = MFShutdown();
+            }
+        }
+    }
+    let _mf_guard = MfGuard;
+
+    let attrs = unsafe {
+        let mut attrs = None;
+        MFCreateAttributes(&mut attrs, 1)
+            .map_err(|e| MediaError::message(format!("MFCreateAttributes: {e}")))?;
+        let attrs = attrs.ok_or_else(|| MediaError::message("null IMFAttributes"))?;
+        let _ = attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+        attrs
+    };
+
+    let wide = wide_path(path);
+    // SAFETY: `wide` is NUL-terminated UTF-16.
+    let reader: IMFSourceReader =
+        unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attrs) }
+            .map_err(|e| MediaError::message(format!("MFCreateSourceReaderFromURL: {e}")))?;
+
+    // Request RGB32 (BGRA) from the first video stream.
+    let mt: IMFMediaType = unsafe { MFCreateMediaType() }
+        .map_err(|e| MediaError::message(format!("MFCreateMediaType: {e}")))?;
+    unsafe {
+        mt.SetGUID(
+            &windows::Win32::Media::MediaFoundation::MF_MT_MAJOR_TYPE,
+            &MFMediaType_Video,
+        )
+        .map_err(|e| MediaError::message(format!("SetGUID major: {e}")))?;
+        mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
+            .map_err(|e| MediaError::message(format!("SetGUID rgb32: {e}")))?;
+        reader
+            .SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &mt)
+            .map_err(|e| MediaError::message(format!("SetCurrentMediaType RGB32: {e}")))?;
+    }
+
+    let current_mt = unsafe {
+        reader
+            .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
+            .map_err(|e| MediaError::message(format!("GetCurrentMediaType: {e}")))?
+    };
+    let packed_size = unsafe {
+        current_mt
+            .GetUINT64(&MF_MT_FRAME_SIZE)
+            .map_err(|e| MediaError::message(format!("GetUINT64 frame size: {e}")))?
+    };
+    let frame_w = (packed_size >> 32) as u32;
+    let frame_h = (packed_size & 0xFFFF_FFFF) as u32;
+    if frame_w == 0 || frame_h == 0 {
+        return Err(MediaError::message("video stream reports 0x0 frame size"));
+    }
+
+    // Query duration in 100ns ticks; fall back to 0 when stream duration is unavailable.
+    let duration_100ns: i64 = unsafe {
+        reader
+            .GetPresentationAttribute(0xFFFF_FFFFu32, &MF_PD_DURATION)
+            .ok()
+            .and_then(|pv| i64::try_from(&pv).ok())
+            .unwrap_or(0)
+    };
+
+    let fractions: Vec<f64> = if count == 1 || duration_100ns <= 0 {
+        vec![0.0]
+    } else {
+        (0..count)
+            .map(|i| 0.15 + (i as f64 / (count - 1) as f64) * 0.70)
+            .collect()
+    };
+
+    let mut frames = Vec::with_capacity(fractions.len());
+    for frac in fractions {
+        if duration_100ns > 0 && frac > 0.0 {
+            let pos = ((duration_100ns as f64) * frac) as i64;
+            let pv = PROPVARIANT::from(pos);
+            unsafe {
+                let _ = reader.SetCurrentPosition(&GUID_NULL, &pv);
+            }
+        }
+        // Pull up to 3 samples in case the first read after SetCurrentPosition is a stream-gap sample.
+        for _ in 0..3 {
+            let mut flags = 0u32;
+            let mut sample = None;
+            let hr = unsafe {
+                reader.ReadSample(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    None,
+                    Some(&mut sample),
+                )
+            };
+            if let Err(err) = hr {
+                if err.code() == MF_E_END_OF_STREAM {
+                    break;
+                }
+                break;
+            }
+            let Some(sample) = sample else {
+                continue;
+            };
+            let Ok(buf) = (unsafe { sample.ConvertToContiguousBuffer() }) else {
+                continue;
+            };
+            let mut data_ptr = std::ptr::null_mut();
+            let mut cur_len = 0u32;
+            if unsafe { buf.Lock(&mut data_ptr, None, Some(&mut cur_len)) }.is_err() {
+                continue;
+            }
+            let expected = (frame_w as usize) * (frame_h as usize) * 4;
+            let copied = if !data_ptr.is_null() && (cur_len as usize) >= expected {
+                // SAFETY: `Lock` succeeded and returned `cur_len >= expected` readable bytes.
+                let bgra = unsafe { std::slice::from_raw_parts(data_ptr, expected) };
+                let mut rgba = Vec::with_capacity(expected);
+                for px in bgra.as_chunks::<4>().0 {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                }
+                Some(rgba)
+            } else {
+                None
+            };
+            unsafe {
+                let _ = buf.Unlock();
+            }
+            if let Some(rgba) = copied {
+                if let Some(img) = image::RgbaImage::from_raw(frame_w, frame_h, rgba) {
+                    let dyn_img = image::DynamicImage::ImageRgba8(img);
+                    let (dw, dh) = crate::thumb::fit_size(frame_w, frame_h, max_edge);
+                    let resized = if (dw, dh) == (frame_w, frame_h) {
+                        dyn_img.to_rgba8()
+                    } else {
+                        dyn_img
+                            .resize_exact(dw, dh, image::imageops::FilterType::Triangle)
+                            .to_rgba8()
+                    };
+                    frames.push(RgbaThumb::from_rgba(&resized));
+                }
+                break;
+            }
+        }
+    }
+
+    if frames.is_empty() {
+        return Err(MediaError::message(
+            "Media Foundation produced no decoded video frames",
+        ));
+    }
+    Ok(frames)
+}
+
 fn wide_path(path: &Path) -> Vec<u16> {
     path.as_os_str()
         .encode_wide()

@@ -5,6 +5,7 @@ members = [
     "crates/seiri-db",
     "crates/seiri-media",
     "crates/seiri-tagger",
+    "crates/seiri-tagger-worker",
     "crates/seiri-updater",
     "crates/seiri-update-helper",
     "crates/seiri-ui",

@@ -11,6 +11,7 @@ mod pool;
 pub use decode::fit_size;
 pub use decode::{
     DEFAULT_EDGE_PX, DecodedFrame, RgbaThumb, decode_preview_frames, decode_thumbnail,
+    extract_video_keyframes,
 };
 pub use disk::{DiskStats, ThumbDisk, ThumbKey, decode_cached_thumb};
 pub use pool::{

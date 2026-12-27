@@ -46,7 +46,7 @@ pub use sidecar::{
 pub use thumb::{
     DEFAULT_EDGE_PX, DecodedFrame, DiskStats, FileThumbnailSource, RgbaThumb, ThumbDisk, ThumbDone,
     ThumbKey, ThumbOutcome, ThumbPool, ThumbRequest, ThumbnailSource, decode_cached_thumb,
-    decode_preview_frames, decode_thumbnail, record_thumb,
+    decode_preview_frames, decode_thumbnail, extract_video_keyframes, record_thumb,
 };
 pub use walk::{Walked, WalkedFile, walk_backend, walk_under};
 pub use watch::{DEFAULT_DEBOUNCE, LibraryWatcher};

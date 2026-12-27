@@ -181,6 +181,28 @@ pub fn decode_thumbnail(path: &Path, edge: u32) -> Result<RgbaThumb, MediaError>
     )))
 }
 
+/// Extract `count` evenly spaced RGB/RGBA keyframes for video tagging (`M6-T03`).
+/// Uses Media Foundation on Windows when available and falls back to `decode_thumbnail`.
+///
+/// # Errors
+///
+/// Returns an error when even the fallback thumbnail decode fails.
+pub fn extract_video_keyframes(
+    path: &Path,
+    count: u32,
+    edge: u32,
+) -> Result<Vec<RgbaThumb>, MediaError> {
+    let edge = edge.max(224);
+    #[cfg(windows)]
+    if let Ok(frames) = crate::win::extract_video_keyframes_mf(path, count, edge)
+        && !frames.is_empty()
+    {
+        return Ok(frames);
+    }
+    let _ = count;
+    Ok(vec![decode_thumbnail(path, edge)?])
+}
+
 fn read_prefix(path: &Path, limit: u64) -> Result<Vec<u8>, MediaError> {
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len().min(limit);
