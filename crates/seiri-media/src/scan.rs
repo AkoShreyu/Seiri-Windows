@@ -99,6 +99,9 @@ pub fn scan_roots(db: &LibraryDb, roots: &[ScanRoot]) -> Result<ScanReport, Medi
     Ok(report)
 }
 
+/// Number of walked files committed per SQLite write transaction during `scan_roots`.
+const SCAN_CHUNK_SIZE: usize = 250;
+
 fn scan_one(db: &LibraryDb, root: &ScanRoot, report: &mut ScanReport) -> Result<(), MediaError> {
     let canonical = root
         .path
@@ -107,15 +110,44 @@ fn scan_one(db: &LibraryDb, root: &ScanRoot, report: &mut ScanReport) -> Result<
     let folder_id = db.upsert_folder(&canonical.display().to_string(), root.label.as_deref())?;
     let walked = walk_under(&canonical, &canonical)?;
     report.errors.extend(walked.errors);
-    db.in_transaction(|db| {
-        apply_walk(db, folder_id, &canonical, &walked.files, report)?;
-        Ok(())
-    })?;
+    apply_walk(db, folder_id, &canonical, &walked.files, report)?;
     report.folders.push(ScannedFolder {
         folder_id,
         root: canonical,
     });
     Ok(())
+}
+
+type SidecarPayload = (Vec<ScoredTag>, Option<Rating>);
+
+enum PreparedSidecarOp {
+    Set {
+        media_id: i64,
+        sidecar_rel: String,
+        sidecar_mtime: Option<String>,
+        payload: SidecarPayload,
+    },
+    Clear {
+        media_id: i64,
+    },
+}
+
+struct PreparedIngestOp<'a> {
+    file: &'a WalkedFile,
+    rel: String,
+    existing: Option<&'a MediaStamp>,
+    probe: crate::probe::Probe,
+    sidecar_rel: Option<String>,
+    sidecar_mtime: Option<String>,
+    sidecar_payload: Option<SidecarPayload>,
+}
+
+enum PreparedWalkOp<'a> {
+    Sidecar {
+        raw_rel: &'a str,
+        op: PreparedSidecarOp,
+    },
+    Ingest(PreparedIngestOp<'a>),
 }
 
 fn apply_walk(
@@ -124,7 +156,7 @@ fn apply_walk(
     root: &Path,
     files: &[WalkedFile],
     report: &mut ScanReport,
-) -> Result<(), seiri_db::DbError> {
+) -> Result<(), MediaError> {
     let stamps = db.media_stamps(folder_id)?;
     let by_path: HashMap<&str, &MediaStamp> = stamps
         .iter()
@@ -143,52 +175,77 @@ fn apply_walk(
         }
     }
     let mut present = Vec::with_capacity(files.len());
-    for file in files {
-        let rel = match allocate_rel(db, folder_id, &file.relative_unix, root, &by_path) {
-            Ok(rel) => rel,
-            Err(err) => {
-                report.errors.push(err.to_string());
+    for chunk in files.chunks(SCAN_CHUNK_SIZE) {
+        let mut ops = Vec::new();
+        for file in chunk {
+            let rel = match allocate_rel(db, folder_id, &file.relative_unix, root, &by_path) {
+                Ok(rel) => rel,
+                Err(err) => {
+                    report.errors.push(err.to_string());
+                    continue;
+                }
+            };
+            present.push(rel.clone());
+            report.seen += 1;
+            if let Some(stamp) = by_path.get(rel.as_str())
+                && is_unchanged(stamp, file)
+            {
+                match prepare_sidecar_sync(
+                    root,
+                    &file.absolute,
+                    stamp.id,
+                    stamp.sidecar_rel.as_deref(),
+                    stamp.sidecar_mtime.as_deref(),
+                    stamp.has_sidecar_tags,
+                ) {
+                    Ok(Some(op)) => ops.push(PreparedWalkOp::Sidecar {
+                        raw_rel: &file.relative_unix,
+                        op,
+                    }),
+                    Ok(None) => report.skipped += 1,
+                    Err(err) => {
+                        report.skipped += 1;
+                        report.errors.push(format!("{}: {err}", file.relative_unix));
+                    }
+                }
                 continue;
             }
-        };
-        present.push(rel.clone());
-        report.seen += 1;
-        if let Some(stamp) = by_path.get(rel.as_str())
-            && is_unchanged(stamp, file)
-        {
-            match sync_media_sidecar(
-                db,
-                root,
-                &file.absolute,
-                stamp.id,
-                stamp.sidecar_rel.as_deref(),
-                stamp.sidecar_mtime.as_deref(),
-                stamp.has_sidecar_tags,
-            ) {
-                Ok(true) => report.updated += 1,
-                Ok(false) => report.skipped += 1,
-                Err(err) => {
-                    report.skipped += 1;
-                    report.errors.push(format!("{}: {err}", file.relative_unix));
-                }
+            let existing = by_path.get(rel.as_str()).copied();
+            match prepare_ingest(root, file, rel, existing) {
+                Ok(op) => ops.push(PreparedWalkOp::Ingest(op)),
+                Err(err) => report.errors.push(format!("{}: {err}", file.relative_unix)),
             }
+        }
+        if ops.is_empty() {
             continue;
         }
-        match ingest_file(
-            db,
-            folder_id,
-            root,
-            file,
-            &rel,
-            by_path.get(rel.as_str()).copied(),
-            &mut missing_by_hash,
-        ) {
-            Ok(Ingest::Added) => report.added += 1,
-            Ok(Ingest::Updated) => report.updated += 1,
-            Err(err) => report.errors.push(format!("{}: {err}", file.relative_unix)),
-        }
+        db.in_transaction(|db| {
+            for op in ops {
+                match op {
+                    PreparedWalkOp::Sidecar { raw_rel, op } => match apply_sidecar_op(db, op) {
+                        Ok(()) => report.updated += 1,
+                        Err(err) => {
+                            report.skipped += 1;
+                            report.errors.push(format!("{raw_rel}: {err}"));
+                        }
+                    },
+                    PreparedWalkOp::Ingest(op) => {
+                        let raw_rel = &op.file.relative_unix;
+                        match apply_ingest_op(db, folder_id, op, &mut missing_by_hash) {
+                            Ok(Ingest::Added) => report.added += 1,
+                            Ok(Ingest::Updated) => report.updated += 1,
+                            Err(err) => report.errors.push(format!("{raw_rel}: {err}")),
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
     }
-    report.missing += db.reconcile_present(folder_id, &present)?;
+    db.in_transaction(|db| {
+        report.missing += db.reconcile_present(folder_id, &present)?;
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -197,44 +254,123 @@ enum Ingest {
     Updated,
 }
 
-fn ingest_file(
-    db: &LibraryDb,
-    folder_id: i64,
+fn prepare_sidecar_sync(
     root: &Path,
-    file: &WalkedFile,
-    rel: &str,
-    existing: Option<&MediaStamp>,
-    missing_by_hash: &mut HashMap<&str, Vec<&MediaStamp>>,
-) -> Result<Ingest, MediaError> {
+    media_abs: &Path,
+    media_id: i64,
+    prev_rel: Option<&str>,
+    prev_mtime: Option<&str>,
+    prev_has_tags: bool,
+) -> Result<Option<PreparedSidecarOp>, MediaError> {
+    let (sidecar_rel, sidecar_mtime) = sidecar_facts(root, media_abs);
+    if let Some(rel) = sidecar_rel {
+        let needs_import = prev_rel != Some(rel.as_str())
+            || prev_mtime != sidecar_mtime.as_deref()
+            || !prev_has_tags;
+        if !needs_import {
+            return Ok(None);
+        }
+        let payload = parse_sidecar_payload(&sidecar_path_for(media_abs))?;
+        return Ok(Some(PreparedSidecarOp::Set {
+            media_id,
+            sidecar_rel: rel,
+            sidecar_mtime,
+            payload,
+        }));
+    }
+    let needs_clear = prev_rel.is_some() || prev_mtime.is_some() || prev_has_tags;
+    if !needs_clear {
+        return Ok(None);
+    }
+    Ok(Some(PreparedSidecarOp::Clear { media_id }))
+}
+
+fn apply_sidecar_op(db: &LibraryDb, op: PreparedSidecarOp) -> Result<(), seiri_db::DbError> {
+    match op {
+        PreparedSidecarOp::Set {
+            media_id,
+            sidecar_rel,
+            sidecar_mtime,
+            payload,
+        } => {
+            write_sidecar_payload(db, media_id, payload)?;
+            db.set_sidecar_meta(media_id, Some(&sidecar_rel), sidecar_mtime.as_deref())?;
+        }
+        PreparedSidecarOp::Clear { media_id } => {
+            db.replace_tags(media_id, TagSource::Sidecar, None, &[])?;
+            db.set_sidecar_meta(media_id, None, None)?;
+        }
+    }
+    Ok(())
+}
+
+fn prepare_ingest<'a>(
+    root: &Path,
+    file: &'a WalkedFile,
+    rel: String,
+    existing: Option<&'a MediaStamp>,
+) -> Result<PreparedIngestOp<'a>, MediaError> {
     let probe = probe_file(&file.absolute, file.kind)?;
     let (sidecar_rel, sidecar_mtime) = sidecar_facts(root, &file.absolute);
-    let sidecar_present = sidecar_rel.is_some();
-    let item = media_upsert(folder_id, file, rel, &probe, sidecar_rel, sidecar_mtime);
-    if existing.is_none()
-        && let Some(old) = take_missing_by_hash(missing_by_hash, &probe.content_hash, rel)
+    let sidecar_payload = if sidecar_rel.is_some() {
+        Some(parse_sidecar_payload(&sidecar_path_for(&file.absolute))?)
+    } else {
+        None
+    };
+    Ok(PreparedIngestOp {
+        file,
+        rel,
+        existing,
+        probe,
+        sidecar_rel,
+        sidecar_mtime,
+        sidecar_payload,
+    })
+}
+
+fn apply_ingest_op(
+    db: &LibraryDb,
+    folder_id: i64,
+    op: PreparedIngestOp<'_>,
+    missing_by_hash: &mut HashMap<&str, Vec<&MediaStamp>>,
+) -> Result<Ingest, seiri_db::DbError> {
+    let item = media_upsert(
+        folder_id,
+        op.file,
+        &op.rel,
+        &op.probe,
+        op.sidecar_rel,
+        op.sidecar_mtime,
+    );
+    if op.existing.is_none()
+        && let Some(old) = take_missing_by_hash(missing_by_hash, &op.probe.content_hash, &op.rel)
     {
         db.rebind_media(old.id, &item)?;
-        db.set_color_bucket(old.id, probe.color_bucket.as_deref())?;
-        apply_sidecar_after_upsert(
-            db,
-            &file.absolute,
-            old.id,
-            sidecar_present,
-            old.sidecar_rel.is_some() || old.has_sidecar_tags,
-        )?;
+        db.set_color_bucket(old.id, op.probe.color_bucket.as_deref())?;
+        let prev_had_sidecar = old.sidecar_rel.is_some() || old.has_sidecar_tags;
+        if let Some(payload) = op.sidecar_payload {
+            write_sidecar_payload(db, old.id, payload)?;
+        } else if prev_had_sidecar {
+            db.replace_tags(old.id, TagSource::Sidecar, None, &[])?;
+        }
         return Ok(Ingest::Updated);
     }
-    let prev_had_sidecar =
-        existing.is_some_and(|old| old.sidecar_rel.is_some() || old.has_sidecar_tags);
-    let id = if let Some(old) = existing {
+    let prev_had_sidecar = op
+        .existing
+        .is_some_and(|old| old.sidecar_rel.is_some() || old.has_sidecar_tags);
+    let id = if let Some(old) = op.existing {
         db.rebind_media(old.id, &item)?;
         old.id
     } else {
         db.upsert_media(&item)?
     };
-    db.set_color_bucket(id, probe.color_bucket.as_deref())?;
-    apply_sidecar_after_upsert(db, &file.absolute, id, sidecar_present, prev_had_sidecar)?;
-    Ok(if existing.is_some() {
+    db.set_color_bucket(id, op.probe.color_bucket.as_deref())?;
+    if let Some(payload) = op.sidecar_payload {
+        write_sidecar_payload(db, id, payload)?;
+    } else if prev_had_sidecar {
+        db.replace_tags(id, TagSource::Sidecar, None, &[])?;
+    }
+    Ok(if op.existing.is_some() {
         Ingest::Updated
     } else {
         Ingest::Added
@@ -581,11 +717,7 @@ fn sidecar_facts(root: &Path, media: &Path) -> (Option<String>, Option<String>) 
     (Some(rel), mtime)
 }
 
-fn import_sidecar_for_media(
-    db: &LibraryDb,
-    media_id: i64,
-    sidecar_path: &Path,
-) -> Result<(), MediaError> {
+fn parse_sidecar_payload(sidecar_path: &Path) -> Result<SidecarPayload, MediaError> {
     let parsed = read_sidecar(sidecar_path)?;
     let mut rating: Option<Rating> = None;
     let mut scored = Vec::with_capacity(parsed.len());
@@ -603,10 +735,28 @@ fn import_sidecar_for_media(
             model_id: None,
         });
     }
+    Ok((scored, rating))
+}
+
+fn write_sidecar_payload(
+    db: &LibraryDb,
+    media_id: i64,
+    (scored, rating): SidecarPayload,
+) -> Result<(), seiri_db::DbError> {
     db.replace_tags(media_id, TagSource::Sidecar, None, &scored)?;
     if let Some(rating) = rating {
         db.set_rating(media_id, Some(rating.as_str()))?;
     }
+    Ok(())
+}
+
+fn import_sidecar_for_media(
+    db: &LibraryDb,
+    media_id: i64,
+    sidecar_path: &Path,
+) -> Result<(), MediaError> {
+    let payload = parse_sidecar_payload(sidecar_path)?;
+    write_sidecar_payload(db, media_id, payload)?;
     Ok(())
 }
 
@@ -1058,6 +1208,63 @@ mod tests {
         assert!(
             tags.iter()
                 .any(|t| t.name == "open mouth" && t.source == TagSource::Model)
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn chunked_scan_imports_over_550_items_and_reconciles_rename_and_missing() {
+        let root = temp_dir("chunked");
+        const COUNT: usize = 550;
+        for i in 0..COUNT {
+            write_png(
+                &root.join(format!("img_{i:04}.png")),
+                [(i % 255) as u8, 64, 128],
+                4,
+                4,
+            );
+            std::fs::write(
+                root.join(format!("img_{i:04}.txt")),
+                "rating: general\n1girl, solo, long_hair\n",
+            )
+            .unwrap();
+        }
+
+        let db = LibraryDb::open_in_memory().unwrap();
+        let first = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
+        assert_eq!(first.added, COUNT);
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+
+        let counts = db.library_counts().unwrap();
+        assert_eq!(counts.total, COUNT);
+        assert_eq!(counts.untagged, 0);
+        let one_girl = db
+            .browse_tags("1girl", None, 10)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.name == "1girl")
+            .unwrap();
+        assert_eq!(one_girl.use_count, COUNT as i64);
+
+        // Rescan unchanged skips everything without mutating counts.
+        let second = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
+        assert_eq!(second.skipped, COUNT);
+        assert_eq!(second.updated, 0);
+        assert_eq!(second.missing, 0);
+
+        // Rename across chunk boundaries and remove two files -> reconciled cleanly.
+        std::fs::rename(root.join("img_0001.png"), root.join("img_9999.png")).unwrap();
+        std::fs::rename(root.join("img_0001.txt"), root.join("img_9999.txt")).unwrap();
+        std::fs::remove_file(root.join("img_0549.png")).unwrap();
+        let third = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
+        assert_eq!(third.missing, 1);
+        assert!(db.media_by_path("img_9999.png").unwrap().is_some());
+        assert!(
+            db.media_by_path("img_0549.png")
+                .unwrap()
+                .unwrap()
+                .is_missing
         );
 
         let _ = std::fs::remove_dir_all(root);

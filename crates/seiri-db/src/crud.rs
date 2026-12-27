@@ -1,5 +1,7 @@
 //! Media, tag, alias, implication, and embedding writes.
 
+use std::collections::HashSet;
+
 use rusqlite::{OptionalExtension, params};
 
 use seiri_core::{MediaItem, MediaKind, MediaUpsert, TagCategory, TagSource, normalize_tag_name};
@@ -451,16 +453,28 @@ impl LibraryDb {
         }
         self.in_transaction(|db| {
             let tag_id = ensure_tag(&db.conn, &canonical, category)?;
+            let mut has_stmt = db.conn.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM media_tags WHERE media_id = ?1 AND tag_id = ?2)",
+            )?;
+            let mut ins_stmt = db.conn.prepare_cached(
+                "INSERT INTO media_tags (media_id, tag_id, source, model_id, confidence)
+                 VALUES (?1, ?2, 'manual', NULL, NULL)
+                 ON CONFLICT(media_id, tag_id, source) DO NOTHING",
+            )?;
+            let mut delta_added = 0_i64;
             for &media_id in media_ids {
-                db.conn.execute(
-                    "INSERT INTO media_tags (media_id, tag_id, source, model_id, confidence)
-                     VALUES (?1, ?2, 'manual', NULL, NULL)
-                     ON CONFLICT(media_id, tag_id, source) DO NOTHING",
-                    params![media_id, tag_id],
-                )?;
-                refresh_tag_count(&db.conn, media_id)?;
+                let had_tag: bool = has_stmt.query_row(params![media_id, tag_id], |r| r.get(0))?;
+                let inserted = ins_stmt.execute(params![media_id, tag_id])?;
+                if inserted > 0 {
+                    if !had_tag {
+                        delta_added += 1;
+                    }
+                    refresh_tag_count(&db.conn, media_id)?;
+                }
             }
-            recompute_use_counts(&db.conn, &[tag_id])?;
+            if delta_added > 0 {
+                adjust_tag_use_count(&db.conn, tag_id, delta_added)?;
+            }
             Ok(())
         })
     }
@@ -497,7 +511,14 @@ impl LibraryDb {
                 )?,
             };
             if deleted > 0 {
-                recompute_use_counts(&db.conn, &[tag_id])?;
+                let still_has: bool = db.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM media_tags WHERE media_id = ?1 AND tag_id = ?2)",
+                    params![media_id, tag_id],
+                    |r| r.get(0),
+                )?;
+                if !still_has {
+                    adjust_tag_use_count(&db.conn, tag_id, -1)?;
+                }
                 refresh_tag_count(&db.conn, media_id)?;
             }
             Ok(deleted > 0)
@@ -520,19 +541,28 @@ impl LibraryDb {
             let Some(tag_id) = tag_id else {
                 return Ok(0);
             };
+            let mut del_stmt = db.conn.prepare_cached(
+                "DELETE FROM media_tags WHERE media_id = ?1 AND tag_id = ?2 AND source = 'manual'",
+            )?;
+            let mut has_stmt = db.conn.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM media_tags WHERE media_id = ?1 AND tag_id = ?2)",
+            )?;
             let mut removed = 0usize;
+            let mut delta_removed = 0_i64;
             for &media_id in media_ids {
-                let n = db.conn.execute(
-                    "DELETE FROM media_tags WHERE media_id = ?1 AND tag_id = ?2 AND source = 'manual'",
-                    params![media_id, tag_id],
-                )?;
+                let n = del_stmt.execute(params![media_id, tag_id])?;
                 if n > 0 {
                     removed += n;
+                    let still_has: bool =
+                        has_stmt.query_row(params![media_id, tag_id], |r| r.get(0))?;
+                    if !still_has {
+                        delta_removed += 1;
+                    }
                     refresh_tag_count(&db.conn, media_id)?;
                 }
             }
-            if removed > 0 {
-                recompute_use_counts(&db.conn, &[tag_id])?;
+            if delta_removed > 0 {
+                adjust_tag_use_count(&db.conn, tag_id, -delta_removed)?;
             }
             Ok(removed)
         })
@@ -742,14 +772,40 @@ impl LibraryDb {
                 .execute("DELETE FROM media WHERE folder_id = ?1", [folder_id])?;
             db.conn
                 .execute("DELETE FROM folders WHERE id = ?1", [folder_id])?;
+            recompute_all_use_counts_conn(&db.conn)?;
             Ok(true)
         })
     }
 
     /// Remove a single media row after its file was deleted or recycled.
     pub fn delete_media(&self, id: i64) -> Result<(), DbError> {
-        self.conn.execute("DELETE FROM media WHERE id = ?1", [id])?;
-        Ok(())
+        let work = |conn: &rusqlite::Connection| -> Result<(), DbError> {
+            let tags = distinct_tag_ids_for_media(conn, id)?;
+            conn.execute("DELETE FROM media WHERE id = ?1", [id])?;
+            for tag_id in tags {
+                adjust_tag_use_count(conn, tag_id, -1)?;
+            }
+            Ok(())
+        };
+        if self.conn.is_autocommit() {
+            self.in_transaction(|db| work(&db.conn))
+        } else {
+            let sp = SavepointTx::begin(&self.conn)?;
+            work(&self.conn)?;
+            sp.commit()
+        }
+    }
+
+    /// Single-pass full recomputation of `tags.use_count` via `GROUP BY tag_id`.
+    /// Intended for maintenance or repairing drift from interrupted runs.
+    pub fn recompute_all_use_counts(&self) -> Result<(), DbError> {
+        if self.conn.is_autocommit() {
+            self.in_transaction(|db| recompute_all_use_counts_conn(&db.conn))
+        } else {
+            let sp = SavepointTx::begin(&self.conn)?;
+            recompute_all_use_counts_conn(&self.conn)?;
+            sp.commit()
+        }
     }
 
     /// Aggregate item and tag counts for the shell sidebar and status bar.
@@ -794,34 +850,39 @@ fn replace_tags_conn(
     model_id: Option<&str>,
     tags: &[ScoredTag],
 ) -> Result<(), DbError> {
-    let mut affected = tag_ids_for_source(conn, media_id, source, model_id)?;
+    let before = distinct_tag_ids_for_media(conn, media_id)?;
     delete_source(conn, media_id, source, model_id)?;
-    for tag in tags {
-        let name = normalize_tag_name(&tag.name);
-        if name.is_empty() {
-            return Err(DbError::EmptyTag);
-        }
-        let tag_id = ensure_tag(conn, &name, tag.category)?;
-        affected.push(tag_id);
-        conn.execute(
+    if !tags.is_empty() {
+        let mut ins = conn.prepare_cached(
             "INSERT INTO media_tags (media_id, tag_id, source, model_id, confidence)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(media_id, tag_id, source) DO UPDATE SET
                 model_id = excluded.model_id,
                 confidence = excluded.confidence",
-            params![
+        )?;
+        for tag in tags {
+            let name = normalize_tag_name(&tag.name);
+            if name.is_empty() {
+                return Err(DbError::EmptyTag);
+            }
+            let tag_id = ensure_tag(conn, &name, tag.category)?;
+            ins.execute(params![
                 media_id,
                 tag_id,
                 source.as_str(),
                 tag.model_id.as_deref().or(model_id),
                 tag.confidence,
-            ],
-        )?;
+            ])?;
+        }
     }
-    affected.sort_unstable();
-    affected.dedup();
-    recompute_use_counts(conn, &affected)?;
-    refresh_tag_count(conn, media_id)?;
+    let after = distinct_tag_ids_for_media(conn, media_id)?;
+    for &tag_id in after.difference(&before) {
+        adjust_tag_use_count(conn, tag_id, 1)?;
+    }
+    for &tag_id in before.difference(&after) {
+        adjust_tag_use_count(conn, tag_id, -1)?;
+    }
+    set_media_tag_count(conn, media_id, after.len())?;
     Ok(())
 }
 
@@ -857,25 +918,16 @@ impl Drop for SavepointTx<'_> {
     }
 }
 
-fn tag_ids_for_source(
+fn distinct_tag_ids_for_media(
     conn: &rusqlite::Connection,
     media_id: i64,
-    source: TagSource,
-    model_id: Option<&str>,
-) -> Result<Vec<i64>, DbError> {
-    let mut stmt = conn.prepare(
-        "SELECT tag_id FROM media_tags
-         WHERE media_id = ?1 AND source = ?2
-           AND (?3 IS NULL OR model_id IS ?3 OR (source != 'model'))",
-    )?;
-    // The predicate above keeps every manual/sidecar id and, for model, only the named model
-    // when model_id is Some. When model_id is None, every model row matches `?3 IS NULL`.
-    let rows = stmt.query_map(params![media_id, source.as_str(), model_id], |row| {
-        row.get(0)
-    })?;
-    let mut ids = Vec::new();
+) -> Result<HashSet<i64>, DbError> {
+    let mut stmt =
+        conn.prepare_cached("SELECT DISTINCT tag_id FROM media_tags WHERE media_id = ?1")?;
+    let rows = stmt.query_map([media_id], |row| row.get::<_, i64>(0))?;
+    let mut ids = HashSet::new();
     for id in rows {
-        ids.push(id?);
+        ids.insert(id?);
     }
     Ok(ids)
 }
@@ -888,16 +940,15 @@ fn delete_source(
 ) -> Result<(), DbError> {
     match (source, model_id) {
         (TagSource::Model, Some(model)) => {
-            conn.execute(
+            let mut stmt = conn.prepare_cached(
                 "DELETE FROM media_tags WHERE media_id = ?1 AND source = 'model' AND model_id = ?2",
-                params![media_id, model],
             )?;
+            stmt.execute(params![media_id, model])?;
         }
         _ => {
-            conn.execute(
-                "DELETE FROM media_tags WHERE media_id = ?1 AND source = ?2",
-                params![media_id, source.as_str()],
-            )?;
+            let mut stmt =
+                conn.prepare_cached("DELETE FROM media_tags WHERE media_id = ?1 AND source = ?2")?;
+            stmt.execute(params![media_id, source.as_str()])?;
         }
     }
     Ok(())
@@ -908,7 +959,7 @@ fn ensure_tag(
     name: &str,
     category: TagCategory,
 ) -> Result<i64, DbError> {
-    conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO tags (name, category, use_count) VALUES (?1, ?2, 0)
          ON CONFLICT(name) DO UPDATE SET
             category = CASE
@@ -916,37 +967,70 @@ fn ensure_tag(
                 ELSE tags.category
             END
          RETURNING id",
-        params![name, category.as_str()],
-        |row| row.get(0),
-    )
-    .map_err(DbError::from)
+    )?;
+    stmt.query_row(params![name, category.as_str()], |row| row.get(0))
+        .map_err(DbError::from)
 }
 
-fn recompute_use_counts(conn: &rusqlite::Connection, tag_ids: &[i64]) -> Result<(), DbError> {
-    for id in tag_ids {
-        conn.execute(
-            "UPDATE tags SET use_count = (
-                SELECT COUNT(DISTINCT media_id) FROM media_tags WHERE tag_id = ?1
-             ) WHERE id = ?1",
-            [id],
-        )?;
+fn adjust_tag_use_count(
+    conn: &rusqlite::Connection,
+    tag_id: i64,
+    delta: i64,
+) -> Result<(), DbError> {
+    if delta == 0 {
+        return Ok(());
+    }
+    if delta > 0 {
+        let mut stmt =
+            conn.prepare_cached("UPDATE tags SET use_count = use_count + ?1 WHERE id = ?2")?;
+        stmt.execute(params![delta, tag_id])?;
+    } else {
+        let mut stmt = conn
+            .prepare_cached("UPDATE tags SET use_count = MAX(0, use_count - ?1) WHERE id = ?2")?;
+        stmt.execute(params![-delta, tag_id])?;
     }
     Ok(())
 }
 
-fn refresh_tag_count(conn: &rusqlite::Connection, media_id: i64) -> Result<(), DbError> {
-    conn.execute(
+fn recompute_all_use_counts_conn(conn: &rusqlite::Connection) -> Result<(), DbError> {
+    conn.execute("UPDATE tags SET use_count = 0 WHERE use_count != 0", [])?;
+    let mut counts = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT tag_id, COUNT(DISTINCT media_id) FROM media_tags GROUP BY tag_id")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
+        for row in rows {
+            counts.push(row?);
+        }
+    }
+    let mut upd = conn.prepare_cached("UPDATE tags SET use_count = ?1 WHERE id = ?2")?;
+    for (tag_id, cnt) in counts {
+        upd.execute(params![cnt, tag_id])?;
+    }
+    Ok(())
+}
+
+fn set_media_tag_count(
+    conn: &rusqlite::Connection,
+    media_id: i64,
+    count: usize,
+) -> Result<(), DbError> {
+    let mut stmt = conn.prepare_cached(
         "UPDATE media SET
-            tag_count = (SELECT COUNT(DISTINCT tag_id) FROM media_tags WHERE media_id = ?1),
+            tag_count = ?1,
             tagged_at = CASE
-                WHEN (SELECT COUNT(DISTINCT tag_id) FROM media_tags WHERE media_id = ?1) > 0
-                THEN COALESCE(tagged_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                WHEN ?1 > 0 THEN COALESCE(tagged_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
                 ELSE NULL
             END
-         WHERE id = ?1",
-        [media_id],
+         WHERE id = ?2",
     )?;
+    stmt.execute(params![count as i64, media_id])?;
     Ok(())
+}
+
+fn refresh_tag_count(conn: &rusqlite::Connection, media_id: i64) -> Result<(), DbError> {
+    let count = distinct_tag_ids_for_media(conn, media_id)?.len();
+    set_media_tag_count(conn, media_id, count)
 }
 
 fn read_stamp(row: &rusqlite::Row<'_>) -> Result<MediaStamp, rusqlite::Error> {

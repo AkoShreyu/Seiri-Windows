@@ -586,3 +586,113 @@ fn clip_cosine_similarity_ranks_5k_512d_vectors_under_100ms() {
         "CLIP similarity across 5k vectors took {elapsed_ms} ms (expected < 100 ms)"
     );
 }
+
+#[test]
+fn multi_source_tag_use_counts_stay_exact_under_delta_updates_and_recompute() {
+    let db = LibraryDb::open_in_memory().unwrap();
+    let id1 = db.upsert_media(&sample("a.png", MediaKind::Image)).unwrap();
+    let id2 = db.upsert_media(&sample("b.png", MediaKind::Image)).unwrap();
+
+    // Attach '1girl' on id1 from BOTH sidecar and manual, and 'solo' only from sidecar.
+    db.replace_tags(
+        id1,
+        TagSource::Sidecar,
+        None,
+        &[
+            tag("1girl", TagCategory::General, Some(1.0)),
+            tag("solo", TagCategory::General, Some(1.0)),
+        ],
+    )
+    .unwrap();
+    db.add_manual_tag(id1, "1girl", TagCategory::General)
+        .unwrap();
+    db.add_manual_tag(id2, "1girl", TagCategory::General)
+        .unwrap();
+
+    let count_for = |name: &str| -> i64 {
+        db.browse_tags(name, None, 10)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.name == name)
+            .map_or(0, |r| r.use_count)
+    };
+    assert_eq!(count_for("1girl"), 2);
+    assert_eq!(count_for("solo"), 1);
+    assert_eq!(db.media_by_id(id1).unwrap().unwrap().tag_count, 2);
+
+    // Clearing 'sidecar' on id1 removes 'solo' (use_count -> 0) but keeps '1girl' via manual (use_count == 2).
+    db.replace_tags(id1, TagSource::Sidecar, None, &[]).unwrap();
+    assert_eq!(count_for("1girl"), 2);
+    assert_eq!(count_for("solo"), 0);
+    assert_eq!(db.media_by_id(id1).unwrap().unwrap().tag_count, 1);
+
+    // Removing the remaining 'manual' '1girl' from id1 drops use_count to 1 and tag_count to 0.
+    assert!(
+        db.remove_media_tag(id1, "1girl", Some(TagSource::Manual))
+            .unwrap()
+    );
+    assert_eq!(count_for("1girl"), 1);
+    assert_eq!(db.media_by_id(id1).unwrap().unwrap().tag_count, 0);
+
+    // Simulate stale drift and verify recompute_all_use_counts fixes it cleanly.
+    db.connection()
+        .execute("UPDATE tags SET use_count = 999 WHERE name = '1girl'", [])
+        .unwrap();
+    db.recompute_all_use_counts().unwrap();
+    assert_eq!(count_for("1girl"), 1);
+    assert_eq!(count_for("solo"), 0);
+
+    // Deleting media decrements tag use_count cleanly.
+    db.delete_media(id2).unwrap();
+    assert_eq!(count_for("1girl"), 0);
+}
+
+#[test]
+fn bulk_tag_import_2500_items_with_shared_tags_is_fast() {
+    let db = LibraryDb::open_in_memory().unwrap();
+    const ITEMS: usize = 2_500;
+    const PER_IMAGE_TAGS: usize = 28;
+
+    let mut media_ids = Vec::with_capacity(ITEMS);
+    db.in_transaction(|db| {
+        for i in 0..ITEMS {
+            let id = db.upsert_media(&sample(&format!("bulk_{i:04}.png"), MediaKind::Image))?;
+            media_ids.push(id);
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let mut shared = vec![
+        tag("1girl", TagCategory::General, Some(1.0)),
+        tag("solo", TagCategory::General, Some(1.0)),
+        tag("long hair", TagCategory::General, Some(1.0)),
+    ];
+    for t in 3..PER_IMAGE_TAGS {
+        shared.push(tag(
+            &format!("common_tag_{t:02}"),
+            TagCategory::General,
+            Some(1.0),
+        ));
+    }
+
+    let started = Instant::now();
+    db.in_transaction(|db| {
+        for id in media_ids {
+            db.replace_tags(id, TagSource::Sidecar, None, &shared)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let elapsed_ms = started.elapsed().as_millis();
+
+    let rows = db.browse_tags("1girl", None, 10).unwrap();
+    let row = rows.into_iter().find(|r| r.name == "1girl").unwrap();
+    assert_eq!(row.use_count, ITEMS as i64);
+
+    let budget_ms = if cfg!(debug_assertions) { 5_000 } else { 1_000 };
+    assert!(
+        elapsed_ms < budget_ms,
+        "2,500x{PER_IMAGE_TAGS} bulk replace_tags took {elapsed_ms} ms (budget {budget_ms} ms)"
+    );
+}

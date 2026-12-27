@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **O(1) tag `use_count` delta updates & chunked library scans (`seiri-db`, `seiri-media`):**
+  - Replaced `recompute_use_counts`'s `O(N)` per-tag `COUNT(DISTINCT media_id)` scan with `O(1)` per-image `before`/`after` distinct-tag delta updates (`replace_tags_conn`, `batch_add_manual_tag`, `remove_media_tag`, `batch_remove_manual_tag`, `delete_media`) and added a single-pass `recompute_all_use_counts` helper (also invoked by `remove_folder`).
+  - Chunked `scan_one` / `apply_walk` into 250-file write transactions, moving file probing and `.txt` sidecar reads outside SQLite write locks (opening zero write transactions on unchanged chunks) and running `reconcile_present` in a final short transaction so `ThumbPool` (`record_thumb`) and UI queries never hit lock starvation and `library.db-wal` stays bounded.
+
 ## [0.2.0-beta.2] - 2026-12-27
 
 ### Added
