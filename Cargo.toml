@@ -4,6 +4,7 @@ members = [
     "crates/seiri-core",
     "crates/seiri-db",
     "crates/seiri-media",
+    "crates/seiri-ui",
     "crates/seiri-app",
 ]
 
