@@ -402,18 +402,8 @@ pub fn render_settings(
     );
     content = content.child(tagger_card);
 
-    // 5. Android Bridge Placeholder (M7)
-    let bridge_card = section_card(
-        "Android Companion Bridge (M7 Placeholder)",
-        "Exact `seiri-bridge-contract/1.0` HTTPS + ECDSA TLS + mDNS pairing arrives in Milestone M7 (v0.2.0-beta.1).",
-        p,
-    )
-    .child(
-        div()
-            .text_xs()
-            .text_color(p.text_secondary)
-            .child("Status: Disabled (awaiting M7 `seiri-bridge` integration)."),
-    );
+    // 5. Android Companion Bridge (M7)
+    let bridge_card = crate::bridge_ui::render_bridge_settings_card(shell, p, cx);
     content = content.child(bridge_card);
 
     // 6. About & Updates

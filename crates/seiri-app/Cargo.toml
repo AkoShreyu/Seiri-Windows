@@ -29,10 +29,12 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 tracing-appender = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+seiri-bridge = { path = "../seiri-bridge" }
 seiri-ui = { path = "../seiri-ui" }
 gpui = { workspace = true }
 gpui_platform = { workspace = true }
 raw-window-handle = "0.6"
+tokio = { version = "1", features = ["rt-multi-thread"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",

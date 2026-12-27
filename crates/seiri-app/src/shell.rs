@@ -21,6 +21,7 @@ use seiri_ui::scrollbar::{Scrollbar, ScrollbarMode};
 use seiri_ui::tokens::{BORDER, icon, radius, space, typography};
 use seiri_ui::{BackdropMode, FluentBuilder as _, Icon, IconName, Palette, h_flex, themes, v_flex};
 
+use crate::bridge_ui::BridgeUiState;
 use crate::gpu_thumbs::GpuThumbCache;
 use crate::lightbox::{self, LightboxState};
 use crate::menu::{MenuItem, OpenMenu, render_menu_overlay};
@@ -188,6 +189,7 @@ pub struct SeiriShell {
     pub(crate) lightbox: Option<LightboxState>,
     pub(crate) update_state: AppUpdateState,
     pub(crate) tagger_ui: TaggerUiState,
+    pub(crate) bridge_ui: BridgeUiState,
     video_poll_active: bool,
 
     search_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -326,6 +328,8 @@ impl SeiriShell {
             }
         };
 
+        let bridge_ui = BridgeUiState::new(&settings, window, cx);
+
         let mut shell = Self {
             db_path,
             settings,
@@ -385,6 +389,7 @@ impl SeiriShell {
             lightbox: None,
             update_state: AppUpdateState::default(),
             tagger_ui: TaggerUiState::new(window, cx),
+            bridge_ui,
             video_poll_active: false,
             search_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             slider_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
@@ -401,6 +406,10 @@ impl SeiriShell {
         shell.reload_active_tab(cx);
         shell.refresh_danbooru_counts(cx);
         shell.start_watcher_poll(cx);
+        shell.start_bridge_poll(cx);
+        if shell.settings.bridge.enabled {
+            shell.start_bridge_server(cx);
+        }
         if !shell.settings.library.roots.is_empty() {
             shell.trigger_rescan(None, cx);
         }
@@ -419,6 +428,7 @@ impl SeiriShell {
     }
 
     pub(crate) fn persist_settings(&mut self) {
+        self.bridge_ui.sync_settings(&self.settings);
         if let Err(err) = seiri_app::save_settings(&self.settings) {
             self.status_notice = Some(format!("Failed to save settings: {err}"));
         }
@@ -3380,6 +3390,22 @@ impl SeiriShell {
             "Idle".to_string()
         };
 
+        let bridge_badge = if self.bridge_ui.running {
+            let port = self.bridge_ui.actual_port;
+            if self.bridge_ui.pending_jobs > 0 {
+                Some(format!(
+                    "Bridge :{port} · {} job(s)",
+                    self.bridge_ui.pending_jobs
+                ))
+            } else {
+                Some(format!("Bridge :{port}"))
+            }
+        } else if self.settings.bridge.enabled {
+            Some("Bridge: Starting…".to_string())
+        } else {
+            None
+        };
+
         h_flex()
             .id("seiri-statusbar")
             .h(px(32.))
@@ -3403,6 +3429,9 @@ impl SeiriShell {
                         )
                     })
                     .child(watcher_text)
+                    .when_some(bridge_badge, |d, badge| {
+                        d.child(div().text_color(p.accent).child(badge))
+                    })
                     .when_some(self.status_notice.clone(), |d, msg| {
                         d.child(div().text_color(p.accent).child(msg))
                     }),

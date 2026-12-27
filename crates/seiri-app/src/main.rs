@@ -4,6 +4,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod bridge_ui;
+#[cfg(windows)]
 mod gpu;
 #[cfg(windows)]
 mod gpu_thumbs;
@@ -46,6 +48,7 @@ fn dispatch() -> i32 {
     let adapter = gpu::adapter_name();
     seiri_app::log_startup("d3d11", adapter.as_deref());
     let res = ui::run(adapter.unwrap_or_else(|| "Unknown GPU".to_string()));
+    bridge_ui::shutdown();
     video_host::shutdown();
     match res {
         Ok(()) => 0,

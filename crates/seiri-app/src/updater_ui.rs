@@ -289,9 +289,11 @@ impl SeiriShell {
         }
 
         // Graceful shutdown before handing off to `seiri-update-helper`:
-        // 1) shut down STA overlay video host
-        // 2) stop all filesystem watchers
-        // 3) flush SQLite WAL & settings.toml
+        // 1) shut down Bridge server, mDNS, and worker
+        // 2) shut down STA overlay video host
+        // 3) stop all filesystem watchers
+        // 4) flush SQLite WAL & settings.toml
+        crate::bridge_ui::shutdown();
         video_host::shutdown();
         self.watchers.clear();
         self.persist_settings();

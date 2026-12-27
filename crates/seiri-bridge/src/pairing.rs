@@ -72,6 +72,15 @@ impl PairingService {
     }
 
     #[must_use]
+    pub fn remaining_seconds(&self) -> Option<(String, i64)> {
+        let win = self.current_window()?;
+        let rem = (win.expires_at_utc - OffsetDateTime::now_utc())
+            .whole_seconds()
+            .max(0);
+        Some((win.code, rem))
+    }
+
+    #[must_use]
     pub fn current_window(&self) -> Option<PairingWindowInfo> {
         let mut guard = self.state.lock().ok()?;
         let active = guard.as_ref()?;
