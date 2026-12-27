@@ -1,4 +1,4 @@
-//! Seiri for Windows. On Windows this opens a dark MicaAlt GPUI window.
+//! Seiri for Windows. On Windows this opens the Fluent / MicaAlt GPUI shell.
 //! On other operating systems it logs the version and exits so the workspace still builds.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -6,7 +6,15 @@
 #[cfg(windows)]
 mod gpu;
 #[cfg(windows)]
+mod menu;
+#[cfg(windows)]
+mod settings_view;
+#[cfg(windows)]
+mod shell;
+#[cfg(windows)]
 mod ui;
+#[cfg(windows)]
+mod win_dialogs;
 
 fn main() {
     let guard = seiri_app::init_logging();
@@ -22,7 +30,7 @@ fn main() {
 fn dispatch() -> i32 {
     let adapter = gpu::adapter_name();
     seiri_app::log_startup("d3d11", adapter.as_deref());
-    match ui::run() {
+    match ui::run(adapter.unwrap_or_else(|| "Unknown GPU".to_string())) {
         Ok(()) => 0,
         Err(err) => {
             tracing::error!(error = %err, "failed to open the Seiri window");

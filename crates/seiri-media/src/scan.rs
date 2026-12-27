@@ -494,6 +494,30 @@ fn path_rel(root: &Path, path: &Path) -> Option<String> {
     relative_unix(root, &normalize_lexical(path))
 }
 
+/// Resolve a stored `rel_path` under `root`, handling collision-prefixed paths
+/// (`{root-name}/{rel}` or `{root-name}-{hash8}/{rel}`) from multi-root scans.
+#[must_use]
+pub fn resolve_media_path(root: &Path, rel: &str) -> PathBuf {
+    let direct = join_rel(root, rel);
+    if direct.exists() {
+        return direct;
+    }
+    if let Some((_, rest)) = rel.split_once('/') {
+        let root_name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "root".to_string());
+        let first = &rel[..rel.len() - rest.len() - 1];
+        if first == root_name || first.starts_with(&format!("{root_name}-")) {
+            let candidate = join_rel(root, rest);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    direct
+}
+
 fn join_rel(root: &Path, rel: &str) -> PathBuf {
     let mut path = root.to_path_buf();
     for part in rel.split('/') {

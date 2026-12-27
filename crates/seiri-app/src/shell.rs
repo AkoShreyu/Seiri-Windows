@@ -1,0 +1,2455 @@
+//! Main Fluent GPUI shell (`M3-T03`), accent-tinted command bar + context menus (`M3-T04`),
+//! and host for Settings (`M3-T05`).
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use gpui::{
+    AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement, Pixels, Point, Render,
+    Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    canvas, div, hsla, px,
+};
+use seiri_core::{GalleryLayoutMode, MediaItem, MediaKind, Settings};
+use seiri_db::{FolderRecord, LibraryCounts};
+use seiri_media::{ConfirmedPermanent, DeleteMode, SidecarTag};
+use seiri_ui::input::{Input, InputEvent, InputState};
+use seiri_ui::scrollbar::{Scrollbar, ScrollbarMode};
+use seiri_ui::tokens::{BORDER, icon, radius, space, typography};
+use seiri_ui::{BackdropMode, FluentBuilder as _, Icon, IconName, Palette, h_flex, themes, v_flex};
+
+use crate::menu::{MenuItem, OpenMenu, render_menu_overlay};
+use crate::settings_view;
+use seiri_app::library::{
+    LibrarySnapshot, WatcherPool, abs_path_for, copy_media_paths, delete_media_items,
+    export_media_sidecar, open_media_file, query_snapshot, read_media_sidecar,
+    remove_folder_from_db, rescan_roots, reveal_media_file, set_media_favorite,
+};
+use seiri_app::state::{
+    GroupMode, NavSection, RatingFilter, SortDir, SortKey, TabState, format_bytes,
+};
+
+gpui::actions!(
+    seiri_shell,
+    [
+        NewTab,
+        CloseTab,
+        NextTab,
+        PrevTab,
+        ToggleSidebar,
+        TogglePreview,
+        FocusSearch,
+        OpenSettings,
+        RescanLibrary,
+        RecycleSelected,
+        PermanentDeleteSelected,
+        DismissOverlay,
+    ]
+);
+
+pub fn register_keybindings(cx: &mut App) {
+    let ctx = Some("SeiriShell");
+    cx.bind_keys([
+        KeyBinding::new("ctrl-t", NewTab, ctx),
+        KeyBinding::new("ctrl-w", CloseTab, ctx),
+        KeyBinding::new("ctrl-tab", NextTab, ctx),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, ctx),
+        KeyBinding::new("ctrl-b", ToggleSidebar, ctx),
+        KeyBinding::new("ctrl-p", TogglePreview, ctx),
+        KeyBinding::new("ctrl-f", FocusSearch, ctx),
+        KeyBinding::new("ctrl-,", OpenSettings, ctx),
+        KeyBinding::new("f5", RescanLibrary, ctx),
+        KeyBinding::new("delete", RecycleSelected, ctx),
+        KeyBinding::new("shift-delete", PermanentDeleteSelected, ctx),
+        KeyBinding::new("escape", DismissOverlay, ctx),
+    ]);
+}
+
+pub(crate) struct ConfirmPermanentDelete {
+    pub items: Vec<(i64, PathBuf)>,
+}
+
+fn input_context_menu(_: &Entity<InputState>, _: Point<Pixels>, _: &mut Window, _: &mut App) {}
+
+pub struct SeiriShell {
+    pub(crate) db_path: PathBuf,
+    pub(crate) settings: Settings,
+    pub(crate) gpu_adapter: String,
+    pub(crate) tabs: Vec<TabState>,
+    pub(crate) active_tab: usize,
+    next_tab_id: u64,
+    pub(crate) sidebar_collapsed: bool,
+    pub(crate) folders_expanded: bool,
+    pub(crate) preview_open: bool,
+
+    pub(crate) snapshot: LibrarySnapshot,
+    pub(crate) visible_items: Vec<MediaItem>,
+    pub(crate) scanning: bool,
+    pub(crate) status_notice: Option<String>,
+    pub(crate) watchers: WatcherPool,
+
+    pub(crate) search_input: Entity<InputState>,
+    pub(crate) accent_input: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
+
+    pub(crate) sidebar_scroll: ScrollHandle,
+    pub(crate) content_scroll: ScrollHandle,
+    pub(crate) settings_scroll: ScrollHandle,
+    pub(crate) preview_scroll: ScrollHandle,
+
+    pub(crate) open_menu: Option<OpenMenu>,
+    pub(crate) confirm_delete: Option<ConfirmPermanentDelete>,
+    pub(crate) preview_sidecar: Option<(i64, PathBuf, Vec<SidecarTag>)>,
+
+    slider_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    slider_dragging: bool,
+    sort_btn_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    group_btn_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    rating_btn_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    viewport: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+
+    focus: FocusHandle,
+}
+
+impl Focusable for SeiriShell {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl SeiriShell {
+    pub fn new(
+        db_path: PathBuf,
+        settings: Settings,
+        gpu_adapter: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial_tab = TabState::new(1, NavSection::AllMedia, settings.gallery.layout.clone());
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search tags…"));
+        let accent_initial = settings
+            .appearance
+            .accent_override
+            .clone()
+            .unwrap_or_default();
+        let accent_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("#60CDFF (leave blank for Windows accent)")
+                .default_value(accent_initial)
+        });
+
+        let sub_search = cx.subscribe_in(&search_input, window, |this, input, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                let value = input.read(cx).value().to_string();
+                let idx = this.active_tab;
+                if this.tabs[idx].search_text != value {
+                    this.tabs[idx].search_text = value;
+                    this.reload_active_tab(cx);
+                }
+            }
+        });
+        let sub_accent =
+            cx.subscribe_in(&accent_input, window, |this, input, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let text = input.read(cx).value().to_string();
+                    this.apply_accent_hex(&text, window, cx);
+                }
+            });
+
+        let mut shell = Self {
+            db_path,
+            settings,
+            gpu_adapter,
+            tabs: vec![initial_tab],
+            active_tab: 0,
+            next_tab_id: 2,
+            sidebar_collapsed: false,
+            folders_expanded: true,
+            preview_open: true,
+            snapshot: LibrarySnapshot {
+                groups: Vec::new(),
+                total_matching: 0,
+                folders: Vec::new(),
+                counts: LibraryCounts::default(),
+                folder_roots: std::collections::HashMap::new(),
+            },
+            visible_items: Vec::new(),
+            scanning: false,
+            status_notice: None,
+            watchers: WatcherPool::new(),
+            search_input,
+            accent_input,
+            _subscriptions: vec![sub_search, sub_accent],
+            sidebar_scroll: ScrollHandle::new(),
+            content_scroll: ScrollHandle::new(),
+            settings_scroll: ScrollHandle::new(),
+            preview_scroll: ScrollHandle::new(),
+            open_menu: None,
+            confirm_delete: None,
+            preview_sidecar: None,
+            slider_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            slider_dragging: false,
+            sort_btn_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            group_btn_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            rating_btn_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            viewport: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            focus: cx.focus_handle(),
+        };
+
+        shell.focus.focus(window, cx);
+        shell.reload_active_tab(cx);
+        shell.start_watcher_poll(cx);
+        if !shell.settings.library.roots.is_empty() {
+            shell.trigger_rescan(None, cx);
+        }
+        shell
+    }
+
+    pub(crate) fn current_tab(&self) -> &TabState {
+        &self.tabs[self.active_tab]
+    }
+
+    pub(crate) fn current_tab_mut(&mut self) -> &mut TabState {
+        &mut self.tabs[self.active_tab]
+    }
+
+    pub(crate) fn persist_settings(&mut self) {
+        if let Err(err) = seiri_app::save_settings(&self.settings) {
+            self.status_notice = Some(format!("Failed to save settings: {err}"));
+        }
+    }
+
+    fn start_watcher_poll(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let Ok(should_reload) =
+                    this.update(cx, |shell, _| !shell.watchers.drain_changes().is_empty())
+                else {
+                    break;
+                };
+                if should_reload {
+                    let _ = this.update(cx, |shell, cx| shell.reload_active_tab(cx));
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn reload_active_tab(&mut self, cx: &mut Context<Self>) {
+        let db_path = self.db_path.clone();
+        let settings = self.settings.clone();
+        let tab = self.current_tab().clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { query_snapshot(&db_path, &settings, &tab) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                match result {
+                    Ok(snap) => {
+                        let visible: Vec<MediaItem> = snap
+                            .groups
+                            .iter()
+                            .flat_map(|g| g.items.iter().cloned())
+                            .collect();
+                        let watcher_errs = shell.watchers.sync_roots(&shell.db_path, &snap.folders);
+                        if let Some(first_err) = watcher_errs.first() {
+                            shell.status_notice = Some(format!("Watcher error: {first_err}"));
+                        }
+                        shell.visible_items = visible;
+                        shell.snapshot = snap;
+                        shell.refresh_preview_sidecar(cx);
+                    }
+                    Err(err) => {
+                        shell.status_notice = Some(format!("Database error: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn trigger_rescan(&mut self, single_root: Option<String>, cx: &mut Context<Self>) {
+        let roots = match single_root {
+            Some(root) => vec![root],
+            None => self.settings.library.roots.clone(),
+        };
+        if roots.is_empty() {
+            return;
+        }
+        self.scanning = true;
+        self.status_notice = Some("Scanning library folders…".to_string());
+        cx.notify();
+
+        let db_path = self.db_path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { rescan_roots(&db_path, &roots) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.scanning = false;
+                match result {
+                    Ok(report) => {
+                        shell.status_notice = Some(format!(
+                            "Scan complete: {} seen, {} added, {} updated, {} missing",
+                            report.seen, report.added, report.updated, report.missing
+                        ));
+                    }
+                    Err(err) => {
+                        shell.status_notice = Some(format!("Scan failed: {err}"));
+                    }
+                }
+                shell.reload_active_tab(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn add_folder_via_picker(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_spawn(async { crate::win_dialogs::pick_folder() })
+                .await;
+            let Some(path) = picked else {
+                return;
+            };
+            let _ = this.update(cx, |shell, cx| {
+                let canonical = path.canonicalize().unwrap_or(path);
+                let text = canonical.display().to_string();
+                if !shell
+                    .settings
+                    .library
+                    .roots
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&text))
+                {
+                    shell.settings.library.roots.push(text.clone());
+                    shell.persist_settings();
+                    shell.trigger_rescan(Some(text), cx);
+                } else {
+                    shell.status_notice = Some(format!("Folder already added: {text}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn remove_library_folder(&mut self, root: &str, cx: &mut Context<Self>) {
+        self.settings
+            .library
+            .roots
+            .retain(|r| !r.eq_ignore_ascii_case(root));
+        self.persist_settings();
+        for tab in &mut self.tabs {
+            if matches!(&tab.section, NavSection::Folder(f) if f.eq_ignore_ascii_case(root)) {
+                tab.section = NavSection::AllMedia;
+            }
+        }
+        let db_path = self.db_path.clone();
+        let root_owned = root.to_string();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { remove_folder_from_db(&db_path, &root_owned) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if let Err(err) = res {
+                    shell.status_notice = Some(format!("Remove folder error: {err}"));
+                } else {
+                    shell.status_notice = Some("Library folder removed".to_string());
+                }
+                shell.reload_active_tab(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn switch_theme(
+        &mut self,
+        theme_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.appearance.theme = theme_id;
+        self.persist_settings();
+        self.apply_appearance(window, cx);
+    }
+
+    pub(crate) fn switch_backdrop(
+        &mut self,
+        backdrop: BackdropMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.appearance.backdrop = backdrop.as_str().to_string();
+        self.persist_settings();
+        self.apply_appearance(window, cx);
+    }
+
+    pub(crate) fn apply_accent_hex(
+        &mut self,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.settings.appearance.accent_override = None;
+            seiri_ui::accent::set_override(None);
+            self.status_notice = Some("Following Windows accent color".to_string());
+        } else if let Some(rgb24) = seiri_ui::accent::parse_hex_rgb(trimmed) {
+            let normalized = seiri_ui::accent::to_hex_rgb(rgb24);
+            self.settings.appearance.accent_override = Some(normalized.clone());
+            seiri_ui::accent::set_override(Some(rgb24));
+            self.status_notice = Some(format!("Applied accent {normalized}"));
+        } else {
+            self.status_notice = Some("Enter a valid #RRGGBB hex color".to_string());
+            cx.notify();
+            return;
+        }
+        self.persist_settings();
+        self.apply_appearance(window, cx);
+    }
+
+    pub(crate) fn apply_appearance(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let backdrop = BackdropMode::parse(&self.settings.appearance.backdrop);
+        window.set_background_appearance(backdrop.window_background());
+        let custom_dir = themes::default_themes_dir();
+        themes::apply_live(
+            &self.settings.appearance.theme,
+            backdrop,
+            custom_dir.as_deref(),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn navigate_section(
+        &mut self,
+        section: NavSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu = None;
+        let idx = self.active_tab;
+        self.tabs[idx].section = section;
+        self.tabs[idx].selected_ids.clear();
+        self.tabs[idx].anchor_id = None;
+        let search = self.tabs[idx].search_text.clone();
+        self.search_input
+            .update(cx, |state, cx| state.set_value(search, window, cx));
+        self.reload_active_tab(cx);
+    }
+
+    fn open_new_tab(&mut self, section: NavSection, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let tab = TabState::new(id, section, self.settings.gallery.layout.clone());
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.search_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.reload_active_tab(cx);
+    }
+
+    fn select_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx >= self.tabs.len() || idx == self.active_tab {
+            return;
+        }
+        self.active_tab = idx;
+        let search = self.tabs[idx].search_text.clone();
+        self.search_input
+            .update(cx, |state, cx| state.set_value(search, window, cx));
+        self.reload_active_tab(cx);
+    }
+
+    fn close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() <= 1 || idx >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(idx);
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        } else if idx < self.active_tab {
+            self.active_tab -= 1;
+        }
+        let search = self.tabs[self.active_tab].search_text.clone();
+        self.search_input
+            .update(cx, |state, cx| state.set_value(search, window, cx));
+        self.reload_active_tab(cx);
+    }
+
+    fn set_layout_mode(&mut self, mode: GalleryLayoutMode, cx: &mut Context<Self>) {
+        self.current_tab_mut().layout = mode.clone();
+        self.settings.gallery.layout = mode;
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn set_thumbnail_px(&mut self, value: u32, persist: bool, cx: &mut Context<Self>) {
+        let clamped = value.clamp(100, 360);
+        if self.settings.gallery.thumbnail_px != clamped {
+            self.settings.gallery.thumbnail_px = clamped;
+            if persist {
+                self.persist_settings();
+            }
+            cx.notify();
+        } else if persist {
+            self.persist_settings();
+        }
+    }
+
+    fn selected_items_with_paths(&self) -> Vec<(i64, PathBuf)> {
+        let selected = &self.current_tab().selected_ids;
+        self.visible_items
+            .iter()
+            .filter(|item| selected.contains(&item.id))
+            .filter_map(|item| {
+                abs_path_for(item, &self.snapshot.folder_roots).map(|path| (item.id, path))
+            })
+            .collect()
+    }
+
+    fn primary_selected_item(&self) -> Option<&MediaItem> {
+        let tab = self.current_tab();
+        tab.anchor_id
+            .and_then(|id| self.visible_items.iter().find(|item| item.id == id))
+            .or_else(|| {
+                self.visible_items
+                    .iter()
+                    .find(|item| tab.selected_ids.contains(&item.id))
+            })
+    }
+
+    fn refresh_preview_sidecar(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.primary_selected_item() else {
+            self.preview_sidecar = None;
+            return;
+        };
+        let Some(path) = abs_path_for(item, &self.snapshot.folder_roots) else {
+            self.preview_sidecar = None;
+            return;
+        };
+        let media_id = item.id;
+        if self
+            .preview_sidecar
+            .as_ref()
+            .is_some_and(|(id, p, _)| *id == media_id && *p == path)
+        {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_spawn(async move { read_media_sidecar(&path) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if let Ok((sidecar_path, tags)) = loaded {
+                    shell.preview_sidecar = Some((media_id, sidecar_path, tags));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn select_item(&mut self, id: i64, ctrl: bool, shift: bool, cx: &mut Context<Self>) {
+        let visible_ids: Vec<i64> = self.visible_items.iter().map(|i| i.id).collect();
+        let tab = self.current_tab_mut();
+        if shift && let Some(anchor) = tab.anchor_id {
+            if let (Some(a), Some(b)) = (
+                visible_ids.iter().position(|x| *x == anchor),
+                visible_ids.iter().position(|x| *x == id),
+            ) {
+                let (lo, hi) = (a.min(b), a.max(b));
+                if !ctrl {
+                    tab.selected_ids.clear();
+                }
+                for item_id in &visible_ids[lo..=hi] {
+                    tab.selected_ids.insert(*item_id);
+                }
+            }
+        } else if ctrl {
+            if !tab.selected_ids.remove(&id) {
+                tab.selected_ids.insert(id);
+            }
+            tab.anchor_id = Some(id);
+        } else {
+            tab.selected_ids.clear();
+            tab.selected_ids.insert(id);
+            tab.anchor_id = Some(id);
+        }
+        self.refresh_preview_sidecar(cx);
+        cx.notify();
+    }
+
+    fn open_item_context_menu(
+        &mut self,
+        item: &MediaItem,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.current_tab().selected_ids.contains(&item.id) {
+            self.current_tab_mut().selected_ids.clear();
+            self.current_tab_mut().selected_ids.insert(item.id);
+            self.current_tab_mut().anchor_id = Some(item.id);
+            self.refresh_preview_sidecar(cx);
+        }
+        let pairs = self.selected_items_with_paths();
+        if pairs.is_empty() {
+            return;
+        }
+        let single_path = (pairs.len() == 1).then(|| pairs[0].1.clone());
+        let single_id = (pairs.len() == 1).then_some(pairs[0].0);
+        let is_fav = item.is_favorite;
+        let entity = cx.entity().downgrade();
+        let all_paths: Vec<PathBuf> = pairs.iter().map(|(_, p)| p.clone()).collect();
+
+        let mut items = Vec::new();
+        if let Some(path) = single_path.clone() {
+            let e1 = entity.clone();
+            let p1 = path.clone();
+            items.push(
+                MenuItem::action("Open", Some(IconName::ExternalLink), move |_, cx| {
+                    let _ = e1.update(cx, |shell, cx| shell.run_open_path(p1.clone(), cx));
+                })
+                .hint("Enter"),
+            );
+            let e2 = entity.clone();
+            let p2 = path;
+            items.push(MenuItem::action(
+                "Reveal in Explorer",
+                Some(IconName::FolderOpen),
+                move |_, cx| {
+                    let _ = e2.update(cx, |shell, cx| shell.run_reveal_path(p2.clone(), cx));
+                },
+            ));
+        }
+
+        let e_copy = entity.clone();
+        let paths_copy = all_paths;
+        items.push(
+            MenuItem::action(
+                if pairs.len() > 1 {
+                    format!("Copy {} Files", pairs.len())
+                } else {
+                    "Copy File".to_string()
+                },
+                Some(IconName::Copy),
+                move |_, cx| {
+                    let _ =
+                        e_copy.update(cx, |shell, cx| shell.run_copy_paths(paths_copy.clone(), cx));
+                },
+            )
+            .hint("Ctrl+C"),
+        );
+
+        items.push(MenuItem::Separator);
+
+        if let Some(id) = single_id {
+            let e_fav = entity.clone();
+            items.push(MenuItem::action(
+                if is_fav {
+                    "Remove from Favorites"
+                } else {
+                    "Add to Favorites"
+                },
+                Some(IconName::Heart),
+                move |_, cx| {
+                    let _ = e_fav.update(cx, |shell, cx| shell.toggle_favorite(id, !is_fav, cx));
+                },
+            ));
+        }
+
+        if let (Some(id), Some(path)) = (single_id, single_path) {
+            let e_read = entity.clone();
+            let p_read = path.clone();
+            items.push(MenuItem::action(
+                "Inspect Sidecar (.txt)",
+                Some(IconName::FileText),
+                move |_, cx| {
+                    let _ = e_read.update(cx, |shell, cx| {
+                        shell.inspect_sidecar(id, p_read.clone(), cx)
+                    });
+                },
+            ));
+            let e_write = entity.clone();
+            items.push(MenuItem::action(
+                "Write Sidecar (.txt)",
+                Some(IconName::Save),
+                move |_, cx| {
+                    let _ = e_write.update(cx, |shell, cx| {
+                        shell.write_sidecar_file(id, path.clone(), cx)
+                    });
+                },
+            ));
+        }
+
+        items.push(MenuItem::Separator);
+
+        let e_recycle = entity.clone();
+        let pairs_recycle = pairs.clone();
+        items.push(
+            MenuItem::action(
+                "Move to Recycle Bin",
+                Some(IconName::Trash),
+                move |_, cx| {
+                    let _ = e_recycle.update(cx, |shell, cx| {
+                        shell.run_delete(pairs_recycle.clone(), DeleteMode::Recycle, None, cx);
+                    });
+                },
+            )
+            .hint("Del"),
+        );
+
+        let e_perm = entity;
+        items.push(
+            MenuItem::action(
+                "Delete Permanently…",
+                Some(IconName::TrashOff),
+                move |_, cx| {
+                    let _ = e_perm.update(cx, |shell, cx| {
+                        shell.confirm_delete = Some(ConfirmPermanentDelete {
+                            items: pairs.clone(),
+                        });
+                        cx.notify();
+                    });
+                },
+            )
+            .hint("Shift+Del")
+            .danger(),
+        );
+
+        self.open_menu = Some(OpenMenu::new(pos, items).with_width(px(240.)));
+        cx.notify();
+    }
+
+    fn run_open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { open_media_file(&path) })
+                .await;
+            if let Err(err) = res {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.status_notice = Some(format!("Open failed: {err}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn run_reveal_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { reveal_media_file(&path) })
+                .await;
+            if let Err(err) = res {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.status_notice = Some(format!("Reveal failed: {err}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn run_copy_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let count = paths.len();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { copy_media_paths(&paths) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.status_notice = Some(match res {
+                    Ok(()) => format!("Copied {count} file path(s) to clipboard"),
+                    Err(err) => format!("Clipboard failed: {err}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_favorite(&mut self, id: i64, favorite: bool, cx: &mut Context<Self>) {
+        let db_path = self.db_path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { set_media_favorite(&db_path, id, favorite) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if let Err(err) = res {
+                    shell.status_notice = Some(format!("Favorite update failed: {err}"));
+                    cx.notify();
+                } else {
+                    shell.reload_active_tab(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn inspect_sidecar(&mut self, id: i64, path: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { read_media_sidecar(&path) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok((sidecar, tags)) => {
+                        shell.status_notice = Some(if tags.is_empty() {
+                            format!("No sidecar tags in {}", sidecar.display())
+                        } else {
+                            let names: Vec<&str> =
+                                tags.iter().map(|t| t.name.as_str()).take(6).collect();
+                            format!("Sidecar ({} tags): {}", tags.len(), names.join(", "))
+                        });
+                        shell.preview_sidecar = Some((id, sidecar, tags));
+                    }
+                    Err(err) => {
+                        shell.status_notice = Some(format!("Read sidecar failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn write_sidecar_file(&mut self, id: i64, path: PathBuf, cx: &mut Context<Self>) {
+        let db_path = self.db_path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { export_media_sidecar(&db_path, id, &path) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.status_notice = Some(match res {
+                    Ok(sidecar) => format!("Wrote sidecar {}", sidecar.display()),
+                    Err(err) => format!("Write sidecar failed: {err}"),
+                });
+                shell.refresh_preview_sidecar(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn run_delete(
+        &mut self,
+        items: Vec<(i64, PathBuf)>,
+        mode: DeleteMode,
+        confirm: Option<ConfirmedPermanent>,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let db_path = self.db_path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(
+                    async move { delete_media_items(&db_path, &items, mode, confirm) },
+                )
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(report) => {
+                        shell.status_notice = Some(if report.recycled > 0 {
+                            format!("Moved {} file(s) to Recycle Bin", report.recycled)
+                        } else {
+                            format!("Permanently deleted {} file(s)", report.deleted)
+                        });
+                        shell.current_tab_mut().selected_ids.clear();
+                        shell.current_tab_mut().anchor_id = None;
+                    }
+                    Err(err) => {
+                        shell.status_notice = Some(format!("Delete failed: {err}"));
+                    }
+                }
+                shell.reload_active_tab(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn open_sort_menu(&mut self, cx: &mut Context<Self>) {
+        let bounds = self.sort_btn_bounds.get();
+        let pos = Point::new(bounds.left(), bounds.bottom() + px(4.));
+        let current_key = self.current_tab().sort_key;
+        let current_dir = self.current_tab().sort_dir;
+        let entity = cx.entity().downgrade();
+
+        let mut items: Vec<MenuItem> = SortKey::ALL
+            .iter()
+            .map(|&key| {
+                let e = entity.clone();
+                MenuItem::action(key.label(), None, move |_, cx| {
+                    let _ = e.update(cx, |shell, cx| {
+                        shell.current_tab_mut().sort_key = key;
+                        shell.reload_active_tab(cx);
+                    });
+                })
+                .checked(key == current_key)
+            })
+            .collect();
+        items.push(MenuItem::Separator);
+        for dir in [SortDir::Desc, SortDir::Asc] {
+            let e = entity.clone();
+            items.push(
+                MenuItem::action(dir.label(), None, move |_, cx| {
+                    let _ = e.update(cx, |shell, cx| {
+                        shell.current_tab_mut().sort_dir = dir;
+                        shell.reload_active_tab(cx);
+                    });
+                })
+                .checked(dir == current_dir),
+            );
+        }
+        self.open_menu = Some(OpenMenu::new(pos, items).with_width(px(190.)));
+        cx.notify();
+    }
+
+    fn open_group_menu(&mut self, cx: &mut Context<Self>) {
+        let bounds = self.group_btn_bounds.get();
+        let pos = Point::new(bounds.left(), bounds.bottom() + px(4.));
+        let current = self.current_tab().group_by;
+        let entity = cx.entity().downgrade();
+        let items = GroupMode::ALL
+            .iter()
+            .map(|&mode| {
+                let e = entity.clone();
+                MenuItem::action(mode.label(), None, move |_, cx| {
+                    let _ = e.update(cx, |shell, cx| {
+                        shell.current_tab_mut().group_by = mode;
+                        shell.reload_active_tab(cx);
+                    });
+                })
+                .checked(mode == current)
+            })
+            .collect();
+        self.open_menu = Some(OpenMenu::new(pos, items).with_width(px(170.)));
+        cx.notify();
+    }
+
+    fn open_rating_menu(&mut self, cx: &mut Context<Self>) {
+        let bounds = self.rating_btn_bounds.get();
+        let pos = Point::new(bounds.left(), bounds.bottom() + px(4.));
+        let current = self.current_tab().filters.rating;
+        let entity = cx.entity().downgrade();
+        let items = RatingFilter::ALL
+            .iter()
+            .map(|&rating| {
+                let e = entity.clone();
+                let label = if rating == RatingFilter::All {
+                    "All ratings"
+                } else {
+                    rating.label()
+                };
+                MenuItem::action(label, None, move |_, cx| {
+                    let _ = e.update(cx, |shell, cx| {
+                        shell.current_tab_mut().filters.rating = rating;
+                        shell.reload_active_tab(cx);
+                    });
+                })
+                .checked(rating == current)
+            })
+            .collect();
+        self.open_menu = Some(OpenMenu::new(pos, items).with_width(px(170.)));
+        cx.notify();
+    }
+
+    fn render_titlebar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let collapsed = self.sidebar_collapsed;
+        let sidebar_btn = h_flex()
+            .id("titlebar-sidebar-toggle")
+            .role(Role::Button)
+            .aria_label("Toggle sidebar")
+            .size(px(28.))
+            .justify_center()
+            .rounded(radius::SMALL)
+            .text_color(p.text_secondary)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover).text_color(p.text))
+            .active(|s| s.bg(p.pressed))
+            .tooltip(|_, cx| seiri_ui::tooltip::label("Toggle sidebar (Ctrl+B)", cx))
+            .child(
+                Icon::new(if collapsed {
+                    IconName::PanelLeftOpen
+                } else {
+                    IconName::PanelLeftClose
+                })
+                .size(icon::MD),
+            )
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.sidebar_collapsed = !this.sidebar_collapsed;
+                cx.notify();
+            }));
+
+        let tab_count = self.tabs.len();
+        let active_idx = self.active_tab;
+        let tabs_row = h_flex()
+            .id("titlebar-tabs")
+            .role(Role::TabList)
+            .h_full()
+            .items_end()
+            .gap(px(4.))
+            .pl(px(6.))
+            .min_w_0()
+            .flex_shrink(1.)
+            .occlude()
+            .children(self.tabs.iter().enumerate().map(|(idx, tab)| {
+                let is_active = idx == active_idx;
+                let title: SharedString = tab.section.title().into();
+                let tab_icon = match &tab.section {
+                    NavSection::AllMedia => IconName::Images,
+                    NavSection::Favorites => IconName::Heart,
+                    NavSection::Folder(_) => IconName::Folder,
+                    NavSection::Tags => IconName::Tag,
+                    NavSection::TaggingQueue => IconName::Sparkles,
+                    NavSection::Settings => IconName::Settings,
+                };
+                h_flex()
+                    .id(("shell-tab", tab.id))
+                    .role(Role::Tab)
+                    .aria_selected(is_active)
+                    .h(px(30.))
+                    .min_w(px(108.))
+                    .max_w(px(200.))
+                    .pl(px(10.))
+                    .pr(px(6.))
+                    .mb(px(2.))
+                    .gap(px(7.))
+                    .rounded(radius::MEDIUM)
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(is_active, |d| {
+                        d.bg(p.tab_active)
+                            .text_color(p.text)
+                            .border(BORDER)
+                            .border_color(p.border)
+                    })
+                    .when(!is_active, |d| {
+                        let hover_bg = p.hover;
+                        d.text_color(p.text_secondary)
+                            .hover(move |s| s.bg(hover_bg))
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_tab(idx, window, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(idx, window, cx);
+                        }),
+                    )
+                    .child(Icon::new(tab_icon).size(icon::SM).text_color(if is_active {
+                        p.accent
+                    } else {
+                        p.text_secondary
+                    }))
+                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .when(tab_count > 1, |d| {
+                        let hover_bg = p.pressed;
+                        d.child(
+                            h_flex()
+                                .id(("tab-close", tab.id))
+                                .role(Role::Button)
+                                .size(px(18.))
+                                .justify_center()
+                                .rounded(radius::SMALL)
+                                .text_color(p.text_tertiary)
+                                .hover(move |s| s.bg(hover_bg).text_color(p.text))
+                                .child(Icon::new(IconName::X).size(icon::XS))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.close_tab(idx, window, cx);
+                                })),
+                        )
+                    })
+            }));
+
+        let new_tab_btn = h_flex()
+            .id("new-tab-btn")
+            .role(Role::Button)
+            .aria_label("New tab")
+            .size(px(26.))
+            .mb(px(4.))
+            .ml(px(4.))
+            .justify_center()
+            .rounded(radius::SMALL)
+            .text_color(p.text_secondary)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover).text_color(p.text))
+            .tooltip(|_, cx| seiri_ui::tooltip::label("New tab (Ctrl+T)", cx))
+            .child(Icon::new(IconName::Plus).size(icon::SM))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_new_tab(NavSection::AllMedia, window, cx);
+            }));
+
+        p.title_bar(
+            seiri_ui::tokens::caption::HEIGHT,
+            h_flex()
+                .size_full()
+                .min_w_0()
+                .items_center()
+                .gap(px(4.))
+                .child(sidebar_btn)
+                .child(tabs_row)
+                .child(new_tab_btn)
+                .into_any_element(),
+        )
+    }
+
+    fn sidebar_nav_row(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        icon_name: IconName,
+        label: impl Into<SharedString>,
+        count: Option<usize>,
+        target: NavSection,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = *cx.global::<Palette>();
+        let active = self.current_tab().section == target;
+        let collapsed = self.sidebar_collapsed;
+        let label_s: SharedString = label.into();
+        let hover_bg = p.hover;
+        let pressed_bg = p.pressed;
+        h_flex()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label_s.clone())
+            .relative()
+            .h(px(34.))
+            .px(if collapsed { px(0.) } else { px(10.) })
+            .gap(px(10.))
+            .when(collapsed, |d| d.justify_center())
+            .rounded(radius::SMALL)
+            .cursor_pointer()
+            .text_sm()
+            .text_color(if active { p.text } else { p.text_secondary })
+            .when(active, |d| d.bg(p.selection))
+            .hover(move |s| s.bg(if active { p.selection } else { hover_bg }))
+            .active(move |s| s.bg(pressed_bg))
+            .when(active, |d| d.child(p.selection_pill()))
+            .child(Icon::new(icon_name).size(icon::MD).text_color(if active {
+                p.accent
+            } else {
+                p.text_secondary
+            }))
+            .when(!collapsed, |d| {
+                d.child(div().flex_1().min_w_0().truncate().child(label_s))
+                    .when_some(count, |d, n| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_tertiary)
+                                .child(n.to_string()),
+                        )
+                    })
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.navigate_section(target.clone(), window, cx);
+            }))
+            .into_any_element()
+    }
+
+    fn render_sidebar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let collapsed = self.sidebar_collapsed;
+        let width = if collapsed { px(52.) } else { px(224.) };
+        let counts = self.snapshot.counts;
+
+        let mut list = v_flex()
+            .id("sidebar-scroll-area")
+            .flex_1()
+            .min_h_0()
+            .gap(px(2.))
+            .overflow_y_scroll()
+            .track_scroll(&self.sidebar_scroll)
+            .child(self.sidebar_nav_row(
+                "nav-all-media",
+                IconName::Images,
+                "All Media",
+                Some(counts.total),
+                NavSection::AllMedia,
+                cx,
+            ))
+            .child(self.sidebar_nav_row(
+                "nav-favorites",
+                IconName::Heart,
+                "Favorites",
+                Some(counts.favorites),
+                NavSection::Favorites,
+                cx,
+            ))
+            .child(self.sidebar_nav_row(
+                "nav-tags",
+                IconName::Tag,
+                "Tags",
+                Some(counts.tag_count),
+                NavSection::Tags,
+                cx,
+            ))
+            .child(self.sidebar_nav_row(
+                "nav-tagging",
+                IconName::Sparkles,
+                "Tagging Queue",
+                Some(counts.untagged),
+                NavSection::TaggingQueue,
+                cx,
+            ));
+
+        list = list.child(div().h(px(1.)).my(px(6.)).mx(px(4.)).bg(p.divider));
+
+        if !collapsed {
+            let expanded = self.folders_expanded;
+            list = list.child(
+                h_flex()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .id("folders-fold-toggle")
+                            .gap(px(4.))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.text_tertiary)
+                            .hover(|s| s.text_color(p.text_secondary))
+                            .child(
+                                Icon::new(if expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(icon::XS),
+                            )
+                            .child("FOLDERS")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.folders_expanded = !this.folders_expanded;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .id("sidebar-add-folder")
+                            .role(Role::Button)
+                            .size(px(22.))
+                            .justify_center()
+                            .rounded(radius::SMALL)
+                            .text_color(p.text_secondary)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover).text_color(p.text))
+                            .tooltip(|_, cx| seiri_ui::tooltip::label("Add library folder", cx))
+                            .child(Icon::new(IconName::FolderPlus).size(icon::XS))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.add_folder_via_picker(cx);
+                            })),
+                    ),
+            );
+        }
+
+        if self.folders_expanded || collapsed {
+            if self.snapshot.folders.is_empty() && !collapsed {
+                list = list.child(
+                    div()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child("No library folders added"),
+                );
+            } else {
+                for folder in &self.snapshot.folders {
+                    let root = folder.root_path.clone();
+                    let title = folder_display_name(folder);
+                    list = list.child(self.sidebar_nav_row(
+                        ("nav-folder", folder.id as u64),
+                        IconName::Folder,
+                        title,
+                        Some(folder.item_count),
+                        NavSection::Folder(root),
+                        cx,
+                    ));
+                }
+            }
+        }
+
+        v_flex()
+            .id("seiri-sidebar")
+            .w(width)
+            .flex_shrink_0()
+            .h_full()
+            .px(px(6.))
+            .py(px(8.))
+            .bg(p.sidebar_bg)
+            .border_r(BORDER)
+            .border_color(p.divider)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(list)
+                    .child(Scrollbar::vertical(
+                        "sidebar-bar",
+                        &self.sidebar_scroll,
+                        ScrollbarMode::Hover,
+                    )),
+            )
+            .child(div().h(px(1.)).my(px(6.)).mx(px(4.)).bg(p.divider))
+            .child(self.sidebar_nav_row(
+                "nav-settings-bottom",
+                IconName::Settings,
+                "Settings",
+                None,
+                NavSection::Settings,
+                cx,
+            ))
+    }
+
+    fn render_commandbar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = self.current_tab();
+        let toggles = p.toggle_colors(p.text);
+
+        let layout_btn = |id: &'static str,
+                          label: &'static str,
+                          icon_name: IconName,
+                          mode: GalleryLayoutMode| {
+            let active = tab.layout == mode;
+            toggles
+                .button(
+                    id,
+                    label,
+                    active,
+                    true,
+                    Some(Icon::new(icon_name).size(icon::SM).into_any_element()),
+                    cx.listener(move |this, _, _, cx| {
+                        this.set_layout_mode(mode.clone(), cx);
+                    }),
+                )
+                .h(px(28.))
+                .w(px(30.))
+                .tooltip(move |_, cx| seiri_ui::tooltip::label(label, cx))
+        };
+
+        let thumb_px = self.settings.gallery.thumbnail_px;
+        let thumb_ratio = ((thumb_px.clamp(100, 360) - 100) as f32) / 260.0;
+        let slider_bounds = self.slider_bounds.clone();
+        let slider_bounds_paint = self.slider_bounds.clone();
+
+        let slider = h_flex()
+            .flex_shrink_0()
+            .gap(px(4.))
+            .items_center()
+            .child(
+                div()
+                    .id("thumb-size-slider")
+                    .relative()
+                    .w(px(64.))
+                    .h(px(22.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.slider_dragging = true;
+                            let b = slider_bounds.get();
+                            if f32::from(b.size.width) > 1.0 {
+                                let t = ((f32::from(ev.position.x - b.left()))
+                                    / f32::from(b.size.width))
+                                .clamp(0.0, 1.0);
+                                let next = (100.0 + t * 260.0).round() as u32;
+                                this.set_thumbnail_px(next, true, cx);
+                            }
+                        }),
+                    )
+                    .child(
+                        div().w_full().h(px(4.)).rounded_full().bg(p.hover).child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(thumb_ratio))
+                                .rounded_full()
+                                .bg(p.accent),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px((thumb_ratio * 52.0).clamp(0.0, 52.0)))
+                            .size(px(12.))
+                            .rounded_full()
+                            .bg(p.accent)
+                            .border(BORDER)
+                            .border_color(p.card_bg),
+                    )
+                    .child(
+                        canvas(move |b, _, _| slider_bounds_paint.set(b), |_, _, _, _| {})
+                            .absolute()
+                            .inset_0(),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .min_w(px(38.))
+                    .whitespace_nowrap()
+                    .child(format!("{thumb_px}px")),
+            );
+
+        let sort_bounds = self.sort_btn_bounds.clone();
+        let group_bounds = self.group_btn_bounds.clone();
+        let rating_bounds = self.rating_btn_bounds.clone();
+
+        let dropdown_btn =
+            |id: &'static str,
+             icon_name: IconName,
+             label: SharedString,
+             bounds_cell: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+             active: bool,
+             on_click: fn(&mut Self, &mut Context<Self>)| {
+                h_flex()
+                    .id(id)
+                    .relative()
+                    .flex_shrink_0()
+                    .role(Role::Button)
+                    .h(px(28.))
+                    .px(px(6.))
+                    .gap(px(3.))
+                    .rounded(radius::SMALL)
+                    .border(BORDER)
+                    .border_color(if active {
+                        p.selection_border
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .when(active, |d| d.bg(p.selection))
+                    .text_xs()
+                    .text_color(if active { p.accent } else { p.text })
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .active(|s| s.bg(p.pressed))
+                    .child(Icon::new(icon_name).size(icon::SM))
+                    .child(label)
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .size(icon::XS)
+                            .text_color(p.text_secondary),
+                    )
+                    .child(
+                        canvas(move |b, _, _| bounds_cell.set(b), |_, _, _, _| {})
+                            .absolute()
+                            .inset_0(),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+            };
+
+        let quick_toggle =
+            |id: &'static str,
+             label: &'static str,
+             icon_name: IconName,
+             on: bool,
+             on_click: fn(&mut Self, &mut Context<Self>)| {
+                toggles
+                    .button(
+                        id,
+                        label,
+                        on,
+                        true,
+                        Some(Icon::new(icon_name).size(icon::XS).into_any_element()),
+                        cx.listener(move |this, _, _, cx| on_click(this, cx)),
+                    )
+                    .flex_shrink_0()
+                    .h(px(28.))
+                    .px(px(6.))
+                    .gap(px(3.))
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .child(
+                        div()
+                            .text_color(if on { p.accent } else { p.text })
+                            .child(label),
+                    )
+            };
+
+        let sep = || {
+            div()
+                .flex_shrink_0()
+                .w(px(1.))
+                .h(px(20.))
+                .mx(px(1.))
+                .bg(p.divider)
+        };
+
+        h_flex()
+            .id("seiri-commandbar")
+            .min_h(px(44.))
+            .flex_shrink_0()
+            .px(px(8.))
+            .py(px(6.))
+            .gap(px(4.))
+            .flex_wrap()
+            .bg(p.commandbar_bg)
+            .border_b(BORDER)
+            .border_color(p.divider)
+            .child(
+                div().flex_1().min_w(px(136.)).max_w(px(220.)).child(
+                    Input::new(&self.search_input, input_context_menu)
+                        .filled(px(28.), p.hover)
+                        .prefix(
+                            Icon::new(IconName::Search)
+                                .size(icon::XS)
+                                .text_color(p.text_secondary),
+                        )
+                        .clear_button("Clear search"),
+                ),
+            )
+            .child(sep())
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap(px(2.))
+                    .child(layout_btn(
+                        "view-grid",
+                        "Grid view",
+                        IconName::Grid2x2,
+                        GalleryLayoutMode::Grid,
+                    ))
+                    .child(layout_btn(
+                        "view-river",
+                        "River view",
+                        IconName::Rows3,
+                        GalleryLayoutMode::River,
+                    ))
+                    .child(layout_btn(
+                        "view-masonry",
+                        "Masonry view",
+                        IconName::Columns3,
+                        GalleryLayoutMode::Masonry,
+                    )),
+            )
+            .child(slider)
+            .child(sep())
+            .child(dropdown_btn(
+                "cb-sort",
+                IconName::ArrowUpDown,
+                tab.sort_key.label().into(),
+                sort_bounds,
+                false,
+                Self::open_sort_menu,
+            ))
+            .child(dropdown_btn(
+                "cb-group",
+                IconName::Layers,
+                if tab.group_by == GroupMode::None {
+                    "Group".into()
+                } else {
+                    tab.group_by.label().into()
+                },
+                group_bounds,
+                tab.group_by != GroupMode::None,
+                Self::open_group_menu,
+            ))
+            .child(sep())
+            .child(quick_toggle(
+                "qf-fav",
+                "Favorites",
+                IconName::Heart,
+                tab.filters.favorites_only,
+                |this, cx| {
+                    this.current_tab_mut().filters.favorites_only =
+                        !this.current_tab().filters.favorites_only;
+                    this.reload_active_tab(cx);
+                },
+            ))
+            .child(quick_toggle(
+                "qf-videos",
+                "Videos",
+                IconName::Video,
+                tab.filters.videos_only,
+                |this, cx| {
+                    this.current_tab_mut().filters.videos_only =
+                        !this.current_tab().filters.videos_only;
+                    this.reload_active_tab(cx);
+                },
+            ))
+            .child(quick_toggle(
+                "qf-untagged",
+                "Untagged",
+                IconName::Tag,
+                tab.filters.untagged_only,
+                |this, cx| {
+                    this.current_tab_mut().filters.untagged_only =
+                        !this.current_tab().filters.untagged_only;
+                    this.reload_active_tab(cx);
+                },
+            ))
+            .child(dropdown_btn(
+                "qf-rating",
+                IconName::ShieldCheck,
+                tab.filters.rating.label().into(),
+                rating_bounds,
+                tab.filters.rating != RatingFilter::All,
+                Self::open_rating_menu,
+            ))
+            .child(div().flex_1())
+            .child(
+                toggles
+                    .button(
+                        "cb-preview-toggle",
+                        "Preview Pane",
+                        self.preview_open,
+                        true,
+                        Some(
+                            Icon::new(IconName::PanelRight)
+                                .size(icon::SM)
+                                .into_any_element(),
+                        ),
+                        cx.listener(|this, _, _, cx| {
+                            this.preview_open = !this.preview_open;
+                            cx.notify();
+                        }),
+                    )
+                    .flex_shrink_0()
+                    .h(px(28.))
+                    .w(px(32.))
+                    .tooltip(|_, cx| seiri_ui::tooltip::label("Toggle Preview Pane (Ctrl+P)", cx)),
+            )
+    }
+
+    fn render_gallery_body(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let tab = self.current_tab();
+        let body = if self.visible_items.is_empty() {
+            let has_roots = !self.settings.library.roots.is_empty();
+            v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(space::MD)
+                .p(px(32.))
+                .child(
+                    Icon::new(if has_roots {
+                        IconName::Image
+                    } else {
+                        IconName::FolderOpen
+                    })
+                    .size(px(40.))
+                    .text_color(p.text_tertiary),
+                )
+                .child(
+                    typography::TITLE.apply(div()).text_color(p.text).child(
+                        if has_roots {
+                            "No media matches the current filters"
+                        } else {
+                            "Add a library folder to begin"
+                        },
+                    ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(p.text_secondary)
+                        .child(if has_roots {
+                            "Try clearing search or quick filters, or rescan your library folders in Settings."
+                        } else {
+                            "Seiri indexes photos and videos incrementally into SQLite v6 without moving your files."
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .gap(space::SM)
+                        .child(
+                            h_flex()
+                                .id("empty-add-folder")
+                                .h(px(34.))
+                                .px(px(14.))
+                                .gap(px(8.))
+                                .rounded(radius::SMALL)
+                                .bg(p.accent)
+                                .text_color(p.accent_text)
+                                .text_sm()
+                                .cursor_pointer()
+                                .child(Icon::new(IconName::FolderPlus).size(icon::SM))
+                                .child("Add folder")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.add_folder_via_picker(cx);
+                                })),
+                        )
+                        .child(
+                            h_flex()
+                                .id("empty-open-settings")
+                                .h(px(34.))
+                                .px(px(14.))
+                                .gap(px(8.))
+                                .rounded(radius::SMALL)
+                                .bg(p.hover)
+                                .border(BORDER)
+                                .border_color(p.border)
+                                .text_color(p.text)
+                                .text_sm()
+                                .cursor_pointer()
+                                .child(Icon::new(IconName::Settings).size(icon::SM))
+                                .child("Open Settings")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.navigate_section(NavSection::Settings, window, cx);
+                                })),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            let mut stack = v_flex()
+                .id("gallery-list-scroll")
+                .flex_1()
+                .min_h_0()
+                .p(px(16.))
+                .gap(px(8.))
+                .overflow_y_scroll()
+                .track_scroll(&self.content_scroll);
+
+            for group in &self.snapshot.groups {
+                if !group.key.is_empty() {
+                    stack = stack.child(
+                        div()
+                            .pt(px(8.))
+                            .pb(px(2.))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.text_secondary)
+                            .child(format!("{} ({})", group.key, group.items.len())),
+                    );
+                }
+                for item in &group.items {
+                    let item_id = item.id;
+                    let selected = tab.selected_ids.contains(&item_id);
+                    let dims = match (item.width, item.height) {
+                        (Some(w), Some(h)) => format!("{w}×{h}"),
+                        _ => "—".to_string(),
+                    };
+                    let kind_icon = if item.kind == MediaKind::Video {
+                        IconName::FileVideoCamera
+                    } else {
+                        IconName::FileImage
+                    };
+                    let item_for_ctx = item.clone();
+                    let open_path_opt = abs_path_for(item, &self.snapshot.folder_roots);
+
+                    stack = stack.child(
+                        h_flex()
+                            .id(("media-row", item_id as u64))
+                            .h(px(40.))
+                            .px(px(12.))
+                            .gap(px(10.))
+                            .rounded(radius::SMALL)
+                            .border(BORDER)
+                            .border_color(if selected {
+                                p.selection_border
+                            } else {
+                                p.border
+                            })
+                            .bg(if selected { p.selection } else { p.tile_bg })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(if selected { p.selection } else { p.tile_hover }))
+                            .child(Icon::new(kind_icon).size(icon::MD).text_color(p.accent))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(p.text)
+                                    .child(item.file_name.clone()),
+                            )
+                            .child(div().text_xs().text_color(p.text_tertiary).child(dims))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .w(px(64.))
+                                    .child(format_bytes(item.byte_size)),
+                            )
+                            .when(item.is_favorite, |d| {
+                                d.child(
+                                    Icon::new(IconName::Heart)
+                                        .size(icon::XS)
+                                        .text_color(p.danger),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_secondary)
+                                    .child(format!("{} tags", item.tag_count)),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    this.select_item(
+                                        item_id,
+                                        ev.modifiers.control,
+                                        ev.modifiers.shift,
+                                        cx,
+                                    );
+                                    if ev.click_count == 2
+                                        && let Some(path) = open_path_opt.clone()
+                                    {
+                                        this.run_open_path(path, cx);
+                                    }
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_item_context_menu(&item_for_ctx, ev.position, cx);
+                                }),
+                            ),
+                    );
+                }
+            }
+
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(stack)
+                .child(Scrollbar::vertical(
+                    "gallery-bar",
+                    &self.content_scroll,
+                    ScrollbarMode::Hover,
+                ))
+                .into_any_element()
+        };
+
+        if self.preview_open {
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .items_stretch()
+                .child(div().flex_1().min_w_0().flex().flex_col().child(body))
+                .child(self.render_preview_pane(p, cx))
+                .into_any_element()
+        } else {
+            body
+        }
+    }
+
+    fn render_preview_pane(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.primary_selected_item().cloned();
+        let content = match selected {
+            None => v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .p(px(20.))
+                .gap(px(8.))
+                .child(
+                    Icon::new(IconName::PanelRight)
+                        .size(px(28.))
+                        .text_color(p.text_tertiary),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(p.text_secondary)
+                        .child("Select a media item to inspect metadata"),
+                )
+                .into_any_element(),
+            Some(item) => {
+                let abs = abs_path_for(&item, &self.snapshot.folder_roots);
+                let sidecar_tags = self
+                    .preview_sidecar
+                    .as_ref()
+                    .filter(|(id, _, _)| *id == item.id)
+                    .map(|(_, _, tags)| tags.clone())
+                    .unwrap_or_default();
+                let item_id = item.id;
+                let fav = item.is_favorite;
+
+                v_flex()
+                    .id("preview-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .p(px(14.))
+                    .gap(px(10.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.preview_scroll)
+                    .child(
+                        div()
+                            .p(px(12.))
+                            .rounded(radius::MEDIUM)
+                            .bg(p.tile_bg)
+                            .border(BORDER)
+                            .border_color(p.border)
+                            .child(
+                                v_flex()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child(item.file_name.clone()),
+                                    )
+                                    .child(div().text_xs().text_color(p.text_secondary).child(
+                                        format!(
+                                            "{} · {} · {}",
+                                            item.kind.as_str(),
+                                            match (item.width, item.height) {
+                                                (Some(w), Some(h)) => format!("{w}×{h}"),
+                                                _ => "unknown dims".to_string(),
+                                            },
+                                            format_bytes(item.byte_size)
+                                        ),
+                                    ))
+                                    .when_some(abs.clone(), |d, path| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_tertiary)
+                                                .child(path.display().to_string()),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .flex_wrap()
+                            .when_some(abs.clone(), |d, path| {
+                                let p1 = path.clone();
+                                let p2 = path.clone();
+                                d.child(preview_action_btn(
+                                    "pv-open",
+                                    "Open",
+                                    IconName::ExternalLink,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.run_open_path(p1.clone(), cx);
+                                    }),
+                                ))
+                                .child(preview_action_btn(
+                                    "pv-reveal",
+                                    "Reveal",
+                                    IconName::FolderOpen,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.run_reveal_path(p2.clone(), cx);
+                                    }),
+                                ))
+                                .child(preview_action_btn(
+                                    "pv-copy",
+                                    "Copy",
+                                    IconName::Copy,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.run_copy_paths(vec![path.clone()], cx);
+                                    }),
+                                ))
+                            })
+                            .child(preview_action_btn(
+                                "pv-fav",
+                                if fav { "Unfavorite" } else { "Favorite" },
+                                IconName::Heart,
+                                p,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.toggle_favorite(item_id, !fav, cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        v_flex()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(p.text_secondary)
+                                    .child(format!("Sidecar .txt tags ({})", sidecar_tags.len())),
+                            )
+                            .child(if sidecar_tags.is_empty() {
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .child("No .txt sidecar tags beside this file.")
+                            } else {
+                                div().flex().flex_wrap().gap(px(4.)).children(
+                                    sidecar_tags.into_iter().take(24).map(|tag| {
+                                        div()
+                                            .px(px(7.))
+                                            .py(px(2.))
+                                            .rounded(radius::SMALL)
+                                            .bg(p.selection)
+                                            .border(BORDER)
+                                            .border_color(p.selection_border)
+                                            .text_xs()
+                                            .text_color(p.text)
+                                            .child(tag.name)
+                                    }),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        v_flex()
+            .w(px(300.))
+            .flex_shrink_0()
+            .h_full()
+            .bg(p.sidebar_bg)
+            .border_l(BORDER)
+            .border_color(p.divider)
+            .child(
+                h_flex()
+                    .h(px(36.))
+                    .px(px(14.))
+                    .justify_between()
+                    .border_b(BORDER)
+                    .border_color(p.divider)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.text_secondary)
+                            .child("INSPECTOR"),
+                    )
+                    .child(
+                        h_flex()
+                            .id("pv-close")
+                            .size(px(22.))
+                            .justify_center()
+                            .rounded(radius::SMALL)
+                            .text_color(p.text_tertiary)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover).text_color(p.text))
+                            .child(Icon::new(IconName::X).size(icon::XS))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.preview_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(content)
+                    .child(Scrollbar::vertical(
+                        "preview-bar",
+                        &self.preview_scroll,
+                        ScrollbarMode::Hover,
+                    )),
+            )
+    }
+
+    fn render_placeholder_page(
+        &self,
+        title: &str,
+        detail: &str,
+        icon_name: IconName,
+        p: &Palette,
+    ) -> AnyElement {
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap(space::MD)
+            .p(px(32.))
+            .child(Icon::new(icon_name).size(px(40.)).text_color(p.accent))
+            .child(
+                typography::TITLE
+                    .apply(div())
+                    .text_color(p.text)
+                    .child(title.to_string()),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(p.text_secondary)
+                    .child(detail.to_string()),
+            )
+            .into_any_element()
+    }
+
+    fn render_statusbar(&self, p: &Palette) -> impl IntoElement {
+        let tab = self.current_tab();
+        let selected_count = tab.selected_ids.len();
+        let layout_label = match tab.layout {
+            GalleryLayoutMode::Grid => "Grid",
+            GalleryLayoutMode::River => "River",
+            GalleryLayoutMode::Masonry => "Masonry",
+        };
+        let backdrop = BackdropMode::parse(&self.settings.appearance.backdrop);
+        let active_watch = self.watchers.active_count();
+        let watcher_text = if self.scanning {
+            "Scanning…".to_string()
+        } else if active_watch > 0 {
+            format!("Watching {active_watch} folder(s)")
+        } else {
+            "Idle".to_string()
+        };
+
+        h_flex()
+            .id("seiri-statusbar")
+            .h(px(32.))
+            .flex_shrink_0()
+            .px(px(12.))
+            .justify_between()
+            .bg(p.bar_bg)
+            .border_t(BORDER)
+            .border_color(p.divider)
+            .text_xs()
+            .text_color(p.text_secondary)
+            .child(
+                h_flex()
+                    .gap(px(12.))
+                    .child(format!("{} items", self.snapshot.total_matching))
+                    .when(selected_count > 0, |d| {
+                        d.child(
+                            div()
+                                .text_color(p.text)
+                                .child(format!("{selected_count} selected")),
+                        )
+                    })
+                    .child(watcher_text)
+                    .when_some(self.status_notice.clone(), |d, msg| {
+                        d.child(div().text_color(p.accent).child(msg))
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap(px(12.))
+                    .child(format!(
+                        "{layout_label} · {}px",
+                        self.settings.gallery.thumbnail_px
+                    ))
+                    .child(format!(
+                        "{} · {}",
+                        self.settings.appearance.theme,
+                        backdrop.display_name()
+                    ))
+                    .child(format!("v{}", seiri_core::VERSION)),
+            )
+    }
+
+    fn render_delete_confirm(
+        &self,
+        confirm: &ConfirmPermanentDelete,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let count = confirm.items.len();
+        let items = confirm.items.clone();
+        let first_name = items
+            .first()
+            .and_then(|(_, path)| path.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "selected file".to_string());
+        let body = if count == 1 {
+            format!(
+                "Permanently delete \"{first_name}\"? This bypasses the Recycle Bin and cannot be undone."
+            )
+        } else {
+            format!(
+                "Permanently delete {count} files? This bypasses the Recycle Bin and cannot be undone."
+            )
+        };
+
+        div()
+            .id("perm-delete-veil")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(hsla(0., 0., 0., 0.45))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                v_flex()
+                    .w(px(440.))
+                    .p(px(20.))
+                    .gap(px(14.))
+                    .rounded(radius::LARGE)
+                    .bg(p.card_bg)
+                    .border(BORDER)
+                    .border_color(p.border)
+                    .shadow_lg()
+                    .child(
+                        h_flex()
+                            .gap(px(10.))
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .size(icon::LG)
+                                    .text_color(p.danger),
+                            )
+                            .child(
+                                typography::TITLE
+                                    .apply(div())
+                                    .text_color(p.text)
+                                    .child("Delete Permanently?"),
+                            ),
+                    )
+                    .child(div().text_sm().text_color(p.text_secondary).child(body))
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                h_flex()
+                                    .id("confirm-del-cancel")
+                                    .h(px(32.))
+                                    .px(px(14.))
+                                    .rounded(radius::SMALL)
+                                    .bg(p.hover)
+                                    .border(BORDER)
+                                    .border_color(p.border)
+                                    .text_sm()
+                                    .text_color(p.text)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.pressed))
+                                    .child("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_delete = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("confirm-del-ok")
+                                    .h(px(32.))
+                                    .px(px(14.))
+                                    .rounded(radius::SMALL)
+                                    .bg(p.danger)
+                                    .text_sm()
+                                    .text_color(gpui::white())
+                                    .cursor_pointer()
+                                    .child("Delete Permanently")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.confirm_delete = None;
+                                        this.run_delete(
+                                            items.clone(),
+                                            DeleteMode::Permanent,
+                                            Some(ConfirmedPermanent::after_explicit_confirm()),
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+fn folder_display_name(folder: &FolderRecord) -> String {
+    folder
+        .label
+        .clone()
+        .or_else(|| {
+            std::path::Path::new(&folder.root_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| folder.root_path.clone())
+}
+
+fn preview_action_btn(
+    id: &'static str,
+    label: &'static str,
+    icon_name: IconName,
+    p: &Palette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    h_flex()
+        .id(id)
+        .h(px(28.))
+        .px(px(10.))
+        .gap(px(5.))
+        .rounded(radius::SMALL)
+        .bg(p.hover)
+        .border(BORDER)
+        .border_color(p.border)
+        .text_xs()
+        .text_color(p.text)
+        .cursor_pointer()
+        .hover(|s| s.bg(p.pressed))
+        .child(Icon::new(icon_name).size(icon::XS).text_color(p.accent))
+        .child(label)
+        .on_click(on_click)
+}
+
+impl Render for SeiriShell {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = *cx.global::<Palette>();
+        let viewport_cell = self.viewport.clone();
+        let section = self.current_tab().section.clone();
+
+        let main_content = match section {
+            NavSection::Settings => settings_view::render_settings(self, &p, cx),
+            NavSection::Tags => self.render_placeholder_page(
+                "Tags Explorer",
+                &format!(
+                    "{} unique tags indexed in SQLite v6. Full virtualized tag directory arrives in M4-T05.",
+                    self.snapshot.counts.tag_count
+                ),
+                IconName::Tag,
+                &p,
+            ),
+            NavSection::TaggingQueue => self.render_placeholder_page(
+                "AI Tagging Queue",
+                &format!(
+                    "{} untagged items waiting. Isolated ONNX + DirectML tagging worker arrives in M6.",
+                    self.snapshot.counts.untagged
+                ),
+                IconName::Sparkles,
+                &p,
+            ),
+            _ => self.render_gallery_body(&p, cx),
+        };
+
+        let show_commandbar = section.is_gallery();
+
+        v_flex()
+            .id("seiri-shell")
+            .size_full()
+            .relative()
+            .key_context("SeiriShell")
+            .track_focus(&self.focus)
+            .bg(p.window_bg)
+            .text_color(p.text)
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| {
+                this.open_new_tab(NavSection::AllMedia, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                let idx = this.active_tab;
+                this.close_tab(idx, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| {
+                if !this.tabs.is_empty() {
+                    let next = (this.active_tab + 1) % this.tabs.len();
+                    this.select_tab(next, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
+                if !this.tabs.is_empty() {
+                    let prev = (this.active_tab + this.tabs.len() - 1) % this.tabs.len();
+                    this.select_tab(prev, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.sidebar_collapsed = !this.sidebar_collapsed;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &TogglePreview, _, cx| {
+                this.preview_open = !this.preview_open;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.search_input
+                    .update(cx, |state, cx| state.focus(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.navigate_section(NavSection::Settings, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RescanLibrary, _, cx| {
+                this.trigger_rescan(None, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RecycleSelected, _, cx| {
+                let items = this.selected_items_with_paths();
+                if !items.is_empty() {
+                    this.run_delete(items, DeleteMode::Recycle, None, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PermanentDeleteSelected, _, cx| {
+                let items = this.selected_items_with_paths();
+                if !items.is_empty() {
+                    this.confirm_delete = Some(ConfirmPermanentDelete { items });
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DismissOverlay, _, cx| {
+                this.open_menu = None;
+                this.confirm_delete = None;
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                if this.slider_dragging {
+                    let b = this.slider_bounds.get();
+                    if f32::from(b.size.width) > 1.0 {
+                        let t = ((f32::from(ev.position.x - b.left())) / f32::from(b.size.width))
+                            .clamp(0.0, 1.0);
+                        let next = (100.0 + t * 260.0).round() as u32;
+                        this.set_thumbnail_px(next, false, cx);
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.slider_dragging {
+                        this.slider_dragging = false;
+                        this.persist_settings();
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(self.render_titlebar(&p, cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_stretch()
+                    .child(self.render_sidebar(&p, cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .bg(p.content_bg)
+                            .when(show_commandbar, |d| d.child(self.render_commandbar(&p, cx)))
+                            .child(main_content),
+                    ),
+            )
+            .child(self.render_statusbar(&p))
+            .child(
+                canvas(move |b, _, _| viewport_cell.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0(),
+            )
+            .when_some(self.open_menu.as_ref(), |d, menu| {
+                let entity = cx.entity().downgrade();
+                let vp = self.viewport.get();
+                d.child(render_menu_overlay(menu, vp, &p, move |_, cx| {
+                    let _ = entity.update(cx, |shell, cx| {
+                        shell.open_menu = None;
+                        cx.notify();
+                    });
+                }))
+            })
+            .when_some(self.confirm_delete.as_ref(), |d, confirm| {
+                d.child(self.render_delete_confirm(confirm, &p, cx))
+            })
+    }
+}

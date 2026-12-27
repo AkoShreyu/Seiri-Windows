@@ -16,6 +16,25 @@ pub struct ScoredTag {
     pub model_id: Option<String>,
 }
 
+/// A library root stored in `folders` alongside its present item count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderRecord {
+    pub id: i64,
+    pub root_path: String,
+    pub label: Option<String>,
+    pub item_count: usize,
+}
+
+/// Summary counts for the sidebar and status bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LibraryCounts {
+    pub total: usize,
+    pub favorites: usize,
+    pub videos: usize,
+    pub untagged: usize,
+    pub tag_count: usize,
+}
+
 /// Filesystem identity of one media row, used by incremental scans.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaStamp {
@@ -422,6 +441,87 @@ impl LibraryDb {
             )
             .optional()?;
         Ok(row.map(|bytes| bytes_to_f32s(&bytes)))
+    }
+
+    /// All configured library roots ordered by path, with non-missing item counts.
+    pub fn list_folders(&self) -> Result<Vec<FolderRecord>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.id, f.root_path, f.label,
+                    (SELECT COUNT(*) FROM media m WHERE m.folder_id = f.id AND m.is_missing = 0)
+             FROM folders f
+             ORDER BY f.root_path",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(FolderRecord {
+                id: row.get(0)?,
+                root_path: row.get(1)?,
+                label: row.get(2)?,
+                item_count: usize::try_from(row.get::<_, i64>(3)?.max(0)).unwrap_or(0),
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    /// Remove a library folder and all media rows owned by it.
+    pub fn remove_folder(&self, root_path: &str) -> Result<bool, DbError> {
+        self.in_transaction(|db| {
+            let folder_id: Option<i64> = db
+                .conn
+                .query_row(
+                    "SELECT id FROM folders WHERE root_path = ?1",
+                    [root_path],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(folder_id) = folder_id else {
+                return Ok(false);
+            };
+            db.conn
+                .execute("DELETE FROM media WHERE folder_id = ?1", [folder_id])?;
+            db.conn
+                .execute("DELETE FROM folders WHERE id = ?1", [folder_id])?;
+            Ok(true)
+        })
+    }
+
+    /// Remove a single media row after its file was deleted or recycled.
+    pub fn delete_media(&self, id: i64) -> Result<(), DbError> {
+        self.conn.execute("DELETE FROM media WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Aggregate item and tag counts for the shell sidebar and status bar.
+    pub fn library_counts(&self) -> Result<LibraryCounts, DbError> {
+        let (total, favorites, videos, untagged) = self.conn.query_row(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN is_favorite != 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN kind = 'video' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tag_count = 0 THEN 1 ELSE 0 END), 0)
+             FROM media WHERE is_missing = 0",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
+        )?;
+        let tag_count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM tags WHERE use_count > 0", [], |row| {
+                    row.get(0)
+                })?;
+        let as_usize = |n: i64| usize::try_from(n.max(0)).unwrap_or(0);
+        Ok(LibraryCounts {
+            total: as_usize(total),
+            favorites: as_usize(favorites),
+            videos: as_usize(videos),
+            untagged: as_usize(untagged),
+            tag_count: as_usize(tag_count),
+        })
     }
 }
 

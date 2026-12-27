@@ -1,5 +1,7 @@
-//! Startup logging for Seiri. The rolling file lives under `%LOCALAPPDATA%\Seiri\logs`
-//! on Windows and under `$XDG_STATE_HOME/seiri/logs` (or `~/.local/state/seiri/logs`) elsewhere.
+//! Startup logging, settings persistence, library controller, and workspace state for Seiri.
+
+pub mod library;
+pub mod state;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,6 +13,99 @@ use tracing_subscriber::prelude::*;
 /// Keeps the non-blocking log writer alive until process shutdown.
 pub struct LogGuard {
     _worker: WorkerGuard,
+}
+
+/// Directory that holds `settings.toml`, `library.db`, and `themes/`.
+#[must_use]
+pub fn data_directory() -> PathBuf {
+    data_directory_from(
+        std::env::var_os("SEIRI_DATA_DIR").as_deref(),
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+#[must_use]
+pub fn data_directory_from(
+    override_dir: Option<&std::ffi::OsStr>,
+    local_app_data: Option<&std::ffi::OsStr>,
+    xdg_data: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    if let Some(dir) = override_dir {
+        return PathBuf::from(dir);
+    }
+    let local_app_data = if cfg!(windows) { local_app_data } else { None };
+    if let Some(local) = local_app_data {
+        return PathBuf::from(local).join("Seiri");
+    }
+    if let Some(data) = xdg_data {
+        return PathBuf::from(data).join("seiri");
+    }
+    if let Some(home) = home {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("seiri");
+    }
+    std::env::temp_dir().join("seiri")
+}
+
+#[must_use]
+pub fn settings_path() -> PathBuf {
+    data_directory().join("settings.toml")
+}
+
+#[must_use]
+pub fn database_path() -> PathBuf {
+    data_directory().join("library.db")
+}
+
+/// Load `settings.toml` from [`data_directory`], falling back to defaults when missing
+/// or unreadable (logging a warning on parse/read errors).
+#[must_use]
+pub fn load_settings() -> seiri_core::Settings {
+    load_settings_at(&settings_path())
+}
+
+#[must_use]
+pub fn load_settings_at(path: &Path) -> seiri_core::Settings {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match seiri_core::Settings::from_toml(&text) {
+            Ok(settings) => settings,
+            Err(err) => {
+                tracing::warn!(path = %path.display(), error = %err, "failed to parse settings.toml; using defaults");
+                seiri_core::Settings::default()
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => seiri_core::Settings::default(),
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "failed to read settings.toml; using defaults");
+            seiri_core::Settings::default()
+        }
+    }
+}
+
+/// Persist `settings` atomically to [`settings_path`].
+///
+/// # Errors
+///
+/// Returns an error if TOML serialization or writing fails.
+pub fn save_settings(settings: &seiri_core::Settings) -> Result<(), String> {
+    save_settings_at(&settings_path(), settings)
+}
+
+pub fn save_settings_at(path: &Path, settings: &seiri_core::Settings) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| format!("create config dir: {err}"))?;
+    }
+    let toml_text = settings.to_toml().map_err(|err| err.to_string())?;
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, toml_text.as_bytes())
+        .map_err(|err| format!("write settings tmp: {err}"))?;
+    std::fs::rename(&tmp, path).map_err(|err| format!("replace settings.toml: {err}"))?;
+    Ok(())
 }
 
 /// Directory that receives `seiri.YYYY-MM-DD.log` and `crash.log`.
@@ -263,5 +358,24 @@ mod tests {
         assert_eq!(text.len(), 20);
         assert!(text.ends_with('Z'));
         assert_eq!(&text[10..11], "T");
+    }
+
+    #[test]
+    fn settings_round_trip_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "seiri-settings-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("settings.toml");
+        let mut settings = seiri_core::Settings::default();
+        settings.appearance.theme = "nord".to_string();
+        settings.cache.disk_limit_mb = 1024;
+        save_settings_at(&path, &settings).unwrap();
+        let loaded = load_settings_at(&path);
+        assert_eq!(loaded, settings);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -5,7 +5,7 @@ mod crud;
 mod schema;
 mod search;
 
-pub use crud::{MediaStamp, ScoredTag, TagLink};
+pub use crud::{FolderRecord, LibraryCounts, MediaStamp, ScoredTag, TagLink};
 pub use schema::MigrationKind;
 pub use search::{SimilarHit, TagHit};
 

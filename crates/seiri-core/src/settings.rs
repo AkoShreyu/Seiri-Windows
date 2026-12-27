@@ -98,6 +98,9 @@ pub struct AppearanceSettings {
     pub theme: String,
     /// `mica-alt` matches the M0 window backdrop.
     pub backdrop: String,
+    /// Optional `#RRGGBB` accent override instead of Windows' accent color.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent_override: Option<String>,
 }
 
 impl Default for AppearanceSettings {
@@ -105,6 +108,25 @@ impl Default for AppearanceSettings {
         Self {
             theme: "dark".to_string(),
             backdrop: "mica-alt".to_string(),
+            accent_override: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CacheSettings {
+    /// Disk thumbnail cache limit in MiB (matches `ThumbDisk::DEFAULT_LIMIT_BYTES`).
+    pub disk_limit_mb: u64,
+    /// In-memory GPU texture LRU limit in MiB.
+    pub memory_limit_mb: u64,
+}
+
+impl Default for CacheSettings {
+    fn default() -> Self {
+        Self {
+            disk_limit_mb: 512,
+            memory_limit_mb: 128,
         }
     }
 }
@@ -116,6 +138,7 @@ pub struct Settings {
     pub library: LibrarySettings,
     pub appearance: AppearanceSettings,
     pub gallery: GallerySettings,
+    pub cache: CacheSettings,
     pub updates: UpdateSettings,
 }
 

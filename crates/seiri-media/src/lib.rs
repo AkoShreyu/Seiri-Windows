@@ -36,7 +36,8 @@ pub use ops::{
 };
 pub use probe::{Probe, probe_file};
 pub use scan::{
-    LibraryChange, ScanReport, ScanRoot, ScannedFolder, is_unchanged, scan_roots, sync_paths,
+    LibraryChange, ScanReport, ScanRoot, ScannedFolder, is_unchanged, resolve_media_path,
+    scan_roots, sync_paths,
 };
 pub use sidecar::{
     SidecarTag, format_sidecar, parse_sidecar, read_sidecar, sidecar_path_for, sidecar_rel_for,
