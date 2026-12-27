@@ -4,12 +4,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use seiri_core::{MediaKind, MediaUpsert};
-use seiri_db::{LibraryDb, MediaStamp};
+use seiri_core::{MediaKind, MediaUpsert, Rating, TagCategory, TagSource};
+use seiri_db::{LibraryDb, MediaStamp, ScoredTag};
 
+use crate::classify::extension_of;
 use crate::error::MediaError;
 use crate::probe::probe_file;
-use crate::sidecar::{sidecar_path_for, sidecar_rel_for};
+use crate::sidecar::{read_sidecar, sidecar_path_for, sidecar_rel_for};
 use crate::timefmt::format_system_time;
 use crate::walk::{WalkedFile, normalize_lexical, relative_unix, walk_under};
 
@@ -155,7 +156,22 @@ fn apply_walk(
         if let Some(stamp) = by_path.get(rel.as_str())
             && is_unchanged(stamp, file)
         {
-            report.skipped += 1;
+            match sync_media_sidecar(
+                db,
+                root,
+                &file.absolute,
+                stamp.id,
+                stamp.sidecar_rel.as_deref(),
+                stamp.sidecar_mtime.as_deref(),
+                stamp.has_sidecar_tags,
+            ) {
+                Ok(true) => report.updated += 1,
+                Ok(false) => report.skipped += 1,
+                Err(err) => {
+                    report.skipped += 1;
+                    report.errors.push(format!("{}: {err}", file.relative_unix));
+                }
+            }
             continue;
         }
         match ingest_file(
@@ -192,14 +208,24 @@ fn ingest_file(
 ) -> Result<Ingest, MediaError> {
     let probe = probe_file(&file.absolute, file.kind)?;
     let (sidecar_rel, sidecar_mtime) = sidecar_facts(root, &file.absolute);
+    let sidecar_present = sidecar_rel.is_some();
     let item = media_upsert(folder_id, file, rel, &probe, sidecar_rel, sidecar_mtime);
     if existing.is_none()
         && let Some(old) = take_missing_by_hash(missing_by_hash, &probe.content_hash, rel)
     {
         db.rebind_media(old.id, &item)?;
         db.set_color_bucket(old.id, probe.color_bucket.as_deref())?;
+        apply_sidecar_after_upsert(
+            db,
+            &file.absolute,
+            old.id,
+            sidecar_present,
+            old.sidecar_rel.is_some() || old.has_sidecar_tags,
+        )?;
         return Ok(Ingest::Updated);
     }
+    let prev_had_sidecar =
+        existing.is_some_and(|old| old.sidecar_rel.is_some() || old.has_sidecar_tags);
     let id = if let Some(old) = existing {
         db.rebind_media(old.id, &item)?;
         old.id
@@ -207,6 +233,7 @@ fn ingest_file(
         db.upsert_media(&item)?
     };
     db.set_color_bucket(id, probe.color_bucket.as_deref())?;
+    apply_sidecar_after_upsert(db, &file.absolute, id, sidecar_present, prev_had_sidecar)?;
     Ok(if existing.is_some() {
         Ingest::Updated
     } else {
@@ -284,12 +311,17 @@ pub fn sync_paths(
     };
     let mut ingest = Vec::new();
     let mut gone = Vec::new();
+    let mut sidecars = Vec::new();
     for path in paths {
         let path = normalize_lexical(path);
         if path.is_dir() {
             match walk_under(&root, &path) {
                 Ok(walked) => ingest.extend(walked.files),
                 Err(err) => gone.push(path_rel(&root, &path).unwrap_or_else(|| err.to_string())),
+            }
+        } else if is_sidecar_txt(&path) {
+            if !sidecars.iter().any(|seen| seen == &path) {
+                sidecars.push(path);
             }
         } else if path.is_file() {
             if let Some(file) = crate::walk::file_record(
@@ -315,6 +347,9 @@ pub fn sync_paths(
     for rel in gone {
         changes.extend(mark_gone(db, &root, folder_id, &rel)?);
     }
+    for sidecar_path in sidecars {
+        sync_sidecar_path(db, &root, folder_id, &sidecar_path, &mut changes)?;
+    }
     Ok(changes)
 }
 
@@ -328,6 +363,7 @@ fn sync_one(
     if let Some(row) = &existing
         && row.folder_id == Some(folder_id)
     {
+        let has_sidecar_tags = db.media_has_sidecar_tags(row.id)?;
         let stamp = MediaStamp {
             id: row.id,
             rel_path: row.rel_path.clone(),
@@ -338,11 +374,29 @@ fn sync_one(
             height: row.height,
             duration_ms: row.duration_ms,
             is_missing: row.is_missing,
+            sidecar_rel: row.sidecar_rel.clone(),
+            sidecar_mtime: row.sidecar_mtime.clone(),
+            has_sidecar_tags,
         };
         if is_unchanged(&stamp, file) {
+            let sidecar_changed = sync_media_sidecar(
+                db,
+                root,
+                &file.absolute,
+                row.id,
+                row.sidecar_rel.as_deref(),
+                row.sidecar_mtime.as_deref(),
+                has_sidecar_tags,
+            )?;
             if row.is_missing {
                 db.set_missing(row.id, false)?;
                 return Ok(Some(LibraryChange::Upserted {
+                    id: row.id,
+                    rel_path: row.rel_path.clone(),
+                }));
+            }
+            if sidecar_changed {
+                return Ok(Some(LibraryChange::Modified {
                     id: row.id,
                     rel_path: row.rel_path.clone(),
                 }));
@@ -352,6 +406,7 @@ fn sync_one(
     }
     let probe = probe_file(&file.absolute, file.kind)?;
     let (sidecar_rel, sidecar_mtime) = sidecar_facts(root, &file.absolute);
+    let sidecar_present = sidecar_rel.is_some();
     let same_folder = existing
         .as_ref()
         .is_some_and(|row| row.folder_id == Some(folder_id));
@@ -370,12 +425,24 @@ fn sync_one(
         );
         db.rebind_media(old.id, &item)?;
         db.set_color_bucket(old.id, probe.color_bucket.as_deref())?;
+        apply_sidecar_after_upsert(
+            db,
+            &file.absolute,
+            old.id,
+            sidecar_present,
+            old.sidecar_rel.is_some() || old.has_sidecar_tags,
+        )?;
         return Ok(Some(LibraryChange::Renamed {
             id: old.id,
             from,
             to: file.relative_unix.clone(),
         }));
     }
+    let prev_had_sidecar = if let Some(row) = existing.as_ref() {
+        row.sidecar_rel.is_some() || db.media_has_sidecar_tags(row.id)?
+    } else {
+        false
+    };
     let item = media_upsert(
         folder_id,
         file,
@@ -386,6 +453,7 @@ fn sync_one(
     );
     let id = db.upsert_media(&item)?;
     db.set_color_bucket(id, probe.color_bucket.as_deref())?;
+    apply_sidecar_after_upsert(db, &file.absolute, id, sidecar_present, prev_had_sidecar)?;
     let change = if same_folder {
         LibraryChange::Modified {
             id,
@@ -501,17 +569,169 @@ fn media_upsert(
 
 fn sidecar_facts(root: &Path, media: &Path) -> (Option<String>, Option<String>) {
     let sidecar = sidecar_path_for(media);
-    if !sidecar.is_file() {
+    let Ok(meta) = std::fs::metadata(&sidecar) else {
+        return (None, None);
+    };
+    if !meta.is_file() {
         return (None, None);
     }
     let rel = relative_unix(root, &sidecar)
         .unwrap_or_else(|| sidecar_rel_for(&media.display().to_string()));
-    let mtime = sidecar
-        .metadata()
-        .ok()
-        .and_then(|meta| meta.modified().ok())
-        .map(format_system_time);
+    let mtime = meta.modified().ok().map(format_system_time);
     (Some(rel), mtime)
+}
+
+fn import_sidecar_for_media(
+    db: &LibraryDb,
+    media_id: i64,
+    sidecar_path: &Path,
+) -> Result<(), MediaError> {
+    let parsed = read_sidecar(sidecar_path)?;
+    let mut rating: Option<Rating> = None;
+    let mut scored = Vec::with_capacity(parsed.len());
+    for tag in parsed {
+        if tag.category == TagCategory::Rating {
+            if let Some(parsed_rating) = Rating::parse(&tag.name) {
+                rating = Some(parsed_rating);
+            }
+            continue;
+        }
+        scored.push(ScoredTag {
+            name: tag.name,
+            category: tag.category,
+            confidence: Some(1.0),
+            model_id: None,
+        });
+    }
+    db.replace_tags(media_id, TagSource::Sidecar, None, &scored)?;
+    if let Some(rating) = rating {
+        db.set_rating(media_id, Some(rating.as_str()))?;
+    }
+    Ok(())
+}
+
+fn apply_sidecar_after_upsert(
+    db: &LibraryDb,
+    media_abs: &Path,
+    media_id: i64,
+    sidecar_present: bool,
+    prev_had_sidecar: bool,
+) -> Result<(), MediaError> {
+    if sidecar_present {
+        import_sidecar_for_media(db, media_id, &sidecar_path_for(media_abs))?;
+    } else if prev_had_sidecar {
+        db.replace_tags(media_id, TagSource::Sidecar, None, &[])?;
+    }
+    Ok(())
+}
+
+fn sync_media_sidecar(
+    db: &LibraryDb,
+    root: &Path,
+    media_abs: &Path,
+    media_id: i64,
+    prev_rel: Option<&str>,
+    prev_mtime: Option<&str>,
+    prev_has_tags: bool,
+) -> Result<bool, MediaError> {
+    let (sidecar_rel, sidecar_mtime) = sidecar_facts(root, media_abs);
+    if let Some(rel) = sidecar_rel {
+        let needs_import = prev_rel != Some(rel.as_str())
+            || prev_mtime != sidecar_mtime.as_deref()
+            || !prev_has_tags;
+        if !needs_import {
+            return Ok(false);
+        }
+        import_sidecar_for_media(db, media_id, &sidecar_path_for(media_abs))?;
+        db.set_sidecar_meta(media_id, Some(&rel), sidecar_mtime.as_deref())?;
+        return Ok(true);
+    }
+    let needs_clear = prev_rel.is_some() || prev_mtime.is_some() || prev_has_tags;
+    if !needs_clear {
+        return Ok(false);
+    }
+    db.replace_tags(media_id, TagSource::Sidecar, None, &[])?;
+    db.set_sidecar_meta(media_id, None, None)?;
+    Ok(true)
+}
+
+fn is_sidecar_txt(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| extension_of(&name.to_string_lossy()) == "txt")
+}
+
+fn sync_sidecar_path(
+    db: &LibraryDb,
+    root: &Path,
+    folder_id: i64,
+    sidecar_path: &Path,
+    changes: &mut Vec<LibraryChange>,
+) -> Result<(), MediaError> {
+    let norm_txt = sidecar_path.with_extension("txt");
+    let Some(sidecar_rel) = path_rel(root, &norm_txt) else {
+        return Ok(());
+    };
+    let stem_rel = sidecar_rel.strip_suffix(".txt").unwrap_or(&sidecar_rel);
+    let root_name = root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "root".to_string());
+    let tag = &blake3::hash(root.to_string_lossy().as_bytes())
+        .to_hex()
+        .to_string()[..8];
+    let prefixes = [
+        stem_rel.to_string(),
+        format!("{root_name}/{stem_rel}"),
+        format!("{root_name}-{tag}/{stem_rel}"),
+    ];
+    for stamp in db.media_stamps_for_sidecar(folder_id, &sidecar_rel, &prefixes)? {
+        if stamp.is_missing {
+            continue;
+        }
+        let media_abs = resolve_media_path(root, &stamp.rel_path);
+        if !media_abs.is_file() || !paths_match(&sidecar_path_for(&media_abs), &norm_txt) {
+            continue;
+        }
+        if sync_media_sidecar(
+            db,
+            root,
+            &media_abs,
+            stamp.id,
+            stamp.sidecar_rel.as_deref(),
+            stamp.sidecar_mtime.as_deref(),
+            stamp.has_sidecar_tags,
+        )? && !changes
+            .iter()
+            .any(|change| change_media_id(change) == stamp.id)
+        {
+            changes.push(LibraryChange::Modified {
+                id: stamp.id,
+                rel_path: stamp.rel_path,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn change_media_id(change: &LibraryChange) -> i64 {
+    match change {
+        LibraryChange::Upserted { id, .. }
+        | LibraryChange::Modified { id, .. }
+        | LibraryChange::Renamed { id, .. }
+        | LibraryChange::Missing { id, .. } => *id,
+    }
 }
 
 fn path_rel(root: &Path, path: &Path) -> Option<String> {
@@ -597,6 +817,9 @@ mod tests {
             height: Some(2),
             duration_ms: None,
             is_missing: false,
+            sidecar_rel: None,
+            sidecar_mtime: None,
+            has_sidecar_tags: false,
         };
         assert!(is_unchanged(&stamp, &file));
         stamp.width = None;
@@ -650,7 +873,17 @@ mod tests {
         assert_eq!(third.added, 0);
         let moved = db.media_by_path("moved.png").unwrap().unwrap();
         assert_eq!(moved.id, row.id);
-        assert_eq!(db.tags_for(moved.id).unwrap()[0].name, "smile");
+        let moved_tags = db.tags_for(moved.id).unwrap();
+        assert!(
+            moved_tags
+                .iter()
+                .any(|t| t.name == "smile" && t.source == TagSource::Manual)
+        );
+        assert!(
+            moved_tags
+                .iter()
+                .any(|t| t.name == "black hair" && t.source == TagSource::Sidecar)
+        );
         assert!(db.media_by_path("red.png").unwrap().is_none());
         assert!(!moved.is_missing);
 
@@ -658,6 +891,175 @@ mod tests {
         let fourth = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
         assert_eq!(fourth.missing, 1);
         assert!(db.media_by_id(row.id).unwrap().unwrap().is_missing);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn initial_scan_imports_legacy_sidecar_tags_and_rating() {
+        let root = temp_dir("import");
+        write_png(&root.join("miku.png"), [0, 128, 255], 8, 8);
+        std::fs::write(
+            root.join("miku.txt"),
+            "rating: sensitive\ncharacter: hatsune_miku\nmeta: highres\n1girl, solo, blue_hair\n",
+        )
+        .unwrap();
+
+        let db = LibraryDb::open_in_memory().unwrap();
+        let report = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
+        assert_eq!(report.added, 1);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+        let item = db.media_by_path("miku.png").unwrap().unwrap();
+        assert_eq!(item.rating.as_deref(), Some("sensitive"));
+        assert_eq!(item.tag_count, 5);
+
+        let tags = db.tags_for(item.id).unwrap();
+        assert_eq!(tags.len(), 5);
+        assert!(tags.iter().all(|t| t.source == TagSource::Sidecar));
+        assert!(tags.iter().all(|t| t.confidence == Some(1.0)));
+        assert!(tags.iter().all(|t| t.category != TagCategory::Rating));
+        assert!(
+            tags.iter()
+                .any(|t| t.name == "hatsune miku" && t.category == TagCategory::Character)
+        );
+        assert!(
+            tags.iter()
+                .any(|t| t.name == "highres" && t.category == TagCategory::Meta)
+        );
+        assert!(
+            tags.iter()
+                .any(|t| t.name == "blue hair" && t.category == TagCategory::General)
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rescan_backfills_sidecar_when_mtime_unchanged_and_no_sidecar_tags_exist() {
+        let root = temp_dir("backfill");
+        write_png(&root.join("card.png"), [20, 200, 80], 6, 6);
+        std::fs::write(
+            root.join("card.txt"),
+            "rating: questionable\nartist: some_artist\n1girl, smile\n",
+        )
+        .unwrap();
+
+        let db = LibraryDb::open_in_memory().unwrap();
+        let first = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
+        assert_eq!(first.added, 1);
+        let item = db.media_by_path("card.png").unwrap().unwrap();
+        assert_eq!(item.tag_count, 3);
+
+        // Simulate a library originally scanned on v0.1.0-alpha.5 / v0.2.0-beta.0:
+        // sidecar_rel and sidecar_mtime are populated, but media_tags has no 'sidecar' rows.
+        db.replace_tags(item.id, TagSource::Sidecar, None, &[])
+            .unwrap();
+        db.set_rating(item.id, None).unwrap();
+        let cleared = db.media_by_id(item.id).unwrap().unwrap();
+        assert_eq!(cleared.tag_count, 0);
+        assert!(cleared.sidecar_rel.is_some());
+        assert!(cleared.sidecar_mtime.is_some());
+
+        let second = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
+        assert_eq!(second.updated, 1);
+        assert_eq!(second.skipped, 0);
+        let backfilled = db.media_by_id(item.id).unwrap().unwrap();
+        assert_eq!(backfilled.rating.as_deref(), Some("questionable"));
+        assert_eq!(backfilled.tag_count, 3);
+
+        // Subsequent rescan skips with zero redundant writes.
+        let third = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
+        assert_eq!(third.skipped, 1);
+        assert_eq!(third.updated, 0);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn editing_and_deleting_sidecar_updates_only_sidecar_tags() {
+        let root = temp_dir("edit-del");
+        write_png(&root.join("art.png"), [255, 180, 0], 10, 10);
+        std::fs::write(root.join("art.txt"), "1girl, smile").unwrap();
+
+        let db = LibraryDb::open_in_memory().unwrap();
+        scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
+        let item = db.media_by_path("art.png").unwrap().unwrap();
+
+        db.replace_tags(
+            item.id,
+            TagSource::Manual,
+            None,
+            &[ScoredTag {
+                name: "favorite_pose".to_string(),
+                category: TagCategory::General,
+                confidence: None,
+                model_id: None,
+            }],
+        )
+        .unwrap();
+        db.replace_tags(
+            item.id,
+            TagSource::Model,
+            Some("wd-eva02-large-v3"),
+            &[ScoredTag {
+                name: "open_mouth".to_string(),
+                category: TagCategory::General,
+                confidence: Some(0.91),
+                model_id: Some("wd-eva02-large-v3".to_string()),
+            }],
+        )
+        .unwrap();
+
+        // Ensure sidecar mtime changes cleanly even on coarse filesystems.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(
+            root.join("art.txt"),
+            "rating: explicit\ncharacter: rem\n1girl, winking\n",
+        )
+        .unwrap();
+        let edited = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
+        assert_eq!(edited.updated, 1);
+
+        let after_edit = db.media_by_id(item.id).unwrap().unwrap();
+        assert_eq!(after_edit.rating.as_deref(), Some("explicit"));
+        let tags = db.tags_for(item.id).unwrap();
+        assert!(
+            tags.iter()
+                .any(|t| t.name == "favorite pose" && t.source == TagSource::Manual)
+        );
+        assert!(
+            tags.iter()
+                .any(|t| t.name == "open mouth" && t.source == TagSource::Model)
+        );
+        assert!(
+            tags.iter()
+                .any(|t| t.name == "winking" && t.source == TagSource::Sidecar)
+        );
+        assert!(
+            !tags
+                .iter()
+                .any(|t| t.name == "smile" && t.source == TagSource::Sidecar)
+        );
+
+        // Deleting the .txt sidecar clears sidecar_rel/mtime and removes only 'sidecar' tags.
+        std::fs::remove_file(root.join("art.txt")).unwrap();
+        let deleted = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
+        assert_eq!(deleted.updated, 1);
+
+        let after_del = db.media_by_id(item.id).unwrap().unwrap();
+        assert!(after_del.sidecar_rel.is_none());
+        assert!(after_del.sidecar_mtime.is_none());
+        let tags = db.tags_for(item.id).unwrap();
+        assert!(!tags.iter().any(|t| t.source == TagSource::Sidecar));
+        assert!(
+            tags.iter()
+                .any(|t| t.name == "favorite pose" && t.source == TagSource::Manual)
+        );
+        assert!(
+            tags.iter()
+                .any(|t| t.name == "open mouth" && t.source == TagSource::Model)
+        );
+
         let _ = std::fs::remove_dir_all(root);
     }
 }

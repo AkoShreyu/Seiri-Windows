@@ -436,7 +436,10 @@ impl SeiriShell {
                     break;
                 };
                 if should_reload {
-                    let _ = this.update(cx, |shell, cx| shell.reload_active_tab(cx));
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.tag_directory.clear();
+                        shell.reload_active_tab(cx);
+                    });
                 }
             }
         })
@@ -512,6 +515,7 @@ impl SeiriShell {
                         shell.status_notice = Some(format!("Scan failed: {err}"));
                     }
                 }
+                shell.tag_directory.clear();
                 shell.reload_active_tab(cx);
             });
         })

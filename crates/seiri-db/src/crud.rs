@@ -47,6 +47,9 @@ pub struct MediaStamp {
     pub height: Option<i32>,
     pub duration_ms: Option<i64>,
     pub is_missing: bool,
+    pub sidecar_rel: Option<String>,
+    pub sidecar_mtime: Option<String>,
+    pub has_sidecar_tags: bool,
 }
 
 /// A tag currently linked to a media row.
@@ -187,6 +190,28 @@ impl LibraryDb {
         Ok(())
     }
 
+    pub fn set_sidecar_meta(
+        &self,
+        id: i64,
+        sidecar_rel: Option<&str>,
+        sidecar_mtime: Option<&str>,
+    ) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE media SET sidecar_rel = ?1, sidecar_mtime = ?2 WHERE id = ?3",
+            params![sidecar_rel, sidecar_mtime, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn media_has_sidecar_tags(&self, media_id: i64) -> Result<bool, DbError> {
+        let has: i64 = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM media_tags WHERE media_id = ?1 AND source = 'sidecar')",
+            [media_id],
+            |r| r.get(0),
+        )?;
+        Ok(has != 0)
+    }
+
     pub fn set_thumb_rel(&self, id: i64, thumb_rel: Option<&str>) -> Result<(), DbError> {
         let changed = self.conn.execute(
             "UPDATE media SET thumb_rel = ?1 WHERE id = ?2",
@@ -205,8 +230,13 @@ impl LibraryDb {
     /// Returns a SQLite error if the query fails.
     pub fn media_stamps(&self, folder_id: i64) -> Result<Vec<MediaStamp>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, rel_path, byte_size, mtime_utc, content_hash, width, height, duration_ms, is_missing
-             FROM media WHERE folder_id = ?1 ORDER BY rel_path",
+            "SELECT m.id, m.rel_path, m.byte_size, m.mtime_utc, m.content_hash, m.width, m.height,
+                    m.duration_ms, m.is_missing, m.sidecar_rel, m.sidecar_mtime,
+                    EXISTS (
+                        SELECT 1 FROM media_tags mt
+                        WHERE mt.media_id = m.id AND mt.source = 'sidecar'
+                    ) AS has_sidecar_tags
+             FROM media m WHERE m.folder_id = ?1 ORDER BY m.rel_path",
         )?;
         let rows = stmt.query_map([folder_id], read_stamp)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
@@ -222,11 +252,74 @@ impl LibraryDb {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare(
-            "SELECT id, rel_path, byte_size, mtime_utc, content_hash, width, height, duration_ms, is_missing
-             FROM media WHERE folder_id = ?1 AND content_hash = ?2 ORDER BY id",
+            "SELECT m.id, m.rel_path, m.byte_size, m.mtime_utc, m.content_hash, m.width, m.height,
+                    m.duration_ms, m.is_missing, m.sidecar_rel, m.sidecar_mtime,
+                    EXISTS (
+                        SELECT 1 FROM media_tags mt
+                        WHERE mt.media_id = m.id AND mt.source = 'sidecar'
+                    ) AS has_sidecar_tags
+             FROM media m WHERE m.folder_id = ?1 AND m.content_hash = ?2 ORDER BY m.id",
         )?;
         let rows = stmt.query_map(params![folder_id, hash], read_stamp)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    /// Candidate rows in `folder_id` associated with a `.txt` sidecar path or stem prefixes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite error if the query fails.
+    pub fn media_stamps_for_sidecar(
+        &self,
+        folder_id: i64,
+        sidecar_rel: &str,
+        stem_prefixes: &[String],
+    ) -> Result<Vec<MediaStamp>, DbError> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut range_stmt = self.conn.prepare(
+            "SELECT m.id, m.rel_path, m.byte_size, m.mtime_utc, m.content_hash, m.width, m.height,
+                    m.duration_ms, m.is_missing, m.sidecar_rel, m.sidecar_mtime,
+                    EXISTS (
+                        SELECT 1 FROM media_tags mt
+                        WHERE mt.media_id = m.id AND mt.source = 'sidecar'
+                    ) AS has_sidecar_tags
+             FROM media m
+             WHERE m.folder_id = ?1 AND m.rel_path >= ?2 AND m.rel_path < ?3
+             ORDER BY m.id",
+        )?;
+        for stem in stem_prefixes {
+            let lo = format!("{stem}.");
+            let hi = format!("{stem}/");
+            let rows = range_stmt.query_map(params![folder_id, lo, hi], read_stamp)?;
+            for stamp in rows {
+                let stamp = stamp?;
+                if seen.insert(stamp.id) {
+                    out.push(stamp);
+                }
+            }
+        }
+        drop(range_stmt);
+
+        let mut sidecar_stmt = self.conn.prepare(
+            "SELECT m.id, m.rel_path, m.byte_size, m.mtime_utc, m.content_hash, m.width, m.height,
+                    m.duration_ms, m.is_missing, m.sidecar_rel, m.sidecar_mtime,
+                    EXISTS (
+                        SELECT 1 FROM media_tags mt
+                        WHERE mt.media_id = m.id AND mt.source = 'sidecar'
+                    ) AS has_sidecar_tags
+             FROM media m
+             WHERE m.folder_id = ?1 AND m.sidecar_rel = ?2
+             ORDER BY m.id",
+        )?;
+        let rows = sidecar_stmt.query_map(params![folder_id, sidecar_rel], read_stamp)?;
+        for stamp in rows {
+            let stamp = stamp?;
+            if seen.insert(stamp.id) {
+                out.push(stamp);
+            }
+        }
+        Ok(out)
     }
 
     /// Point an existing row at a new path. Tags, favorites, and `added_at` stay on the same id.
@@ -322,37 +415,14 @@ impl LibraryDb {
         model_id: Option<&str>,
         tags: &[ScoredTag],
     ) -> Result<(), DbError> {
-        let tx = self.conn.unchecked_transaction()?;
-        let mut affected = tag_ids_for_source(&tx, media_id, source, model_id)?;
-        delete_source(&tx, media_id, source, model_id)?;
-        for tag in tags {
-            let name = normalize_tag_name(&tag.name);
-            if name.is_empty() {
-                return Err(DbError::EmptyTag);
-            }
-            let tag_id = ensure_tag(&tx, &name, tag.category)?;
-            affected.push(tag_id);
-            tx.execute(
-                "INSERT INTO media_tags (media_id, tag_id, source, model_id, confidence)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(media_id, tag_id, source) DO UPDATE SET
-                    model_id = excluded.model_id,
-                    confidence = excluded.confidence",
-                params![
-                    media_id,
-                    tag_id,
-                    source.as_str(),
-                    tag.model_id.as_deref().or(model_id),
-                    tag.confidence,
-                ],
-            )?;
+        if self.conn.is_autocommit() {
+            return self.in_transaction(|db| {
+                replace_tags_conn(&db.conn, media_id, source, model_id, tags)
+            });
         }
-        affected.sort_unstable();
-        affected.dedup();
-        recompute_use_counts(&tx, &affected)?;
-        refresh_tag_count(&tx, media_id)?;
-        tx.commit()?;
-        Ok(())
+        let sp = SavepointTx::begin(&self.conn)?;
+        replace_tags_conn(&self.conn, media_id, source, model_id, tags)?;
+        sp.commit()
     }
 
     /// Attach or update one `source = 'manual'` tag on `media_id` without removing any other tags.
@@ -717,6 +787,76 @@ impl LibraryDb {
     }
 }
 
+fn replace_tags_conn(
+    conn: &rusqlite::Connection,
+    media_id: i64,
+    source: TagSource,
+    model_id: Option<&str>,
+    tags: &[ScoredTag],
+) -> Result<(), DbError> {
+    let mut affected = tag_ids_for_source(conn, media_id, source, model_id)?;
+    delete_source(conn, media_id, source, model_id)?;
+    for tag in tags {
+        let name = normalize_tag_name(&tag.name);
+        if name.is_empty() {
+            return Err(DbError::EmptyTag);
+        }
+        let tag_id = ensure_tag(conn, &name, tag.category)?;
+        affected.push(tag_id);
+        conn.execute(
+            "INSERT INTO media_tags (media_id, tag_id, source, model_id, confidence)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(media_id, tag_id, source) DO UPDATE SET
+                model_id = excluded.model_id,
+                confidence = excluded.confidence",
+            params![
+                media_id,
+                tag_id,
+                source.as_str(),
+                tag.model_id.as_deref().or(model_id),
+                tag.confidence,
+            ],
+        )?;
+    }
+    affected.sort_unstable();
+    affected.dedup();
+    recompute_use_counts(conn, &affected)?;
+    refresh_tag_count(conn, media_id)?;
+    Ok(())
+}
+
+struct SavepointTx<'conn> {
+    conn: &'conn rusqlite::Connection,
+    committed: bool,
+}
+
+impl<'conn> SavepointTx<'conn> {
+    fn begin(conn: &'conn rusqlite::Connection) -> Result<Self, DbError> {
+        conn.execute_batch("SAVEPOINT seiri_replace_tags")?;
+        Ok(Self {
+            conn,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> Result<(), DbError> {
+        self.conn
+            .execute_batch("RELEASE SAVEPOINT seiri_replace_tags")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for SavepointTx<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT seiri_replace_tags; RELEASE SAVEPOINT seiri_replace_tags",
+            );
+        }
+    }
+}
+
 fn tag_ids_for_source(
     conn: &rusqlite::Connection,
     media_id: i64,
@@ -820,6 +960,9 @@ fn read_stamp(row: &rusqlite::Row<'_>) -> Result<MediaStamp, rusqlite::Error> {
         height: row.get(6)?,
         duration_ms: row.get(7)?,
         is_missing: row.get::<_, i64>(8)? != 0,
+        sidecar_rel: row.get(9)?,
+        sidecar_mtime: row.get(10)?,
+        has_sidecar_tags: row.get::<_, i64>(11)? != 0,
     })
 }
 

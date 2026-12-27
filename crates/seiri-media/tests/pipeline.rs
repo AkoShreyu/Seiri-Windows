@@ -344,3 +344,112 @@ fn thumb_pool_caches_gallery_formats_and_respects_cancellation_via_generation() 
     assert!(clip.current().unwrap().text.contains("a.png"));
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn watcher_syncs_sidecar_create_edit_and_delete_within_500ms() {
+    let root = temp_dir("watch-sidecar");
+    let db_path = root.join("library.db");
+    let db = LibraryDb::open(&db_path).unwrap();
+    write_png(&root.join("pic.png"), [12, 34, 56], 6, 6);
+    let scanned = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
+    let folder_id = scanned.folders[0].folder_id;
+    let canonical = scanned.folders[0].root.clone();
+    let item = db.media_by_path("pic.png").unwrap().unwrap();
+    db.replace_tags(
+        item.id,
+        TagSource::Manual,
+        None,
+        &[ScoredTag {
+            name: "keep_manual".to_string(),
+            category: TagCategory::General,
+            confidence: None,
+            model_id: None,
+        }],
+    )
+    .unwrap();
+    drop(db);
+
+    let (tx, rx) = mpsc::channel();
+    let watcher =
+        LibraryWatcher::spawn(&db_path, &canonical, folder_id, DEFAULT_DEBOUNCE, tx).unwrap();
+
+    // 1. Create .txt sidecar beside existing media
+    let txt_path = canonical.join("pic.txt");
+    let started = Instant::now();
+    std::fs::write(
+        &txt_path,
+        "rating: sensitive\ncharacter: rem\n1girl, smile\n",
+    )
+    .unwrap();
+    let created = wait_change(&rx, started, |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, LibraryChange::Modified { id, .. } if *id == item.id))
+    });
+    assert!(created, "sidecar create was not applied within 500 ms");
+    let db = LibraryDb::open(&db_path).unwrap();
+    let row = db.media_by_id(item.id).unwrap().unwrap();
+    assert_eq!(row.rating.as_deref(), Some("sensitive"));
+    let tags = db.tags_for(item.id).unwrap();
+    assert!(
+        tags.iter()
+            .any(|t| t.name == "rem" && t.source == TagSource::Sidecar)
+    );
+    assert!(
+        tags.iter()
+            .any(|t| t.name == "keep manual" && t.source == TagSource::Manual)
+    );
+    drop(db);
+
+    // 2. Edit .txt sidecar
+    std::thread::sleep(Duration::from_millis(50));
+    let started = Instant::now();
+    std::fs::write(&txt_path, "rating: explicit\n1girl, winking\n").unwrap();
+    let edited = wait_change(&rx, started, |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, LibraryChange::Modified { id, .. } if *id == item.id))
+    });
+    assert!(edited, "sidecar edit was not applied within 500 ms");
+    let db = LibraryDb::open(&db_path).unwrap();
+    let row = db.media_by_id(item.id).unwrap().unwrap();
+    assert_eq!(row.rating.as_deref(), Some("explicit"));
+    let tags = db.tags_for(item.id).unwrap();
+    assert!(
+        tags.iter()
+            .any(|t| t.name == "winking" && t.source == TagSource::Sidecar)
+    );
+    assert!(
+        !tags
+            .iter()
+            .any(|t| t.name == "rem" && t.source == TagSource::Sidecar)
+    );
+    assert!(
+        tags.iter()
+            .any(|t| t.name == "keep manual" && t.source == TagSource::Manual)
+    );
+    drop(db);
+
+    // 3. Delete .txt sidecar
+    let started = Instant::now();
+    std::fs::remove_file(&txt_path).unwrap();
+    let deleted = wait_change(&rx, started, |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, LibraryChange::Modified { id, .. } if *id == item.id))
+    });
+    assert!(deleted, "sidecar delete was not applied within 500 ms");
+    let db = LibraryDb::open(&db_path).unwrap();
+    let row = db.media_by_id(item.id).unwrap().unwrap();
+    assert!(row.sidecar_rel.is_none());
+    assert!(row.sidecar_mtime.is_none());
+    let tags = db.tags_for(item.id).unwrap();
+    assert!(!tags.iter().any(|t| t.source == TagSource::Sidecar));
+    assert!(
+        tags.iter()
+            .any(|t| t.name == "keep manual" && t.source == TagSource::Manual)
+    );
+
+    drop(watcher);
+    let _ = std::fs::remove_dir_all(root);
+}

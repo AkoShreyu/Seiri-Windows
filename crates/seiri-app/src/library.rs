@@ -620,4 +620,78 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn rescan_imports_sidecar_into_gallery_inspector_tags_explorer_and_search() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("seiri-lib-sidecar-{nanos}"));
+        let root = dir.join("photos");
+        std::fs::create_dir_all(&root).unwrap();
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let media_path = root.join("miku.png");
+        std::fs::write(&media_path, PNG_1X1).unwrap();
+        std::fs::write(
+            root.join("miku.txt"),
+            "rating: sensitive\ncharacter: hatsune_miku\nmeta: highres\n1girl, twin_tails\n",
+        )
+        .unwrap();
+
+        let db_path = dir.join("library.db");
+        let root_str = root.display().to_string();
+        let report = rescan_roots(&db_path, std::slice::from_ref(&root_str)).unwrap();
+        assert_eq!(report.added, 1);
+
+        let mut settings = Settings::default();
+        settings.library.roots.push(root_str);
+        let mut tab = TabState::new(1, NavSection::AllMedia, seiri_core::GalleryLayoutMode::Grid);
+        let snap = query_snapshot(&db_path, &settings, &tab).unwrap();
+        assert_eq!(snap.counts.total, 1);
+        assert_eq!(snap.counts.untagged, 0);
+        assert_eq!(snap.counts.tag_count, 4);
+        let item = &snap.groups[0].items[0];
+        assert_eq!(item.tag_count, 4);
+        assert_eq!(item.rating.as_deref(), Some("sensitive"));
+
+        // Preview Pane inspector data carries TagSource::Sidecar tags ('S' badge)
+        let inspector = load_item_inspector(&db_path, item.id, Some(&media_path)).unwrap();
+        assert_eq!(inspector.tags.len(), 4);
+        assert!(
+            inspector
+                .tags
+                .iter()
+                .all(|t| t.source == TagSource::Sidecar)
+        );
+        assert!(
+            inspector
+                .tags
+                .iter()
+                .any(|t| t.name == "hatsune miku" && t.category == TagCategory::Character)
+        );
+
+        // Tags Explorer lists imported sidecar tags
+        let explorer = load_tags_directory(&db_path, "", None).unwrap();
+        assert!(
+            explorer
+                .iter()
+                .any(|r| r.name == "hatsune miku" && r.use_count == 1)
+        );
+
+        // Danbooru search bar autocomplete & MediaQuery filter match imported sidecar tags & rating
+        let suggestions = suggest_query_tags(&db_path, "hats", None, 8).unwrap();
+        assert!(suggestions.iter().any(|s| s.name == "hatsune miku"));
+        tab.search_text = "character:hatsune_miku rating:sensitive".to_string();
+        let filtered = query_snapshot(&db_path, &settings, &tab).unwrap();
+        assert_eq!(filtered.total_matching, 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

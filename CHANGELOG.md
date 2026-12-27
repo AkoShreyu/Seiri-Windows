@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **`.txt` sidecar import on scan & watch (`seiri-media`, `seiri-db`, `seiri-app`):**
+  - `scan_roots` and `sync_paths` now parse adjacent Danbooru `.txt` sidecar files with `read_sidecar()`, import non-rating tags (`source = 'sidecar'`, `confidence = 1.0`), update `media.rating` from `rating:` entries, backfill existing libraries where `media_tags` has no `sidecar` rows even when media `mtime` is unchanged, and clear only `source = 'sidecar'` tags when a `.txt` sidecar is removed (preserving `manual` and `model` tags).
+  - `LibraryWatcher` / `sync_paths` now handle `.txt` sidecar creation, edits, and deletions alongside existing media files and invalidate Tags Explorer cache on scan/watcher reloads.
+
 ## [0.2.0-beta.0] - 2026-12-27
 
 ### Added
