@@ -12,8 +12,8 @@ use gpui::{
     Styled, StyledImage as _, Subscription, UniformListScrollHandle, Window, canvas, div, hsla,
     img, px, uniform_list,
 };
-use seiri_core::{GalleryLayoutMode, MediaItem, MediaKind, Settings};
-use seiri_db::{FolderRecord, LibraryCounts};
+use seiri_core::{GalleryLayoutMode, MediaItem, MediaKind, Settings, TagCategory};
+use seiri_db::{FolderRecord, LibraryCounts, TagExplorerRow, TagSuggestion};
 use seiri_media::{ConfirmedPermanent, DeleteMode, SidecarTag};
 use seiri_ui::input::{Input, InputEvent, InputState};
 use seiri_ui::scrollbar::{Scrollbar, ScrollbarMode};
@@ -23,17 +23,32 @@ use seiri_ui::{BackdropMode, FluentBuilder as _, Icon, IconName, Palette, h_flex
 use crate::gpu_thumbs::GpuThumbCache;
 use crate::menu::{MenuItem, OpenMenu, render_menu_overlay};
 use crate::settings_view;
+use crate::tags_view;
 use seiri_app::gallery_layout::{
     GAP_PX, GalleryLayout, GallerySlice, PlacedTile, UNIT_PX, format_duration,
 };
 use seiri_app::library::{
-    LibrarySnapshot, WatcherPool, abs_path_for, copy_media_paths, delete_media_items,
-    export_media_sidecar, open_media_file, query_snapshot, read_media_sidecar,
-    remove_folder_from_db, rescan_roots, reveal_media_file, set_media_favorite,
+    LibrarySnapshot, WatcherPool, abs_path_for, check_media_embedding, copy_media_paths,
+    delete_media_items, export_media_sidecar, open_media_file, query_snapshot, read_media_sidecar,
+    remove_folder_from_db, rescan_roots, reveal_media_file, set_media_favorite, suggest_query_tags,
+};
+use seiri_app::query_ux::{
+    QueryValidation, apply_suggestion, extract_active_token, record_recent_search, validate_query,
 };
 use seiri_app::state::{
     GroupMode, NavSection, RatingFilter, SortDir, SortKey, TabState, format_bytes,
 };
+
+pub(crate) fn category_color(category: TagCategory, p: &Palette) -> gpui::Hsla {
+    match category {
+        TagCategory::Artist => hsla(0.02, 0.78, 0.64, 1.0),
+        TagCategory::Copyright => hsla(0.78, 0.66, 0.68, 1.0),
+        TagCategory::Character => hsla(0.36, 0.62, 0.56, 1.0),
+        TagCategory::Meta => hsla(0.11, 0.80, 0.62, 1.0),
+        TagCategory::Rating => hsla(0.92, 0.70, 0.64, 1.0),
+        TagCategory::General => p.accent,
+    }
+}
 
 gpui::actions!(
     seiri_shell,
@@ -125,6 +140,15 @@ pub struct SeiriShell {
 
     pub(crate) search_input: Entity<InputState>,
     pub(crate) accent_input: Entity<InputState>,
+    pub(crate) tag_search_input: Entity<InputState>,
+    pub(crate) search_suggestions: Vec<TagSuggestion>,
+    pub(crate) search_popup_open: bool,
+    pub(crate) query_validation: QueryValidation,
+    pub(crate) recent_searches: Vec<String>,
+    pub(crate) tag_filter_text: String,
+    pub(crate) tag_category_filter: Option<TagCategory>,
+    pub(crate) tag_directory: Vec<TagExplorerRow>,
+    pub(crate) tags_scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 
     pub(crate) sidebar_scroll: ScrollHandle,
@@ -143,6 +167,7 @@ pub struct SeiriShell {
     pub(crate) confirm_delete: Option<ConfirmPermanentDelete>,
     pub(crate) preview_sidecar: Option<(i64, PathBuf, Vec<SidecarTag>)>,
 
+    search_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     slider_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     slider_dragging: bool,
     sort_btn_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -180,17 +205,44 @@ impl SeiriShell {
                 .placeholder("#60CDFF (leave blank for Windows accent)")
                 .default_value(accent_initial)
         });
+        let tag_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tags…"));
 
-        let sub_search = cx.subscribe_in(&search_input, window, |this, input, event, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                let value = input.read(cx).value().to_string();
-                let idx = this.active_tab;
-                if this.tabs[idx].search_text != value {
-                    this.tabs[idx].search_text = value;
-                    this.reload_active_tab(cx);
-                }
-            }
-        });
+        let sub_search =
+            cx.subscribe_in(
+                &search_input,
+                window,
+                |this, input, event, _, cx| match event {
+                    InputEvent::Focus => {
+                        this.search_popup_open = true;
+                        let value = input.read(cx).value().to_string();
+                        this.refresh_search_suggestions(&value, cx);
+                        cx.notify();
+                    }
+                    InputEvent::Blur => {
+                        this.search_popup_open = false;
+                        cx.notify();
+                    }
+                    InputEvent::Change => {
+                        let value = input.read(cx).value().to_string();
+                        this.query_validation = validate_query(&value);
+                        this.search_popup_open = true;
+                        this.refresh_search_suggestions(&value, cx);
+                        let idx = this.active_tab;
+                        if this.tabs[idx].search_text != value {
+                            this.tabs[idx].search_text = value;
+                            this.reload_active_tab(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        let value = input.read(cx).value().to_string();
+                        record_recent_search(&mut this.recent_searches, &value, 10);
+                        this.search_popup_open = false;
+                        cx.notify();
+                    }
+                },
+            );
         let sub_accent =
             cx.subscribe_in(&accent_input, window, |this, input, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
@@ -198,11 +250,22 @@ impl SeiriShell {
                     this.apply_accent_hex(&text, window, cx);
                 }
             });
+        let sub_tag_search =
+            cx.subscribe_in(&tag_search_input, window, |this, input, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = input.read(cx).value().to_string();
+                    if this.tag_filter_text != value {
+                        this.tag_filter_text = value;
+                        tags_view::reload_tags_directory(this, cx);
+                    }
+                }
+            });
 
+        let _ = seiri_db::LibraryDb::open(&db_path);
         let cache_dir = seiri_app::data_directory().join("thumbs");
         let mem_mb = settings.cache.memory_limit_mb;
         let disk_mb = settings.cache.disk_limit_mb;
-        let mut subscriptions = vec![sub_search, sub_accent];
+        let mut subscriptions = vec![sub_search, sub_accent, sub_tag_search];
         let mut thumb_error = None;
         let thumb_cache = match GpuThumbCache::new(db_path.clone(), cache_dir, mem_mb, disk_mb) {
             Ok(cache) => {
@@ -245,6 +308,15 @@ impl SeiriShell {
             watchers: WatcherPool::new(),
             search_input,
             accent_input,
+            tag_search_input,
+            search_suggestions: Vec::new(),
+            search_popup_open: false,
+            query_validation: validate_query(""),
+            recent_searches: Vec::new(),
+            tag_filter_text: String::new(),
+            tag_category_filter: None,
+            tag_directory: Vec::new(),
+            tags_scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
             sidebar_scroll: ScrollHandle::new(),
             gallery_scroll: UniformListScrollHandle::new(),
@@ -260,6 +332,7 @@ impl SeiriShell {
             open_menu: None,
             confirm_delete: None,
             preview_sidecar: None,
+            search_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             slider_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             slider_dragging: false,
             sort_btn_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
@@ -338,6 +411,7 @@ impl SeiriShell {
                         if let Some(ref cache) = shell.thumb_cache {
                             cache.update(cx, |c, cx| c.bump_generation(cx));
                         }
+                        tags_view::ensure_tags_loaded(shell, cx);
                         shell.refresh_preview_sidecar(cx);
                     }
                     Err(err) => {
@@ -513,13 +587,109 @@ impl SeiriShell {
     ) {
         self.open_menu = None;
         let idx = self.active_tab;
-        self.tabs[idx].section = section;
+        self.tabs[idx].section = section.clone();
         self.tabs[idx].selected_ids.clear();
         self.tabs[idx].anchor_id = None;
         let search = self.tabs[idx].search_text.clone();
+        self.query_validation = validate_query(&search);
         self.search_input
             .update(cx, |state, cx| state.set_value(search, window, cx));
+        if matches!(section, NavSection::Tags) {
+            tags_view::reload_tags_directory(self, cx);
+        }
         self.reload_active_tab(cx);
+    }
+
+    fn refresh_search_suggestions(&mut self, query: &str, cx: &mut Context<Self>) {
+        let Some(active) = extract_active_token(query) else {
+            self.search_suggestions.clear();
+            return;
+        };
+        let db_path = self.db_path.clone();
+        let prefix = active.prefix;
+        let cat = active.category;
+        let expected_query = query.to_string();
+        cx.spawn(async move |this, cx| {
+            let hits = cx
+                .background_spawn(async move { suggest_query_tags(&db_path, &prefix, cat, 8) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.current_tab().search_text == expected_query
+                    && let Ok(list) = hits
+                {
+                    shell.search_suggestions = list;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn accept_search_suggestion(
+        &mut self,
+        canonical_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.current_tab().search_text.clone();
+        let next = if let Some(active) = extract_active_token(&current) {
+            apply_suggestion(&current, &active, canonical_name)
+        } else {
+            seiri_app::query_ux::append_query_term(&current, canonical_name, false)
+        };
+        self.apply_tag_to_gallery(next, false, window, cx);
+    }
+
+    pub(crate) fn apply_tag_to_gallery(
+        &mut self,
+        next_query: String,
+        switch_to_gallery: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_popup_open = false;
+        self.search_suggestions.clear();
+        self.query_validation = validate_query(&next_query);
+        record_recent_search(&mut self.recent_searches, &next_query, 10);
+        if switch_to_gallery && !self.current_tab().section.is_gallery() {
+            self.current_tab_mut().section = NavSection::AllMedia;
+        }
+        self.current_tab_mut().search_text = next_query.clone();
+        self.search_input
+            .update(cx, |state, cx| state.set_value(next_query, window, cx));
+        self.reload_active_tab(cx);
+    }
+
+    pub(crate) fn trigger_find_similar(&mut self, item: &MediaItem, cx: &mut Context<Self>) {
+        let db_path = self.db_path.clone();
+        let media_id = item.id;
+        let file_name = item.file_name.clone();
+        cx.spawn(async move |this, cx| {
+            let has_emb = cx
+                .background_spawn(async move { check_media_embedding(&db_path, media_id) })
+                .await;
+            let _ = this.update(cx, |shell, cx| match has_emb {
+                Ok(true) => {
+                    let tab = shell.current_tab_mut();
+                    tab.similar_to = Some((media_id, file_name.clone()));
+                    tab.group_by = GroupMode::None;
+                    shell.status_notice =
+                        Some(format!("Filtering visually similar to {file_name}"));
+                    shell.reload_active_tab(cx);
+                }
+                Ok(false) => {
+                    shell.status_notice = Some(format!(
+                        "No CLIP embedding indexed for {file_name} yet (generated in M6)."
+                    ));
+                    cx.notify();
+                }
+                Err(err) => {
+                    shell.status_notice = Some(format!("Similarity lookup failed: {err}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn open_new_tab(&mut self, section: NavSection, window: &mut Window, cx: &mut Context<Self>) {
@@ -835,6 +1005,17 @@ impl SeiriShell {
                 Some(IconName::Heart),
                 move |_, cx| {
                     let _ = e_fav.update(cx, |shell, cx| shell.toggle_favorite(id, !is_fav, cx));
+                },
+            ));
+            let e_sim = entity.clone();
+            let item_for_sim = item.clone();
+            items.push(MenuItem::action(
+                "Find Similar (CLIP)",
+                Some(IconName::Sparkles),
+                move |_, cx| {
+                    let _ = e_sim.update(cx, |shell, cx| {
+                        shell.trigger_find_similar(&item_for_sim, cx);
+                    });
                 },
             ));
         }
@@ -1706,140 +1887,340 @@ impl SeiriShell {
                 .bg(p.divider)
         };
 
-        h_flex()
-            .id("seiri-commandbar")
-            .min_h(px(44.))
+        let search_bounds = self.search_bounds.clone();
+        let query_bad = !self.query_validation.valid;
+        let query_warn = self.query_validation.warnings.join(" · ");
+        let similar_chip = tab.similar_to.clone();
+
+        v_flex()
             .flex_shrink_0()
-            .px(px(8.))
-            .py(px(6.))
-            .gap(px(4.))
-            .flex_wrap()
-            .bg(p.commandbar_bg)
-            .border_b(BORDER)
-            .border_color(p.divider)
-            .child(
-                div().flex_1().min_w(px(136.)).max_w(px(220.)).child(
-                    Input::new(&self.search_input, input_context_menu)
-                        .filled(px(28.), p.hover)
-                        .prefix(
-                            Icon::new(IconName::Search)
-                                .size(icon::XS)
-                                .text_color(p.text_secondary),
-                        )
-                        .clear_button("Clear search"),
-                ),
-            )
-            .child(sep())
             .child(
                 h_flex()
+                    .id("seiri-commandbar")
+                    .min_h(px(44.))
                     .flex_shrink_0()
-                    .gap(px(2.))
-                    .child(layout_btn(
-                        "view-grid",
-                        "Grid view",
-                        IconName::Grid2x2,
-                        GalleryLayoutMode::Grid,
-                    ))
-                    .child(layout_btn(
-                        "view-river",
-                        "River view",
-                        IconName::Rows3,
-                        GalleryLayoutMode::River,
-                    ))
-                    .child(layout_btn(
-                        "view-masonry",
-                        "Masonry view",
-                        IconName::Columns3,
-                        GalleryLayoutMode::Masonry,
-                    )),
-            )
-            .child(slider)
-            .child(sep())
-            .child(dropdown_btn(
-                "cb-sort",
-                IconName::ArrowUpDown,
-                tab.sort_key.label().into(),
-                sort_bounds,
-                false,
-                Self::open_sort_menu,
-            ))
-            .child(dropdown_btn(
-                "cb-group",
-                IconName::Layers,
-                if tab.group_by == GroupMode::None {
-                    "Group".into()
-                } else {
-                    tab.group_by.label().into()
-                },
-                group_bounds,
-                tab.group_by != GroupMode::None,
-                Self::open_group_menu,
-            ))
-            .child(sep())
-            .child(quick_toggle(
-                "qf-fav",
-                "Favorites",
-                IconName::Heart,
-                tab.filters.favorites_only,
-                |this, cx| {
-                    this.current_tab_mut().filters.favorites_only =
-                        !this.current_tab().filters.favorites_only;
-                    this.reload_active_tab(cx);
-                },
-            ))
-            .child(quick_toggle(
-                "qf-videos",
-                "Videos",
-                IconName::Video,
-                tab.filters.videos_only,
-                |this, cx| {
-                    this.current_tab_mut().filters.videos_only =
-                        !this.current_tab().filters.videos_only;
-                    this.reload_active_tab(cx);
-                },
-            ))
-            .child(quick_toggle(
-                "qf-untagged",
-                "Untagged",
-                IconName::Tag,
-                tab.filters.untagged_only,
-                |this, cx| {
-                    this.current_tab_mut().filters.untagged_only =
-                        !this.current_tab().filters.untagged_only;
-                    this.reload_active_tab(cx);
-                },
-            ))
-            .child(dropdown_btn(
-                "qf-rating",
-                IconName::ShieldCheck,
-                tab.filters.rating.label().into(),
-                rating_bounds,
-                tab.filters.rating != RatingFilter::All,
-                Self::open_rating_menu,
-            ))
-            .child(div().flex_1())
-            .child(
-                toggles
-                    .button(
-                        "cb-preview-toggle",
-                        "Preview Pane",
-                        self.preview_open,
-                        true,
-                        Some(
-                            Icon::new(IconName::PanelRight)
-                                .size(icon::SM)
-                                .into_any_element(),
-                        ),
-                        cx.listener(|this, _, _, cx| {
-                            this.preview_open = !this.preview_open;
-                            cx.notify();
-                        }),
+                    .px(px(8.))
+                    .py(px(6.))
+                    .gap(px(4.))
+                    .flex_wrap()
+                    .bg(p.commandbar_bg)
+                    .border_b(BORDER)
+                    .border_color(p.divider)
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w(px(136.))
+                            .max_w(px(220.))
+                            .rounded(radius::SMALL)
+                            .when(query_bad, |d| d.border(BORDER).border_color(p.danger))
+                            .child(
+                                Input::new(&self.search_input, input_context_menu)
+                                    .filled(px(28.), p.hover)
+                                    .prefix(Icon::new(IconName::Search).size(icon::XS).text_color(
+                                        if query_bad {
+                                            p.danger
+                                        } else {
+                                            p.text_secondary
+                                        },
+                                    ))
+                                    .clear_button("Clear search"),
+                            )
+                            .child(
+                                canvas(move |b, _, _| search_bounds.set(b), |_, _, _, _| {})
+                                    .absolute()
+                                    .inset_0(),
+                            ),
                     )
-                    .flex_shrink_0()
-                    .h(px(28.))
-                    .w(px(32.))
-                    .tooltip(|_, cx| seiri_ui::tooltip::label("Toggle Preview Pane (Ctrl+P)", cx)),
+                    .child(sep())
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap(px(2.))
+                            .child(layout_btn(
+                                "view-grid",
+                                "Grid view",
+                                IconName::Grid2x2,
+                                GalleryLayoutMode::Grid,
+                            ))
+                            .child(layout_btn(
+                                "view-river",
+                                "River view",
+                                IconName::Rows3,
+                                GalleryLayoutMode::River,
+                            ))
+                            .child(layout_btn(
+                                "view-masonry",
+                                "Masonry view",
+                                IconName::Columns3,
+                                GalleryLayoutMode::Masonry,
+                            )),
+                    )
+                    .child(slider)
+                    .child(sep())
+                    .child(dropdown_btn(
+                        "cb-sort",
+                        IconName::ArrowUpDown,
+                        tab.sort_key.label().into(),
+                        sort_bounds,
+                        false,
+                        Self::open_sort_menu,
+                    ))
+                    .child(dropdown_btn(
+                        "cb-group",
+                        IconName::Layers,
+                        if tab.group_by == GroupMode::None {
+                            "Group".into()
+                        } else {
+                            tab.group_by.label().into()
+                        },
+                        group_bounds,
+                        tab.group_by != GroupMode::None,
+                        Self::open_group_menu,
+                    ))
+                    .child(sep())
+                    .child(quick_toggle(
+                        "qf-fav",
+                        "Favorites",
+                        IconName::Heart,
+                        tab.filters.favorites_only,
+                        |this, cx| {
+                            this.current_tab_mut().filters.favorites_only =
+                                !this.current_tab().filters.favorites_only;
+                            this.reload_active_tab(cx);
+                        },
+                    ))
+                    .child(quick_toggle(
+                        "qf-videos",
+                        "Videos",
+                        IconName::Video,
+                        tab.filters.videos_only,
+                        |this, cx| {
+                            this.current_tab_mut().filters.videos_only =
+                                !this.current_tab().filters.videos_only;
+                            this.reload_active_tab(cx);
+                        },
+                    ))
+                    .child(quick_toggle(
+                        "qf-untagged",
+                        "Untagged",
+                        IconName::Tag,
+                        tab.filters.untagged_only,
+                        |this, cx| {
+                            this.current_tab_mut().filters.untagged_only =
+                                !this.current_tab().filters.untagged_only;
+                            this.reload_active_tab(cx);
+                        },
+                    ))
+                    .child(dropdown_btn(
+                        "qf-rating",
+                        IconName::ShieldCheck,
+                        tab.filters.rating.label().into(),
+                        rating_bounds,
+                        tab.filters.rating != RatingFilter::All,
+                        Self::open_rating_menu,
+                    ))
+                    .child(div().flex_1())
+                    .child(
+                        toggles
+                            .button(
+                                "cb-preview-toggle",
+                                "Preview Pane",
+                                self.preview_open,
+                                true,
+                                Some(
+                                    Icon::new(IconName::PanelRight)
+                                        .size(icon::SM)
+                                        .into_any_element(),
+                                ),
+                                cx.listener(|this, _, _, cx| {
+                                    this.preview_open = !this.preview_open;
+                                    cx.notify();
+                                }),
+                            )
+                            .flex_shrink_0()
+                            .h(px(28.))
+                            .w(px(32.))
+                            .tooltip(|_, cx| {
+                                seiri_ui::tooltip::label("Toggle Preview Pane (Ctrl+P)", cx)
+                            }),
+                    ),
             )
+            .when(query_bad || similar_chip.is_some(), |d| {
+                d.child(
+                    h_flex()
+                        .px(px(10.))
+                        .py(px(4.))
+                        .gap(px(8.))
+                        .items_center()
+                        .bg(p.commandbar_bg.opacity(0.75))
+                        .border_b(BORDER)
+                        .border_color(p.divider)
+                        .when_some(similar_chip, |d, (_, name)| {
+                            d.child(
+                                h_flex()
+                                    .id("chip-similar")
+                                    .h(px(22.))
+                                    .px(px(8.))
+                                    .gap(px(5.))
+                                    .items_center()
+                                    .rounded(radius::SMALL)
+                                    .bg(p.selection)
+                                    .border(BORDER)
+                                    .border_color(p.selection_border)
+                                    .text_xs()
+                                    .text_color(p.accent)
+                                    .cursor_pointer()
+                                    .child(Icon::new(IconName::Sparkles).size(icon::XS))
+                                    .child(format!("Similar to {name}"))
+                                    .child(Icon::new(IconName::X).size(icon::XS))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.current_tab_mut().similar_to = None;
+                                        this.reload_active_tab(cx);
+                                    })),
+                            )
+                        })
+                        .when(query_bad, |d| {
+                            d.child(
+                                h_flex()
+                                    .gap(px(5.))
+                                    .items_center()
+                                    .text_xs()
+                                    .text_color(p.danger)
+                                    .child(Icon::new(IconName::CircleAlert).size(icon::XS))
+                                    .child(query_warn),
+                            )
+                        }),
+                )
+            })
+    }
+
+    fn render_search_popup(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.search_popup_open {
+            return None;
+        }
+        let has_suggestions = !self.search_suggestions.is_empty();
+        let show_recent =
+            self.current_tab().search_text.trim().is_empty() && !self.recent_searches.is_empty();
+        if !has_suggestions && !show_recent {
+            return None;
+        }
+
+        let sb = self.search_bounds.get();
+        let top = f32::from(sb.bottom()) + 4.0;
+        let left = f32::from(sb.left()).max(8.0);
+        let width = f32::from(sb.size.width).max(280.0);
+
+        let mut panel = v_flex()
+            .id("search-autocomplete-popup")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(width.min(420.0)))
+            .p(px(6.))
+            .gap(px(2.))
+            .rounded(radius::MEDIUM)
+            .bg(p.card_bg)
+            .border(BORDER)
+            .border_color(p.border)
+            .shadow_md()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        if has_suggestions {
+            for (ix, sug) in self.search_suggestions.iter().enumerate() {
+                let canonical = sug.name.clone();
+                let dot = category_color(sug.category, p);
+                panel = panel.child(
+                    h_flex()
+                        .id(("sug-row", ix as u64))
+                        .h(px(28.))
+                        .px(px(8.))
+                        .gap(px(6.))
+                        .items_center()
+                        .rounded(radius::SMALL)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.hover))
+                        .child(div().size(px(7.)).rounded_full().bg(dot))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(p.text)
+                                .child(sug.name.clone()),
+                        )
+                        .when_some(sug.alias_match.as_ref(), |d, alias| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .child(format!("← {alias}")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_tertiary)
+                                .child(sug.use_count.to_string()),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.accept_search_suggestion(&canonical, window, cx);
+                            }),
+                        ),
+                );
+            }
+        } else if show_recent {
+            panel = panel.child(
+                div()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(p.text_tertiary)
+                    .child("Recent searches"),
+            );
+            for (ix, recent) in self.recent_searches.iter().enumerate() {
+                let query = recent.clone();
+                panel = panel.child(
+                    h_flex()
+                        .id(("recent-row", ix as u64))
+                        .h(px(26.))
+                        .px(px(8.))
+                        .gap(px(6.))
+                        .items_center()
+                        .rounded(radius::SMALL)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.hover))
+                        .child(
+                            Icon::new(IconName::Clock)
+                                .size(icon::XS)
+                                .text_color(p.text_tertiary),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(p.text)
+                                .child(recent.clone()),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.apply_tag_to_gallery(query.clone(), false, window, cx);
+                            }),
+                        ),
+                );
+            }
+        }
+
+        Some(panel.into_any_element())
     }
 
     fn render_gallery_tile(
@@ -2567,7 +2948,19 @@ impl SeiriShell {
                                 cx.listener(move |this, _, _, cx| {
                                     this.toggle_favorite(item_id, !fav, cx);
                                 }),
-                            )),
+                            ))
+                            .child({
+                                let item_for_sim = item.clone();
+                                preview_action_btn(
+                                    "pv-similar",
+                                    "Similar",
+                                    IconName::Sparkles,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.trigger_find_similar(&item_for_sim, cx);
+                                    }),
+                                )
+                            }),
                     )
                     .child(
                         v_flex()
@@ -2903,15 +3296,7 @@ impl Render for SeiriShell {
 
         let main_content = match section {
             NavSection::Settings => settings_view::render_settings(self, &p, cx),
-            NavSection::Tags => self.render_placeholder_page(
-                "Tags Explorer",
-                &format!(
-                    "{} unique tags indexed in SQLite v6. Full virtualized tag directory arrives in M4-T05.",
-                    self.snapshot.counts.tag_count
-                ),
-                IconName::Tag,
-                &p,
-            ),
+            NavSection::Tags => tags_view::render_tags_explorer(self, &p, cx),
             NavSection::TaggingQueue => self.render_placeholder_page(
                 "AI Tagging Queue",
                 &format!(
@@ -2987,6 +3372,7 @@ impl Render for SeiriShell {
             .on_action(cx.listener(|this, _: &DismissOverlay, _, cx| {
                 this.open_menu = None;
                 this.confirm_delete = None;
+                this.search_popup_open = false;
                 cx.notify();
             }))
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
@@ -3072,6 +3458,7 @@ impl Render for SeiriShell {
                     .absolute()
                     .inset_0(),
             )
+            .when_some(self.render_search_popup(&p, cx), |d, popup| d.child(popup))
             .when_some(self.open_menu.as_ref(), |d, menu| {
                 let entity = cx.entity().downgrade();
                 let vp = self.viewport.get();

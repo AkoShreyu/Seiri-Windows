@@ -17,6 +17,25 @@ pub struct TagHit {
     pub use_count: i64,
 }
 
+/// Rich autocomplete suggestion including optional alias provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagSuggestion {
+    pub name: String,
+    pub category: TagCategory,
+    pub use_count: i64,
+    pub alias_match: Option<String>,
+}
+
+/// One row in the Tags Explorer directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagExplorerRow {
+    pub name: String,
+    pub category: TagCategory,
+    pub use_count: i64,
+    pub alias_count: i64,
+    pub implication_count: i64,
+}
+
 /// One nearest-neighbour hit. `score` is cosine similarity in `-1..=1`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SimilarHit {
@@ -84,6 +103,201 @@ impl LibraryDb {
             });
         }
         Ok(hits)
+    }
+
+    /// Prefix autocomplete checking both canonical tags and `tag_aliases`, optionally restricted by category.
+    pub fn suggest_tags_rich(
+        &self,
+        prefix: &str,
+        category_filter: Option<TagCategory>,
+        limit: i64,
+    ) -> Result<Vec<TagSuggestion>, DbError> {
+        let needle = normalize_prefix(prefix);
+        if needle.is_empty() || limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let pattern = format!("{}%", escape_like(&needle));
+        let cat_str = category_filter.map(|c| c.as_str().to_string());
+
+        let mut direct_stmt = self.conn.prepare(
+            "SELECT name, category, use_count FROM tags
+             WHERE name LIKE ?1 ESCAPE '\\'
+               AND (?2 IS NULL OR category = ?2)
+             ORDER BY CASE WHEN name = ?3 THEN 0 ELSE 1 END, use_count DESC, name ASC
+             LIMIT ?4",
+        )?;
+        let direct_rows =
+            direct_stmt.query_map(params![pattern, cat_str, needle, limit], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for row in direct_rows {
+            let (name, category, use_count) = row?;
+            let Some(category) = TagCategory::parse(&category) else {
+                continue;
+            };
+            if seen.insert(name.clone()) {
+                out.push(TagSuggestion {
+                    name,
+                    category,
+                    use_count,
+                    alias_match: None,
+                });
+            }
+        }
+
+        if (out.len() as i64) < limit {
+            let remaining = limit - out.len() as i64;
+            let mut alias_stmt = self.conn.prepare(
+                "SELECT a.alias_name, t.name, t.category, t.use_count
+                 FROM tag_aliases a
+                 JOIN tags t ON t.name = a.canonical_name
+                 WHERE a.alias_name LIKE ?1 ESCAPE '\\'
+                   AND (?2 IS NULL OR t.category = ?2)
+                 ORDER BY CASE WHEN a.alias_name = ?3 THEN 0 ELSE 1 END, t.use_count DESC, t.name ASC
+                 LIMIT ?4",
+            )?;
+            let alias_rows =
+                alias_stmt.query_map(params![pattern, cat_str, needle, remaining * 2], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })?;
+            for row in alias_rows {
+                let (alias_name, name, category, use_count) = row?;
+                let Some(category) = TagCategory::parse(&category) else {
+                    continue;
+                };
+                if seen.insert(name.clone()) {
+                    out.push(TagSuggestion {
+                        name,
+                        category,
+                        use_count,
+                        alias_match: Some(alias_name),
+                    });
+                    if out.len() as i64 >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// List tags for the Tags Explorer directory with alias & implication badge counts.
+    pub fn browse_tags(
+        &self,
+        filter: &str,
+        category_filter: Option<TagCategory>,
+        limit: i64,
+    ) -> Result<Vec<TagExplorerRow>, DbError> {
+        let needle = normalize_prefix(filter);
+        let cat_str = category_filter.map(|c| c.as_str().to_string());
+        let like_pattern = if needle.is_empty() {
+            None
+        } else {
+            Some(format!("%{}%", escape_like(needle.trim())))
+        };
+
+        let mut alias_counts: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT canonical_name, COUNT(*) FROM tag_aliases GROUP BY canonical_name",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (name, count) = row?;
+                alias_counts.insert(name, count);
+            }
+        }
+
+        let mut impl_counts: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT antecedent, COUNT(*) FROM tag_implications GROUP BY antecedent")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (name, count) = row?;
+                *impl_counts.entry(name).or_insert(0) += count;
+            }
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT consequent, COUNT(*) FROM tag_implications GROUP BY consequent")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (name, count) = row?;
+                *impl_counts.entry(name).or_insert(0) += count;
+            }
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT name, category, use_count FROM tags
+             WHERE (?1 IS NULL OR name LIKE ?1 ESCAPE '\\')
+               AND (?2 IS NULL OR category = ?2)
+             ORDER BY use_count DESC, name ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![like_pattern, cat_str, limit.max(0)], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (name, cat, use_count) = row?;
+            let Some(category) = TagCategory::parse(&cat) else {
+                continue;
+            };
+            let alias_count = alias_counts.get(&name).copied().unwrap_or(0);
+            let implication_count = impl_counts.get(&name).copied().unwrap_or(0);
+            out.push(TagExplorerRow {
+                name,
+                category,
+                use_count,
+                alias_count,
+                implication_count,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Return the first stored embedding vector for `media_id`, if any.
+    pub fn first_embedding_for_media(
+        &self,
+        media_id: i64,
+    ) -> Result<Option<(String, Vec<f32>)>, DbError> {
+        let row: Option<(String, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT model_id, vector FROM embeddings WHERE media_id = ?1 LIMIT 1",
+                [media_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(model, bytes)| (model, bytes_to_f32s(&bytes))))
     }
 
     pub fn similar(

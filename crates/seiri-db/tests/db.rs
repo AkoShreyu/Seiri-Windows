@@ -460,3 +460,40 @@ fn tag_query_on_50k_rows_stays_within_budget() {
     let budget_ms: u128 = if cfg!(debug_assertions) { 200 } else { 20 };
     assert!(elapsed.as_millis() < budget_ms, "query took {elapsed:?}");
 }
+
+#[test]
+fn rich_autocomplete_browse_tags_and_complex_query_speed() {
+    let db = LibraryDb::open_in_memory().unwrap();
+    db.upsert_alias("miku", "hatsune miku").unwrap();
+    db.upsert_implication("black shirt", "shirt").unwrap();
+
+    let id = db
+        .upsert_media(&sample("miku.png", MediaKind::Image))
+        .unwrap();
+    db.replace_tags(
+        id,
+        TagSource::Manual,
+        None,
+        &[
+            tag("hatsune miku", TagCategory::Character, None),
+            tag("black shirt", TagCategory::General, None),
+        ],
+    )
+    .unwrap();
+    db.set_rating(id, Some("general")).unwrap();
+
+    let sug = db.suggest_tags_rich("miku", None, 10).unwrap();
+    assert_eq!(sug.len(), 1);
+    assert_eq!(sug[0].name, "hatsune miku");
+    assert_eq!(sug[0].alias_match.as_deref(), Some("miku"));
+
+    let expl = db.browse_tags("", None, 100).unwrap();
+    let miku_row = expl.iter().find(|r| r.name == "hatsune miku").unwrap();
+    assert_eq!(miku_row.alias_count, 1);
+
+    let complex = parse_query("character:miku (black_shirt OR white_shirt) -rating:explicit");
+    let started = Instant::now();
+    let hits = db.search(&complex, 100, 0).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(started.elapsed().as_millis() < 50);
+}

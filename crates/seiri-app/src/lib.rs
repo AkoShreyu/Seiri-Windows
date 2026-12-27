@@ -2,6 +2,7 @@
 
 pub mod gallery_layout;
 pub mod library;
+pub mod query_ux;
 pub mod state;
 pub mod thumb_cache;
 

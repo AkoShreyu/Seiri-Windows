@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use seiri_core::{Group, MediaItem, Settings};
-use seiri_db::{FolderRecord, LibraryCounts, LibraryDb};
+use seiri_core::{Group, MediaItem, Settings, TagCategory};
+use seiri_db::{FolderRecord, LibraryCounts, LibraryDb, TagExplorerRow, TagSuggestion};
 use seiri_media::{
     ConfirmedPermanent, DEFAULT_DEBOUNCE, DeleteMode, DeleteReport, LibraryChange, LibraryWatcher,
     ScanReport, ScanRoot, SidecarTag, TrashLayout, delete_paths, open_path, read_sidecar,
@@ -118,13 +118,23 @@ pub fn query_snapshot(
     tab: &TabState,
 ) -> Result<LibrarySnapshot, String> {
     let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    let mut folders = db.list_folders().map_err(|err| err.to_string())?;
+    let mut added_missing_root = false;
     for root in &settings.library.roots {
-        let path = Path::new(root);
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let _ = db.upsert_folder(&canonical.display().to_string(), None);
+        let norm_root = normalize_root_key(root);
+        if !folders
+            .iter()
+            .any(|f| normalize_root_key(&f.root_path) == norm_root)
+        {
+            let path = Path::new(root);
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            let _ = db.upsert_folder(&canonical.display().to_string(), None);
+            added_missing_root = true;
+        }
     }
-
-    let folders = db.list_folders().map_err(|err| err.to_string())?;
+    if added_missing_root {
+        folders = db.list_folders().map_err(|err| err.to_string())?;
+    }
     let counts = db.library_counts().map_err(|err| err.to_string())?;
 
     let mut folder_roots = HashMap::with_capacity(folders.len());
@@ -144,7 +154,7 @@ pub fn query_snapshot(
         folder_roots.insert(f.id, p);
     }
 
-    let items = if tab.section.is_gallery() {
+    let (items, similarity_ranked) = if tab.section.is_gallery() {
         let expr = build_query_expr(&tab.section, &tab.filters, &tab.search_text);
         let mut raw = db.search(&expr, 50_000, 0).map_err(|err| err.to_string())?;
         if let NavSection::Folder(ref target_root) = tab.section {
@@ -155,19 +165,44 @@ pub fn query_snapshot(
                 .map(|f| f.id);
             raw.retain(|item| item.folder_id == target_id && target_id.is_some());
         }
-        raw
+        let mut sim_ranked = false;
+        if let Some((seed_id, _)) = tab.similar_to.as_ref()
+            && let Some((model_id, query_vec)) = db
+                .first_embedding_for_media(*seed_id)
+                .map_err(|err| err.to_string())?
+        {
+            let hits = db
+                .similar(&model_id, &query_vec, 500, Some(*seed_id))
+                .map_err(|err| err.to_string())?;
+            let rank: HashMap<i64, usize> = hits
+                .into_iter()
+                .enumerate()
+                .map(|(ix, hit)| (hit.media_id, ix))
+                .collect();
+            raw.retain(|item| rank.contains_key(&item.id));
+            raw.sort_by_key(|item| rank.get(&item.id).copied().unwrap_or(usize::MAX));
+            sim_ranked = true;
+        }
+        (raw, sim_ranked)
     } else {
-        Vec::new()
+        (Vec::new(), false)
     };
 
     let total_matching = items.len();
-    let groups = sort_and_group_items(
-        items,
-        tab.sort_key,
-        tab.sort_dir,
-        tab.group_by,
-        &folder_names,
-    );
+    let groups = if similarity_ranked && tab.group_by == crate::state::GroupMode::None {
+        vec![Group {
+            key: String::new(),
+            items,
+        }]
+    } else {
+        sort_and_group_items(
+            items,
+            tab.sort_key,
+            tab.sort_dir,
+            tab.group_by,
+            &folder_names,
+        )
+    };
     Ok(LibrarySnapshot {
         groups,
         total_matching,
@@ -181,6 +216,38 @@ fn normalize_root_key(path: &str) -> String {
     let p = Path::new(path);
     let canonical = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     canonical.display().to_string().to_ascii_lowercase()
+}
+
+/// Query live Danbooru tag autocomplete suggestions off the UI thread.
+pub fn suggest_query_tags(
+    db_path: &Path,
+    prefix: &str,
+    category: Option<TagCategory>,
+    limit: i64,
+) -> Result<Vec<TagSuggestion>, String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    db.suggest_tags_rich(prefix, category, limit)
+        .map_err(|err| err.to_string())
+}
+
+/// Load tags for the virtualized Tags Explorer off the UI thread.
+pub fn load_tags_directory(
+    db_path: &Path,
+    filter: &str,
+    category: Option<TagCategory>,
+) -> Result<Vec<TagExplorerRow>, String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    db.browse_tags(filter, category, 50_000)
+        .map_err(|err| err.to_string())
+}
+
+/// Check whether `media_id` has an indexed CLIP embedding in SQLite.
+pub fn check_media_embedding(db_path: &Path, media_id: i64) -> Result<bool, String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    Ok(db
+        .first_embedding_for_media(media_id)
+        .map_err(|err| err.to_string())?
+        .is_some())
 }
 
 /// Remove a root from SQLite so its rows do not linger after removal in Settings.

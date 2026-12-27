@@ -7,7 +7,7 @@ mod search;
 
 pub use crud::{FolderRecord, LibraryCounts, MediaStamp, ScoredTag, TagLink};
 pub use schema::MigrationKind;
-pub use search::{SimilarHit, TagHit};
+pub use search::{SimilarHit, TagExplorerRow, TagHit, TagSuggestion};
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -49,10 +49,17 @@ impl LibraryDb {
                 message: err.to_string(),
             })?;
         }
-        let conn = Connection::open(path)?;
-        configure(&conn)?;
-        schema::prepare(&conn, Some(path))?;
-        Ok(Self { conn })
+        for attempt in 0..8 {
+            let conn = Connection::open(path)?;
+            match configure(&conn).and_then(|()| schema::prepare(&conn, Some(path))) {
+                Ok(_) => return Ok(Self { conn }),
+                Err(err) if is_busy(&err) && attempt < 7 => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("loop returns on final attempt")
     }
 
     pub fn open_in_memory() -> Result<Self, DbError> {
@@ -67,7 +74,9 @@ impl LibraryDb {
         &self.conn
     }
 
-    /// Run `body` in one SQLite transaction. `Err` rolls the transaction back.
+    /// Run `body` in one `BEGIN IMMEDIATE` SQLite transaction so SQLite's
+    /// `busy_timeout` waits cleanly for concurrent writers without immediate
+    /// `SQLITE_BUSY` read-to-write upgrade errors. `Err` rolls back.
     ///
     /// # Errors
     ///
@@ -76,18 +85,55 @@ impl LibraryDb {
         &self,
         body: impl FnOnce(&Self) -> Result<T, DbError>,
     ) -> Result<T, DbError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let guard = ImmediateTx::begin(&self.conn)?;
         match body(self) {
             Ok(value) => {
-                tx.commit()?;
+                guard.commit()?;
                 Ok(value)
             }
-            Err(err) => {
-                let _ = tx.rollback();
-                Err(err)
-            }
+            Err(err) => Err(err),
         }
     }
+}
+
+struct ImmediateTx<'conn> {
+    conn: &'conn Connection,
+    committed: bool,
+}
+
+impl<'conn> ImmediateTx<'conn> {
+    fn begin(conn: &'conn Connection) -> Result<Self, DbError> {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(Self {
+            conn,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> Result<(), DbError> {
+        self.conn.execute_batch("COMMIT")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for ImmediateTx<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+fn is_busy(err: &DbError) -> bool {
+    matches!(
+        err,
+        DbError::Sqlite(rusqlite::Error::SqliteFailure(inner, _))
+            if matches!(
+                inner.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
 }
 
 fn configure(conn: &Connection) -> Result<(), DbError> {

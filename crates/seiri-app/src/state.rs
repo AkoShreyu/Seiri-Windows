@@ -207,6 +207,7 @@ pub struct TabState {
     pub group_by: GroupMode,
     pub filters: QuickFilters,
     pub search_text: String,
+    pub similar_to: Option<(i64, String)>,
     pub selected_ids: HashSet<i64>,
     pub anchor_id: Option<i64>,
 }
@@ -223,6 +224,7 @@ impl TabState {
             group_by: GroupMode::None,
             filters: QuickFilters::default(),
             search_text: String::new(),
+            similar_to: None,
             selected_ids: HashSet::new(),
             anchor_id: None,
         }

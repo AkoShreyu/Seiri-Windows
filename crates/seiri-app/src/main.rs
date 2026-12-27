@@ -14,6 +14,8 @@ mod settings_view;
 #[cfg(windows)]
 mod shell;
 #[cfg(windows)]
+mod tags_view;
+#[cfg(windows)]
 mod ui;
 #[cfg(windows)]
 mod win_dialogs;
