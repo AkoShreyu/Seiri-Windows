@@ -8,6 +8,7 @@ members = [
     "crates/seiri-tagger-worker",
     "crates/seiri-updater",
     "crates/seiri-update-helper",
+    "crates/seiri-bridge",
     "crates/seiri-ui",
     "crates/seiri-app",
 ]

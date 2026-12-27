@@ -209,6 +209,46 @@ impl Default for TaggerSettings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BridgeSettings {
+    pub enabled: bool,
+    pub port: u16,
+    pub allow_tailscale: bool,
+    pub retag_policy: String,
+    pub max_images_per_minute: u32,
+    pub idle_unload_minutes: u32,
+    pub backup_enabled: bool,
+    pub backup_root: String,
+    pub backup_min_free_gb: u32,
+    pub delete_spool_after_ack: bool,
+    pub expire_jobs_after_days: u32,
+    pub result_cache_days: u32,
+    pub spool_cap_gb: u32,
+    pub spool_directory: String,
+}
+
+impl Default for BridgeSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 47821,
+            allow_tailscale: false,
+            retag_policy: "merge".to_string(),
+            max_images_per_minute: 0,
+            idle_unload_minutes: 2,
+            backup_enabled: false,
+            backup_root: String::new(),
+            backup_min_free_gb: 5,
+            delete_spool_after_ack: true,
+            expire_jobs_after_days: 7,
+            result_cache_days: 30,
+            spool_cap_gb: 4,
+            spool_directory: String::new(),
+        }
+    }
+}
+
 /// On-disk settings document.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -219,6 +259,7 @@ pub struct Settings {
     pub cache: CacheSettings,
     pub updates: UpdateSettings,
     pub tagger: TaggerSettings,
+    pub bridge: BridgeSettings,
 }
 
 /// TOML parse or write failure.

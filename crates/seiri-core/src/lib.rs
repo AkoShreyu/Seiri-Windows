@@ -15,9 +15,9 @@ pub use layout::{
 pub use media::{MediaItem, MediaKind, MediaUpsert, Rating};
 pub use query::{QueryExpr, parse_query, pretty_query};
 pub use settings::{
-    AppearanceSettings, CacheSettings, CustomModelSetting, ExecutionProvider, GalleryLayoutMode,
-    GallerySettings, LibrarySettings, Settings, SettingsError, TaggerSettings, UpdateChannel,
-    UpdateSettings,
+    AppearanceSettings, BridgeSettings, CacheSettings, CustomModelSetting, ExecutionProvider,
+    GalleryLayoutMode, GallerySettings, LibrarySettings, Settings, SettingsError, TaggerSettings,
+    UpdateChannel, UpdateSettings,
 };
 pub use sort::{
     Group, GroupField, GroupInput, NaturalKey, group_label, group_stable, natural_cmp, natural_key,
