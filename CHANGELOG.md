@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Keyboard Shortcuts Cheat Sheet, Accessibility & Packaging (`M8-T01`–`M8-T04`):**
+  - Added categorized Keyboard Shortcuts modal (`F1`, `?`, `Ctrl+/`, command bar button, and Settings link) covering Navigation & Window, Gallery & Selection, Lightbox (`+`/`=`/`-` zoom keys added), and Search & Manual Tagging.
+  - Added additional gallery Sort modes (**Date Modified**, **Resolution**, **Rating**, **Random**) and **File Type** (`Kind`) grouping, persisting active sort key, direction (`↑`/`↓`), and group mode in `settings.toml`.
+  - Embedded the official Seiri Windows app icon (`seiri.ico`) and `VS_VERSION_INFO` metadata (`FileVersion`/`ProductVersion` from `CARGO_PKG_VERSION`) into `seiri.exe` alongside `gpui_platform_windows`'s `PerMonitorV2` DPI-aware manifest, and updated `THIRD-PARTY-NOTICES.md` for all bundled components (`rf-gpui`, `ort`, `DirectML`, `SQLite`, `Inal Sans`, `Lucide`).
+  - Added a `100k`-item performance & memory audit (`perf_audit`) and full-bundle swap/rollback integration coverage in `seiri-update-helper`.
+
+### Changed
+- Replaced `BoundedImageLru`'s per-insert `O(K log K)` sort with a monotonic `BTreeMap` LRU index, accelerating 100k-item scroll eviction by **74×** (`858.61 ms` -> `11.55 ms` in release) while preserving the strict `128 MiB` GPU sprite-atlas cap.
+- Improved accessibility across icon-only buttons, dialogs (`Role::Dialog` on Confirm Delete and Keyboard Shortcuts), keyboard focus rings (`focus_visible`), and disabled states; Lightbox info/tags drawer now scrolls cleanly on tag-heavy items.
+
+### Fixed
+- **Core Gallery Audit (`M8-T01`):**
+  - Fixed date grouping (`Year`/`Month`/`Day`) to fall back to `mtime_utc` when EXIF `taken_at` is absent, order chronological groups newest-first when sorting Descending, and give unrated/undated/unclassified groups explicit headers (`Unrated`, `Undated`, `No Folder`, `No Color`) so headers and collapse work consistently across River, Grid, and Masonry.
+  - Fixed `char:`, `series:`, and `fav:`/`favorite:` `MediaQuery` parser parity, `:` quoting in query tag tokens, Tags Explorer `+` click switching directly to the gallery, clicking a tag pill from Lightbox closing Lightbox to reveal filtered results, multi-selection Rating bar state when selected items share or differ in rating, `export_media_sidecar` preserving `media.rating` in `.txt` sidecars, gallery focus restoration across section/tab switches, and modal action guards.
+
 ## [0.2.0-beta.1] - 2026-12-27
 
 ### Added

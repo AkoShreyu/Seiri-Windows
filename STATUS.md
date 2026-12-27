@@ -1,8 +1,8 @@
 # STATUS.md — Live Multi-Agent Tracker
 
-> **Last Updated:** 2026-12-27 14:29 IST (2026-12-27 08:59 UTC)  
-> **Current Version:** `0.2.0-beta.1` (Windows pre-release tagged `v0.2.0-beta.1` with `.txt` sidecar import fix & `seiri-bridge` companion protocol)  
-> **Current Milestone:** `M7 Complete — seiri-bridge Android Companion Protocol Parity` (M0–M7 complete; ready for `v0.2.0-beta.1` & M8)
+> **Last Updated:** 2026-12-27 15:05 IST (2026-12-27 09:35 UTC)  
+> **Current Version:** `0.2.0-beta.1` (Windows pre-release tagged `v0.2.0-beta.1`; M8 complete on `main`, awaiting post-M8 QA/polish pass before `v1.0.0`)  
+> **Current Milestone:** `M8 Complete — Packaging, Core Audit, Polish & v1.0 Release` (`M0`–`M8` complete)
 
 ---
 
@@ -12,7 +12,7 @@
 
 | Task ID | Agent | Branch | Started (UTC / IST) | Notes |
 | --- | --- | --- | --- | --- |
-| *(none)* | — | — | — | `v0.2.0-beta.1` tagged; ready for M8 |
+| *(none)* | — | — | — | `v0.2.0-beta.1` tagged; `M0`–`M8` complete; ready for post-M8 QA & polish pass before `v1.0.0` |
 
 ---
 
@@ -28,7 +28,7 @@
 | **M5** | Preview Pane, Overlay-HWND Video, Lightbox & In-App Updater | Complete | 7 / 7 | `0.1.0-alpha.5` (**first testable release**) |
 | **M6** | Local AI Tagging Worker (ONNX + DirectML) & Tag UI | Complete | 5 / 5 | `0.2.0-beta.0` |
 | **M7** | `seiri-bridge` Android Companion Protocol Parity | Complete | 3 / 3 | `0.2.0-beta.1` |
-| **M8** | Packaging, Legacy Migration, Polish & v1.0 Release | Not Started | 0 / 4 | `1.0.0` |
+| **M8** | Packaging, Core Audit, Polish & v1.0 Release | Complete | 4 / 4 | `1.0.0` |
 | **M9** | *(Deferred)* Natural-Language-to-Danbooru-Tags Search | Deferred | 0 / 3 | `1.1.0+` |
 
 ---
@@ -74,6 +74,27 @@
 | `M7-T01` | `crates/seiri-bridge`: `JobStore` SQLite schema, persistent ECDSA P-256 `CertStore` (DPAPI key protection + SPKI pin), `MdnsAdvertiser` (`_seiribridge._tcp.local`), `SidecarProfiles`, & `BridgeSettings` | Antigravity | `6efbb7e` | 2026-12-27 | `cargo fmt --all -- --check`, `cargo clippy -p seiri-bridge -p seiri-core --all-targets -- -D warnings`, `cargo test -p seiri-bridge` (13 passed) |
 | `M7-T02` | Full `seiri-bridge-contract/1.0` HTTPS REST API (`axum` + `tokio-rustls`), `LanFilter`, `ImageSniffer`, `SpoolManager`, `BackupStore` (`BackupPathSanitizer` + desktop sidecars), `PairingService` (HMAC + QR), `JobEngine` + `WorkerTaggerBackend`, & ported contract suite | Antigravity | `05ab3a5` | 2026-12-27 | `cargo fmt --all -- --check`, `cargo clippy -p seiri-bridge --all-targets -- -D warnings`, `cargo test -p seiri-bridge` (19 unit + 5 integration tests passed) |
 | `M7-T03` | Bridge Pairing & Settings UI in `seiri-app` (enable toggle, port & backup folder config, 6-digit code + QR + countdown, SPKI fingerprint, paired devices + revoke/flags, live job status & status bar chip, graceful shutdown on exit & updater handoff) | Antigravity | `cd56d11` | 2026-12-27 | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (316 passed), live `seiri.exe` HTTPS `/v1/info` `200 OK` & Settings UI verified (no `crash.log`) |
+| `M8-T01` | *(Legacy Migration Wizard intentionally skipped — clean start; `seiri-db` v5→v6 migrator retained)* Core Gallery Audit & Bugfixes: added `DateModified`/`Dimensions`/`Rating`/`Random` sorts + sort/group persistence + direction indicator; added `Kind` grouping + `mtime_utc` fallback + non-empty fallback headers + Desc date group ordering; added `char:`/`series:`/`fav:` query parity & `:` quoting; made Lightbox drawer scrollable + closes on tag-click filter; fixed Tags Explorer `+` gallery switch, multi-select rating indicator, `.txt` sidecar rating export, gallery focus restore & modal guards | Antigravity | `91d1099` | 2026-12-27 | `cargo fmt --all -- --check`, `cargo clippy -p seiri-core -p seiri-app --all-targets -- -D warnings`, `cargo test -p seiri-core -p seiri-app` (92 passed incl. `core_gallery_audit_sort_group_search_favorites_tags_and_sidecar_roundtrip`) |
+| `M8-T02` | 100k Performance & Memory Audit (`crates/seiri-app/tests/perf_audit.rs`) + fixed measured `BoundedImageLru` `O(K log K)` eviction bottleneck with monotonic `BTreeMap` order (**74× speedup** in release) | Antigravity | `5eeae13` | 2026-12-27 | `cargo test --release -p seiri-app --test perf_audit -- --nocapture` (`100k` release + debug benchmarks passed; see table below) |
+| `M8-T03` | Windows Packaging Hardening: embedded `seiri.ico` & `VS_VERSION_INFO` (`build.rs` gated behind `cfg(windows)`), confirmed `PerMonitorV2` manifest via `gpui_platform_windows`, updated `THIRD-PARTY-NOTICES.md` (`rf-gpui`, `ort`, `DirectML`, `SQLite`, `Lucide`, `Inal Sans`), verified full-bundle swap + rollback (`release.yml` portable zip) | Antigravity | `396da25` | 2026-12-27 | `cargo build -p seiri-app` (`VersionInfo` + `IconSize={32,32}` + `PerMonitorV2=True`), `cargo test -p seiri-update-helper` (5 passed incl. `full_bundle_swap_replaces_all_release_files_and_rolls_back_on_error`) |
+| `M8-T04` | Keyboard Shortcut Cheat Sheet modal (`F1`/`?`/`Ctrl+/` + command bar + Settings button), accessibility/tooltip/focus-ring/disabled-state pass, and `CHANGELOG.md` release notes prep | Antigravity | `96becf7` | 2026-12-27 | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (323 passed), live `seiri.exe` verified (`1girl` filter `14768→110`, `F1` modal screenshot, clean exit, no `crash.log`) |
+
+---
+
+## M8-T02 Performance & Memory Audit (100k Synthetic Library)
+
+Measured via `crates/seiri-app/tests/perf_audit.rs` (`N = 100,000` SQLite rows + `2,500` tagged items + `1,000` IPC/DB worker tagging batch):
+
+| Metric | Target | Release (`--release`) | Debug | Status |
+| --- | --- | --- | --- | --- |
+| Cold DB open (100k rows) | < 100 ms | `1.34 ms` | `1.37 ms` | Pass |
+| Initial 100k `query_snapshot` (query + natural sort + Month group) | < 1,000 ms | `255.63 ms` | `454.39 ms` | Pass |
+| Complex Danbooru `MediaQuery` (`char:hatsune_miku (black_shirt OR white_shirt) -rating:explicit`) | < 50 ms | `27.12 ms` | `49.83 ms` | Pass |
+| 100k Natural Sort + Month Group | < 500 ms | `139.52 ms` | `265.13 ms` | Pass |
+| 100k Layout Build: River / Grid / Masonry | < 50 ms | `11.96 ms` / `9.95 ms` / `13.05 ms` | `91.02 ms` / `84.96 ms` / `95.65 ms` | Pass |
+| `BoundedImageLru` 100k scroll @ `128.00 MiB` cap (`99,488` evictions) | Flat <= `128 MiB`, 0 leaks | `11.55 ms` *(was `858.61 ms`)*, `128.00 MiB` max | `147.50 ms` *(was `10,438.49 ms`)* | Pass (**74× faster** after fix) |
+| `ThumbDisk` default cap & eviction (`32 KiB` test cap / `512 MiB` default) | `<= cap` | `32.10 ms` (`7,520 B <= 32,768 B`) | `42.54 ms` | Pass |
+| Tagger Queue IPC + SQLite throughput (`1,000` items) | Sustained batch | `591.6 items/s` (`1,690.25 ms`) | `530.5 items/s` (`1,884.93 ms`) | Pass |
 
 ---
 
@@ -81,8 +102,8 @@
 
 Tasks whose dependencies are satisfied and can be claimed immediately:
 
-1. **Beta cut (`0.2.0-beta.1`, when user directs):** Review M7 on `main`, then bump version to `0.2.0-beta.1` (`./scripts/bump-version.ps1 0.2.0-beta.1`) and tag `v0.2.0-beta.1`.
-2. **`M8-T01`–`M8-T04` (Packaging, Legacy Migration, Polish & v1.0 Release):** MSIX/Velopack packaging, Legacy migration wizard, UI/keyboard polish, and v1.0.0 release prep.
+1. **Post-M8 QA, Bugfix & UI Polish Pass (`v1.0.0` prep):** Hands-on testing across live Windows libraries, visual/UX polish, and final release verification before bumping to `1.0.0` (`.\scripts\bump-version.ps1 1.0.0`) and tagging `v1.0.0`.
+2. **`M9-T01`–`M9-T03` *(Deferred Post-v1.0)*:** Natural-Language-to-Danbooru-Tags Search (`1.1.0+`).
 
 ### Handoff Notes for Next Agent
 - Both reference repositories are available locally on this Windows machine:

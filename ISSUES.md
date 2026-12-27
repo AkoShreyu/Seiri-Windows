@@ -107,3 +107,11 @@
   1. Keep `directml` target-gated under `cfg(windows)` so Linux CI/dev builds (`cargo test --workspace`) run CPU-only ORT cleanly.
   2. In `.github/workflows/release.yml`, explicitly require both `target\release\seiri-tagger-worker.exe` and `target\release\DirectML.dll`, copy `DirectML.dll` using `[System.IO.File]::Copy` (dereferencing the `ort-sys` symlink instead of copying a broken NTFS link), and fail the release build if `DirectML.dll` is smaller than 1 MB.
   3. Sanitize ONNX graphs at load time via `dml_sanitizer` (stripping `allowzero` from `Reshape` nodes into a `.dml.onnx` cache file) with automatic fallback from DirectML EP to CPU EP if DirectML initialization or execution fails (`RSK-004`).
+
+### ADR-012: M8 Scope Adjustments — Clean Start, Portable Updater & Windows Resource Split
+- **Date:** 2026-12-27
+- **Status:** Accepted
+- **Decision:**
+  1. **Legacy v5 Migration Wizard (`M8-T01`) intentionally skipped:** Clean start is preferred for `v1.0.0`, while `seiri-db`'s underlying v5→v6 schema migrator (`library_v5.sql` tested) remains intact if ever needed; `M8-T01` effort was redirected to a full Core Gallery Functional Audit & Bugfix pass.
+  2. **Portable `.zip` + `seiri-update-helper.exe` retained (skip Velopack):** Verified full 7-file bundle swaps (`seiri.exe`, `seiri-update-helper.exe`, `seiri-tagger-worker.exe`, `DirectML.dll`, notices) with automatic rollback in `M8-T03`.
+  3. **Windows Resource Embedding Split:** `gpui_platform_windows` (`windows-manifest` feature) already embeds the `1 RT_MANIFEST` (`PerMonitorV2`, `SegmentHeap`, Common-Controls v6), so `crates/seiri-app/build.rs` embeds `1 ICON` (`seiri.ico`) and `1 VERSIONINFO` (`CARGO_PKG_VERSION`) behind `#[cfg(windows)]` / `CARGO_CFG_TARGET_OS == "windows"` without emitting a duplicate manifest (`CVT1100`) and without breaking Linux builds.
