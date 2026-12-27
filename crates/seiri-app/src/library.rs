@@ -4,19 +4,22 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use seiri_core::{
     ExecutionProvider, Group, MediaItem, QueryExpr, Settings, TagCategory, TagSource,
 };
 use seiri_db::{
-    FolderCoverage, FolderRecord, LibraryCounts, LibraryDb, TagExplorerRow, TagFailureRecord,
-    TagHit, TagLink, TagSuggestion, TaggingDashboardItem, TaggingListFilter,
+    DuplicateItem, ExactDuplicateGroup, FolderCoverage, FolderRecord, LibraryCounts, LibraryDb,
+    NearDuplicateGroup, TagExplorerRow, TagFailureRecord, TagHit, TagLink, TagSuggestion,
+    TaggingDashboardItem, TaggingListFilter,
 };
 use seiri_media::{
     ConfirmedPermanent, DEFAULT_DEBOUNCE, DeleteMode, DeleteReport, LibraryChange, LibraryWatcher,
-    ScanReport, ScanRoot, SidecarTag, TrashLayout, delete_paths, open_path, read_exif_summary,
-    read_sidecar, resolve_media_path, reveal_path, scan_roots, sidecar_path_for, write_sidecar,
+    ScanReport, ScanRoot, SidecarTag, TrashLayout, compute_dhash_for_media, delete_paths,
+    open_path, read_exif_summary, read_sidecar, recycle_media_with_sidecars, resolve_media_path,
+    reveal_path, scan_roots, sidecar_path_for, write_sidecar,
 };
 use seiri_tagger::catalog::PreprocessKind;
 use seiri_tagger::labels::TagThresholdConfig;
@@ -629,6 +632,223 @@ pub fn load_tagging_dashboard(
         top_character_tags,
         list_items,
     })
+}
+
+/// Snapshot of Organize tab state (exact + near duplicates & perceptual hash coverage).
+#[derive(Debug, Clone, Default)]
+pub struct OrganizeSnapshot {
+    pub exact_groups: Vec<ExactDuplicateGroup>,
+    pub near_groups: Vec<NearDuplicateGroup>,
+    pub phash_hashed: usize,
+    pub phash_total: usize,
+    pub folder_roots: HashMap<i64, PathBuf>,
+    pub folder_names: HashMap<i64, String>,
+}
+
+/// Progress emitted during background perceptual hash scanning.
+#[derive(Debug, Clone)]
+pub struct PhashScanProgress {
+    pub done: usize,
+    pub total: usize,
+    pub failed: usize,
+    pub current_file: String,
+}
+
+/// Convert a [`DuplicateItem`] to a minimal [`MediaItem`] for thumbnail cache lookup.
+#[must_use]
+pub fn duplicate_to_media_item(item: &DuplicateItem) -> MediaItem {
+    MediaItem {
+        id: item.media_id,
+        folder_id: item.folder_id,
+        rel_path: item.rel_path.clone(),
+        file_name: item.file_name.clone(),
+        ext: item.ext.clone(),
+        kind: item.kind,
+        byte_size: item.byte_size,
+        width: item.width,
+        height: item.height,
+        duration_ms: None,
+        content_hash: item.content_hash.clone(),
+        mtime_utc: item.mtime_utc.clone(),
+        taken_at: None,
+        added_at: String::new(),
+        is_favorite: item.is_favorite,
+        is_missing: false,
+        sidecar_rel: None,
+        sidecar_mtime: None,
+        tag_count: item.tag_count,
+        tagged_at: None,
+        thumb_rel: None,
+        rating: item.rating.clone(),
+        tag_error: None,
+        color_bucket: None,
+    }
+}
+
+/// Resolve the filesystem path for a [`DuplicateItem`] matching `abs_path_for`
+/// (preserving the folder root format so [`GpuThumbCache`] hits existing disk thumbnails).
+#[must_use]
+pub fn duplicate_abs_path(
+    item: &DuplicateItem,
+    folder_roots: &HashMap<i64, PathBuf>,
+) -> Option<PathBuf> {
+    let fid = item.folder_id?;
+    let root = folder_roots.get(&fid)?;
+    Some(resolve_media_path(root, &item.rel_path))
+}
+
+/// Load exact duplicate groups, near-duplicate clusters, and perceptual hash coverage off the UI thread.
+pub fn load_organize_snapshot(
+    db_path: &Path,
+    near_threshold: u32,
+) -> Result<OrganizeSnapshot, String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    let folders = db.list_folders().map_err(|err| err.to_string())?;
+    let mut folder_roots = HashMap::with_capacity(folders.len());
+    let mut folder_names = HashMap::with_capacity(folders.len());
+    for f in &folders {
+        let p = PathBuf::from(&f.root_path);
+        let name = f
+            .label
+            .clone()
+            .or_else(|| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| seiri_core::strip_verbatim_str(&f.root_path));
+        folder_names.insert(f.id, name);
+        folder_roots.insert(f.id, p);
+    }
+
+    let exact_groups = db.exact_duplicate_groups().map_err(|err| err.to_string())?;
+    let (phash_hashed, phash_total) = db.count_phash_coverage().map_err(|err| err.to_string())?;
+    let near_groups = db
+        .near_duplicate_groups(near_threshold)
+        .map_err(|err| err.to_string())?;
+
+    Ok(OrganizeSnapshot {
+        exact_groups,
+        near_groups,
+        phash_hashed,
+        phash_total,
+        folder_roots,
+        folder_names,
+    })
+}
+
+/// Move Organize duplicate items AND any paired `.txt` sidecars to the Windows Recycle Bin
+/// (`DeleteMode::Recycle` only — never permanent delete), then remove rows from SQLite.
+pub fn recycle_organize_items(
+    db_path: &Path,
+    items: &[(i64, PathBuf)],
+) -> Result<(usize, usize), String> {
+    if items.is_empty() {
+        return Ok((0, 0));
+    }
+    let paths: Vec<PathBuf> = items.iter().map(|(_, p)| p.clone()).collect();
+    let trash = TrashLayout::new(crate::data_directory().join("trash"));
+    let report = recycle_media_with_sidecars(&paths, &trash).map_err(|err| err.to_string())?;
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    db.in_transaction(|db| {
+        for &(id, _) in items {
+            db.delete_media(id)?;
+        }
+        Ok(())
+    })
+    .map_err(|err| err.to_string())?;
+    Ok((items.len(), report.recycled))
+}
+
+/// Mark a near-duplicate group's pairs as ignored ("Not duplicates") in SQLite.
+pub fn ignore_near_duplicate_group(db_path: &Path, media_ids: &[i64]) -> Result<(), String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    db.ignore_duplicate_group(media_ids)
+        .map_err(|err| err.to_string())
+}
+
+/// Compute missing 64-bit perceptual dHashes across non-missing library images,
+/// skipping already-hashed items and persisting progress in 64-item batches.
+pub fn compute_missing_phashes(
+    db_path: &Path,
+    thumbs_dir: &Path,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(PhashScanProgress),
+) -> Result<(usize, usize), String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    let roots = folder_root_map(&db)?;
+    let pending = db
+        .media_needing_phash(250_000)
+        .map_err(|err| err.to_string())?;
+    let total = pending.len();
+    if total == 0 {
+        return Ok((0, 0));
+    }
+
+    let mut done = 0usize;
+    let mut computed = 0usize;
+    let mut failed = 0usize;
+    let workers = 4usize.min(total);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let (tx, rx) = mpsc::channel::<(i64, Option<i64>, String)>();
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let pending_ref = &pending;
+            let roots_ref = &roots;
+            let next_ref = &next_idx;
+            s.spawn(move || {
+                while !cancel.load(Ordering::Relaxed) {
+                    let ix = next_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = pending_ref.get(ix) else {
+                        break;
+                    };
+                    let abs = item
+                        .folder_id
+                        .and_then(|fid| roots_ref.get(&fid))
+                        .map(|root| resolve_media_path(root, &item.rel_path));
+                    let thumb = item.thumb_rel.as_deref().map(|rel| thumbs_dir.join(rel));
+                    let res = abs
+                        .as_deref()
+                        .and_then(|p| compute_dhash_for_media(p, thumb.as_deref()).ok())
+                        .map(|h| h as i64);
+                    let _ = tx.send((item.media_id, res, item.rel_path.clone()));
+                }
+            });
+        }
+        drop(tx);
+
+        let mut batch: Vec<(i64, i64)> = Vec::with_capacity(64);
+        let mut last_emit = std::time::Instant::now();
+        while let Ok((id, hash_opt, name)) = rx.recv() {
+            done += 1;
+            if let Some(h) = hash_opt {
+                batch.push((id, h));
+                computed += 1;
+            } else {
+                failed += 1;
+            }
+            if batch.len() >= 64 {
+                let _ = db.set_perceptual_hashes(&batch);
+                batch.clear();
+            }
+            if last_emit.elapsed() >= std::time::Duration::from_millis(80) || done == total {
+                last_emit = std::time::Instant::now();
+                on_progress(PhashScanProgress {
+                    done,
+                    total,
+                    failed,
+                    current_file: name,
+                });
+            }
+        }
+        if !batch.is_empty() {
+            let _ = db.set_perceptual_hashes(&batch);
+        }
+    });
+
+    Ok((computed, failed))
 }
 
 /// Collect all non-missing items lacking an embedding row for `clip_model_id` (`M6-T04`).

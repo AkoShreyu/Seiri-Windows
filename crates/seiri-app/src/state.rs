@@ -19,6 +19,7 @@ pub enum NavSection {
     Folder(String),
     Tags,
     Tagging,
+    Organize,
     Settings,
 }
 
@@ -35,6 +36,7 @@ impl NavSection {
                 .unwrap_or_else(|| seiri_core::strip_verbatim_str(root)),
             Self::Tags => "Tags".to_string(),
             Self::Tagging => "Tagging".to_string(),
+            Self::Organize => "Organize".to_string(),
             Self::Settings => "Settings".to_string(),
         }
     }

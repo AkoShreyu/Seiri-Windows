@@ -14,6 +14,7 @@ mod color;
 mod container;
 mod error;
 mod ops;
+mod phash;
 mod probe;
 mod scan;
 mod sidecar;
@@ -33,10 +34,12 @@ pub use container::{ContainerInfo, find_embedded_jpeg, probe_container};
 pub use error::MediaError;
 pub use ops::{
     ClipboardPayload, ClipboardStore, ConfirmedPermanent, DeleteFlags, DeleteMode, DeleteReport,
-    Launch, MemoryClipboard, TrashLayout, build_dib_v3_bgra, clipboard_payload, copy_media_items,
-    copy_paths, copy_text_to_clipboard, delete_flags, delete_paths, open_launch, open_path,
-    reveal_launch, reveal_path, run_launch,
+    Launch, MemoryClipboard, TrashLayout, build_dib_v3_bgra, clipboard_payload,
+    collect_media_and_sidecar_paths, copy_media_items, copy_paths, copy_text_to_clipboard,
+    delete_flags, delete_paths, open_launch, open_path, recycle_media_with_sidecars, reveal_launch,
+    reveal_path, run_launch,
 };
+pub use phash::{compute_dhash_for_media, dhash_rgba};
 pub use probe::{Probe, probe_file, read_exif_summary};
 pub use scan::{
     LibraryChange, ScanReport, ScanRoot, ScannedFolder, is_unchanged, resolve_media_path,

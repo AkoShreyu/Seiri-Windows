@@ -914,3 +914,132 @@ fn dashboard_queries_cover_folders_failures_older_models_and_top_tags() {
     .unwrap();
     assert_eq!(db.count_older_model_media(&enabled).unwrap(), 0);
 }
+
+#[test]
+fn exact_duplicates_best_pick_ranking_and_near_duplicate_clustering() {
+    use seiri_db::{DuplicateItem, compare_best_pick, phash_distance, similarity_percent};
+
+    let db = LibraryDb::open_in_memory().unwrap();
+
+    // 1. Exact duplicate group (same content_hash): tagged + shorter path wins best pick
+    let mut dup_a = sample("folder/sub/long_copy.png", MediaKind::Image);
+    dup_a.content_hash = Some("hash_exact_1".to_string());
+    dup_a.byte_size = 500_000;
+    dup_a.width = Some(1920);
+    dup_a.height = Some(1080);
+
+    let mut dup_b = sample("short.png", MediaKind::Image);
+    dup_b.content_hash = Some("hash_exact_1".to_string());
+    dup_b.byte_size = 500_000;
+    dup_b.width = Some(1920);
+    dup_b.height = Some(1080);
+
+    let mut dup_c = sample("missing_dup.png", MediaKind::Image);
+    dup_c.content_hash = Some("hash_exact_1".to_string());
+    dup_c.byte_size = 500_000;
+
+    let id_a = db.upsert_media(&dup_a).unwrap();
+    let id_b = db.upsert_media(&dup_b).unwrap();
+    let id_c = db.upsert_media(&dup_c).unwrap();
+    db.set_missing(id_c, true).unwrap();
+    db.add_manual_tag(id_a, "1girl", TagCategory::General)
+        .unwrap();
+
+    let exact = db.exact_duplicate_groups().unwrap();
+    assert_eq!(exact.len(), 1);
+    assert_eq!(exact[0].items.len(), 2);
+    // id_a has a manual tag so it beats id_b despite longer path
+    assert_eq!(exact[0].best_media_id, id_a);
+    assert_eq!(exact[0].reclaimable_bytes, 500_000);
+
+    // 2. Best-pick ranking deterministic checks:
+    //    resolution > byte_size > lossless ext tie-break > manual/tag count > shortest path
+    let make_cand = |id, rel: &str, ext: &str, bytes, w, h, tags, manual| DuplicateItem {
+        media_id: id,
+        folder_id: None,
+        rel_path: rel.to_string(),
+        file_name: rel.to_string(),
+        ext: ext.to_string(),
+        kind: MediaKind::Image,
+        byte_size: bytes,
+        width: Some(w),
+        height: Some(h),
+        content_hash: None,
+        perceptual_hash: None,
+        tag_count: tags,
+        manual_tag_count: manual,
+        is_favorite: false,
+        rating: None,
+        mtime_utc: "2024-01-01T00:00:00Z".to_string(),
+    };
+    let hi_res = make_cand(1, "z.jpg", "jpg", 100, 2000, 1000, 0, 0);
+    let lo_res = make_cand(2, "a.png", "png", 99999, 1000, 1000, 10, 5);
+    assert_eq!(
+        compare_best_pick(&hi_res, &lo_res),
+        std::cmp::Ordering::Less
+    );
+
+    let same_res_png = make_cand(3, "a.png", "png", 1000, 1000, 1000, 0, 0);
+    let same_res_jpg = make_cand(4, "b.jpg", "jpg", 1000, 1000, 1000, 5, 5);
+    assert_eq!(
+        compare_best_pick(&same_res_png, &same_res_jpg),
+        std::cmp::Ordering::Less
+    );
+
+    // 3. Perceptual hash coverage, clustering (including 12-bit distance across bit 63), & ignore
+    let mut near_hi = sample("near_hi.png", MediaKind::Image);
+    near_hi.content_hash = Some("hash_near_hi".to_string());
+    near_hi.byte_size = 900_000;
+    near_hi.width = Some(2000);
+    near_hi.height = Some(2000);
+
+    let mut near_lo = sample("near_lo.jpg", MediaKind::Image);
+    near_lo.content_hash = Some("hash_near_lo".to_string());
+    near_lo.byte_size = 200_000;
+    near_lo.width = Some(1000);
+    near_lo.height = Some(1000);
+
+    let id_nh = db.upsert_media(&near_hi).unwrap();
+    let id_nl = db.upsert_media(&near_lo).unwrap();
+
+    let (hashed, total) = db.count_phash_coverage().unwrap();
+    assert_eq!((hashed, total), (0, 4));
+    assert_eq!(db.media_needing_phash(100).unwrap().len(), 4);
+
+    let base_hash: u64 = 0x0123_4567_89AB_CDEF;
+    // Flip 4 bits for near_lo, and keep exact duplicates at identical hash
+    let near_4_bits = base_hash ^ 0x000F;
+    // Flip 12 bits (including bit 63) for another pair test
+    let far_12_bits = base_hash ^ ((1u64 << 63) | 0x07FF);
+    assert_eq!(phash_distance(base_hash as i64, near_4_bits as i64), 4);
+    assert_eq!(phash_distance(base_hash as i64, far_12_bits as i64), 12);
+    assert_eq!(similarity_percent(0), 100);
+
+    db.set_perceptual_hashes(&[
+        (id_a, base_hash as i64),
+        (id_b, base_hash as i64),
+        (id_nh, far_12_bits as i64),
+        (id_nl, near_4_bits as i64),
+    ])
+    .unwrap();
+
+    let (hashed2, total2) = db.count_phash_coverage().unwrap();
+    assert_eq!((hashed2, total2), (4, 4));
+
+    // Threshold 6: id_a/id_b (base) + id_nl (4 bits from base) cluster together;
+    // id_nh (12 bits from base, 14 from near_4) is excluded at threshold 6.
+    let near6 = db.near_duplicate_groups(6).unwrap();
+    assert_eq!(near6.len(), 1);
+    assert!(near6[0].items.iter().any(|i| i.media_id == id_nl));
+
+    // Threshold 12: id_nh (12 bits from base) joins via base_hash even with bit 63 flipped!
+    let near12 = db.near_duplicate_groups(12).unwrap();
+    assert_eq!(near12.len(), 1);
+    assert_eq!(near12[0].items.len(), 4);
+    assert_eq!(near12[0].best_media_id, id_nh);
+
+    // Ignoring the group hides it permanently from near_duplicate_groups
+    let ids: Vec<i64> = near12[0].items.iter().map(|i| i.media_id).collect();
+    db.ignore_duplicate_group(&ids).unwrap();
+    assert!(db.near_duplicate_groups(12).unwrap().is_empty());
+}

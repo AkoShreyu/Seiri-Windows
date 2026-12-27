@@ -14,6 +14,8 @@ mod lightbox;
 #[cfg(windows)]
 mod menu;
 #[cfg(windows)]
+mod organize_view;
+#[cfg(windows)]
 mod preview_pane;
 #[cfg(windows)]
 mod quick_actions;

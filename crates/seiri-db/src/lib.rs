@@ -3,6 +3,7 @@
 
 mod crud;
 mod dashboard;
+mod duplicates;
 mod schema;
 mod search;
 
@@ -10,6 +11,10 @@ pub use crud::{FolderRecord, LibraryCounts, MediaStamp, ScoredTag, TagLink};
 pub use dashboard::{
     FolderCoverage, OlderModelItem, TagFailureRecord, TaggingDashboardItem, TaggingItemStatus,
     TaggingListFilter,
+};
+pub use duplicates::{
+    DuplicateItem, ExactDuplicateGroup, NearDuplicateGroup, PendingPhashItem,
+    cluster_near_duplicates, compare_best_pick, phash_distance, similarity_percent, sort_best_pick,
 };
 pub use schema::MigrationKind;
 pub use search::{SimilarHit, TagExplorerRow, TagHit, TagSuggestion};

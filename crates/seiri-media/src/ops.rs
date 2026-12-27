@@ -104,6 +104,9 @@ pub fn delete_paths(
     confirm: Option<ConfirmedPermanent>,
     trash: &TrashLayout,
 ) -> Result<DeleteReport, MediaError> {
+    if paths.is_empty() {
+        return Ok(DeleteReport::default());
+    }
     let flags = delete_flags(mode);
     match mode {
         DeleteMode::Recycle => {
@@ -182,6 +185,46 @@ fn recycle_to_trash(paths: &[PathBuf], trash: &TrashLayout) -> Result<DeleteRepo
         recycled: paths.len(),
         deleted: 0,
     })
+}
+
+/// Collect existing media file paths and any matching adjacent `.txt` sidecars,
+/// deduplicated and stripped of Windows `\\?\` verbatim prefixes.
+#[must_use]
+pub fn collect_media_and_sidecar_paths(media_paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(media_paths.len() * 2);
+    for raw in media_paths {
+        let clean = seiri_core::strip_verbatim_path(raw);
+        if clean.is_file() && seen.insert(clean.clone()) {
+            out.push(clean.clone());
+        }
+        let sidecar = crate::sidecar_path_for(&clean);
+        if sidecar != clean && sidecar.is_file() && seen.insert(sidecar.clone()) {
+            out.push(sidecar);
+        }
+    }
+    out
+}
+
+/// Move media files and any matching `.txt` sidecars to the Recycle Bin (`DeleteMode::Recycle`).
+///
+/// This helper never performs permanent deletion.
+///
+/// # Errors
+///
+/// Returns [`MediaError`] if recycling fails.
+pub fn recycle_media_with_sidecars(
+    media_paths: &[PathBuf],
+    trash: &TrashLayout,
+) -> Result<DeleteReport, MediaError> {
+    let targets = collect_media_and_sidecar_paths(media_paths);
+    let mut total = DeleteReport::default();
+    for chunk in targets.chunks(100) {
+        let report = delete_paths(chunk, DeleteMode::Recycle, None, trash)?;
+        total.recycled += report.recycled;
+        total.deleted += report.deleted;
+    }
+    Ok(total)
 }
 
 /// A program invocation for reveal or open.
@@ -628,6 +671,33 @@ mod tests {
             args: Vec::new(),
         });
         assert!(missing.is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn collect_media_and_sidecar_paths_pairs_existing_txt_sidecars() {
+        let dir = temp_dir("sidecar-pair");
+        let img1 = dir.join("a.png");
+        let txt1 = dir.join("a.txt");
+        let img2 = dir.join("b.jpg");
+        fs::write(&img1, b"png").unwrap();
+        fs::write(&txt1, b"1girl, solo").unwrap();
+        fs::write(&img2, b"jpg").unwrap();
+
+        let collected = collect_media_and_sidecar_paths(&[img1.clone(), img2.clone()]);
+        assert_eq!(collected.len(), 3);
+        assert!(collected.contains(&img1));
+        assert!(collected.contains(&txt1));
+        assert!(collected.contains(&img2));
+
+        let trash = TrashLayout::new(dir.join("trash"));
+        let report = recycle_media_with_sidecars(&[img1.clone(), img2.clone()], &trash).unwrap();
+        assert_eq!(report.recycled, 3);
+        assert_eq!(report.deleted, 0);
+        assert!(!img1.exists());
+        assert!(!txt1.exists());
+        assert!(!img2.exists());
+
         let _ = fs::remove_dir_all(dir);
     }
 }

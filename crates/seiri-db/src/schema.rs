@@ -48,7 +48,8 @@ CREATE TABLE IF NOT EXISTS media (
     thumb_rel     TEXT,
     rating        TEXT,
     tag_error     TEXT,
-    color_bucket  TEXT
+    color_bucket  TEXT,
+    perceptual_hash INTEGER
 );
 CREATE TABLE IF NOT EXISTS tags (
     id        INTEGER PRIMARY KEY,
@@ -85,10 +86,18 @@ CREATE TABLE IF NOT EXISTS tag_failures (
     reason    TEXT NOT NULL,
     failed_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ignored_duplicate_pairs (
+    media_id_a INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    media_id_b INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    ignored_at TEXT NOT NULL,
+    PRIMARY KEY (media_id_a, media_id_b),
+    CHECK (media_id_a < media_id_b)
+);
 CREATE INDEX IF NOT EXISTS ix_media_taken ON media(taken_at);
 CREATE INDEX IF NOT EXISTS ix_media_kind ON media(kind);
 CREATE INDEX IF NOT EXISTS ix_media_rel ON media(rel_path);
 CREATE INDEX IF NOT EXISTS ix_media_hash ON media(content_hash);
+CREATE INDEX IF NOT EXISTS ix_media_phash ON media(perceptual_hash);
 CREATE INDEX IF NOT EXISTS ix_media_folder ON media(folder_id);
 CREATE INDEX IF NOT EXISTS ix_media_missing ON media(is_missing);
 CREATE INDEX IF NOT EXISTS ix_media_folder_missing_tags ON media(folder_id, is_missing, tag_count);
@@ -106,6 +115,7 @@ pub(crate) fn prepare(conn: &Connection, path: Option<&Path>) -> Result<Migratio
     let version = schema_version(conn)?;
     if version >= 6 {
         let had_failures_table = table_exists(conn, "tag_failures")?;
+        ensure_media_columns(conn)?;
         conn.execute_batch(SCHEMA_V6)?;
         if !had_failures_table {
             backfill_tag_failures(conn)?;
@@ -196,6 +206,13 @@ fn migrate_v5_to_v6(conn: &Connection) -> Result<(), DbError> {
             media_id  INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
             reason    TEXT NOT NULL,
             failed_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS ignored_duplicate_pairs (
+            media_id_a INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+            media_id_b INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+            ignored_at TEXT NOT NULL,
+            PRIMARY KEY (media_id_a, media_id_b),
+            CHECK (media_id_a < media_id_b)
         );",
     )?;
     rebuild_media_tags(&tx)?;
@@ -204,6 +221,7 @@ fn migrate_v5_to_v6(conn: &Connection) -> Result<(), DbError> {
          CREATE INDEX IF NOT EXISTS ix_media_kind ON media(kind);
          CREATE INDEX IF NOT EXISTS ix_media_rel ON media(rel_path);
          CREATE INDEX IF NOT EXISTS ix_media_hash ON media(content_hash);
+         CREATE INDEX IF NOT EXISTS ix_media_phash ON media(perceptual_hash);
          CREATE INDEX IF NOT EXISTS ix_media_folder ON media(folder_id);
          CREATE INDEX IF NOT EXISTS ix_media_missing ON media(is_missing);
          CREATE INDEX IF NOT EXISTS ix_media_folder_missing_tags ON media(folder_id, is_missing, tag_count);
@@ -241,6 +259,7 @@ fn ensure_media_columns(conn: &Connection) -> Result<(), DbError> {
         ("sidecar_mtime", "TEXT"),
         ("tag_error", "TEXT"),
         ("color_bucket", "TEXT"),
+        ("perceptual_hash", "INTEGER"),
     ] {
         if !have.iter().any(|column| column.eq_ignore_ascii_case(name)) {
             conn.execute(&format!("ALTER TABLE media ADD COLUMN {name} {ddl}"), [])?;

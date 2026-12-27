@@ -27,6 +27,7 @@ use crate::bridge_ui::BridgeUiState;
 use crate::gpu_thumbs::GpuThumbCache;
 use crate::lightbox::{self, LightboxState};
 use crate::menu::{MenuItem, OpenMenu, render_menu_overlay};
+use crate::organize_view::{self, OrganizeUiState};
 use crate::preview_pane;
 use crate::quick_actions;
 use crate::settings_view;
@@ -252,6 +253,7 @@ pub struct SeiriShell {
     pub(crate) lightbox: Option<LightboxState>,
     pub(crate) update_state: AppUpdateState,
     pub(crate) tagger_ui: TaggerUiState,
+    pub(crate) organize_ui: OrganizeUiState,
     pub(crate) bridge_ui: BridgeUiState,
     video_poll_active: bool,
 
@@ -462,6 +464,7 @@ impl SeiriShell {
             lightbox: None,
             update_state: AppUpdateState::default(),
             tagger_ui: TaggerUiState::new(window, cx),
+            organize_ui: OrganizeUiState::default(),
             bridge_ui,
             video_poll_active: false,
             search_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
@@ -561,6 +564,9 @@ impl SeiriShell {
                         shell.refresh_preview_sidecar(cx);
                         if matches!(shell.current_tab().section, NavSection::Tagging) {
                             shell.refresh_tagging_dashboard(cx);
+                        }
+                        if matches!(shell.current_tab().section, NavSection::Organize) {
+                            shell.refresh_organize_snapshot(cx);
                         }
                     }
                     Err(err) => {
@@ -743,6 +749,9 @@ impl SeiriShell {
         }
         if matches!(section, NavSection::Tagging) {
             self.refresh_tagging_dashboard(cx);
+        }
+        if matches!(section, NavSection::Organize) {
+            self.refresh_organize_snapshot(cx);
         }
         if section.is_gallery() {
             self.gallery_focus.focus(window, cx);
@@ -2929,6 +2938,7 @@ impl SeiriShell {
                     NavSection::Folder(_) => IconName::Folder,
                     NavSection::Tags => IconName::Tag,
                     NavSection::Tagging => IconName::Sparkles,
+                    NavSection::Organize => IconName::Layers,
                     NavSection::Settings => IconName::Settings,
                 };
                 h_flex()
@@ -3126,6 +3136,14 @@ impl SeiriShell {
                 "Tagging",
                 Some(counts.untagged),
                 NavSection::Tagging,
+                cx,
+            ))
+            .child(self.sidebar_nav_row(
+                "nav-organize",
+                IconName::Layers,
+                "Organize",
+                None,
+                NavSection::Organize,
                 cx,
             ));
 
@@ -4512,6 +4530,7 @@ impl Render for SeiriShell {
             NavSection::Settings => settings_view::render_settings(self, &p, cx),
             NavSection::Tags => tags_view::render_tags_explorer(self, &p, cx),
             NavSection::Tagging => tagging_view::render_tagging_view(self, &p, cx),
+            NavSection::Organize => organize_view::render_organize_view(self, &p, cx),
             _ => self.render_gallery_body(&p, window, cx),
         };
 
@@ -4595,13 +4614,18 @@ impl Render for SeiriShell {
                 if this.shortcuts_open {
                     this.shortcuts_open = false;
                     cx.notify();
-                } else if this.confirm_delete.take().is_some()
+                } else if this.organize_ui.confirm_recycle.take().is_some()
+                    || this.confirm_delete.take().is_some()
                     || this.open_menu.take().is_some()
                     || this.open_popover.take().is_some()
                     || this.search_popup_open
                 {
                     this.search_popup_open = false;
                     cx.notify();
+                } else if matches!(this.current_tab().section, NavSection::Organize)
+                    && this.organize_ui.review_group_idx.is_some()
+                {
+                    this.close_near_review(cx);
                 } else {
                     this.clear_selection(cx);
                 }
