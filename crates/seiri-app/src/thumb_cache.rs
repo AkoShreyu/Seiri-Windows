@@ -4,7 +4,7 @@
 //! ceilings, pixel conversion, and cancellation semantics are verified in unit
 //! tests independently of GPUI window creation.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use seiri_media::ThumbRequest;
 
@@ -82,6 +82,7 @@ pub fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
 pub struct BoundedImageLru<T> {
     slots: HashMap<ThumbCacheKey, CacheSlot<T>>,
     lru: HashMap<ThumbCacheKey, (u64, usize)>,
+    order: BTreeMap<u64, ThumbCacheKey>,
     used_bytes: usize,
     budget_bytes: usize,
     tick: u64,
@@ -97,6 +98,7 @@ impl<T> BoundedImageLru<T> {
         Self {
             slots: HashMap::new(),
             lru: HashMap::new(),
+            order: BTreeMap::new(),
             used_bytes: 0,
             budget_bytes: budget_bytes.max(4 * 1024),
             tick: 0,
@@ -123,7 +125,9 @@ impl<T> BoundedImageLru<T> {
         if is_ready {
             let tick = self.next_tick();
             if let Some((slot_tick, _)) = self.lru.get_mut(key) {
-                *slot_tick = tick;
+                let old = std::mem::replace(slot_tick, tick);
+                self.order.remove(&old);
+                self.order.insert(tick, *key);
             }
         }
         match self.slots.get(key) {
@@ -169,7 +173,8 @@ impl<T> BoundedImageLru<T> {
                 }
                 CacheSlot::Ready(old_img) => {
                     self.ready_count = self.ready_count.saturating_sub(1);
-                    if let Some((_, old_bytes)) = self.lru.remove(&key) {
+                    if let Some((old_tick, old_bytes)) = self.lru.remove(&key) {
+                        self.order.remove(&old_tick);
                         self.used_bytes = self.used_bytes.saturating_sub(old_bytes);
                     }
                     self.total_evictions += 1;
@@ -182,6 +187,7 @@ impl<T> BoundedImageLru<T> {
         let charge = byte_cost.max(1);
         self.slots.insert(key, CacheSlot::Ready(image));
         self.lru.insert(key, (tick, charge));
+        self.order.insert(tick, key);
         self.ready_count += 1;
         self.used_bytes += charge;
         self.evict_over_budget_except(Some(key), &mut evicted);
@@ -213,6 +219,7 @@ impl<T> BoundedImageLru<T> {
             }
         }
         self.lru.clear();
+        self.order.clear();
         self.used_bytes = 0;
         self.ready_count = 0;
         self.pending_count = 0;
@@ -236,16 +243,14 @@ impl<T> BoundedImageLru<T> {
         if self.used_bytes <= self.budget_bytes {
             return;
         }
-        let mut entries: Vec<(ThumbCacheKey, u64)> = self
-            .lru
-            .iter()
-            .filter(|(k, _)| Some(**k) != keep)
-            .map(|(k, &(tick, _))| (*k, tick))
-            .collect();
-        entries.sort_by_key(|(_, tick)| *tick);
-        for (victim, _) in entries {
-            if self.used_bytes <= self.budget_bytes {
+        let mut kept_entry: Option<(u64, ThumbCacheKey)> = None;
+        while self.used_bytes > self.budget_bytes {
+            let Some((tick, victim)) = self.order.pop_first() else {
                 break;
+            };
+            if Some(victim) == keep {
+                kept_entry = Some((tick, victim));
+                continue;
             }
             if let Some((_, bytes)) = self.lru.remove(&victim) {
                 self.used_bytes = self.used_bytes.saturating_sub(bytes);
@@ -255,6 +260,9 @@ impl<T> BoundedImageLru<T> {
                 self.total_evictions += 1;
                 evicted.push(img);
             }
+        }
+        if let Some((tick, key)) = kept_entry {
+            self.order.insert(tick, key);
         }
     }
 }
