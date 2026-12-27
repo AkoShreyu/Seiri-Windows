@@ -271,49 +271,96 @@ pub fn render_settings(
     // 3. Cache Limits
     let disk_cap = shell.settings.cache.disk_limit_mb;
     let mem_cap = shell.settings.cache.memory_limit_mb;
-    let cache_card = section_card(
-        "Cache Limits",
-        "Disk thumbnail cache (default 512 MB, JPEG/QOI) and GPU sprite atlas LRU cap (wired in M4-T01).",
-        p,
-    )
-    .child(
-        h_flex()
-            .gap(px(10.))
-            .flex_wrap()
-            .child(div().text_xs().text_color(p.text_secondary).w(px(150.)).child("Disk Thumbnail Cache"))
-            .children([256u64, 512, 1024, 2048].into_iter().map(|mb| {
-                choice_pill(
-                    ("disk-cap", mb),
-                    format!("{mb} MB"),
-                    disk_cap == mb,
-                    p,
-                    cx.listener(move |this, _, _, cx| {
-                        this.settings.cache.disk_limit_mb = mb;
-                        this.persist_settings();
-                        cx.notify();
-                    }),
+    let cache_desc = match shell.thumb_cache.as_ref() {
+        Some(cache) => {
+            let stats = cache.read(cx).stats();
+            format!(
+                "Disk cache ({} MB cap, JPEG/QOI) · Live GPU atlas: {} textures ({} / {}, {} evictions).",
+                disk_cap,
+                stats.ready_count,
+                seiri_app::state::format_bytes(stats.used_bytes as i64),
+                seiri_app::state::format_bytes(stats.budget_bytes as i64),
+                stats.total_evictions,
+            )
+        }
+        None => "Disk thumbnail cache (default 512 MB, JPEG/QOI) and GPU sprite atlas LRU cap."
+            .to_string(),
+    };
+    let cache_card = section_card("Cache Limits", cache_desc, p)
+        .child(
+            h_flex()
+                .gap(px(10.))
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .w(px(150.))
+                        .child("Disk Thumbnail Cache"),
                 )
-            })),
-    )
-    .child(
-        h_flex()
-            .gap(px(10.))
-            .flex_wrap()
-            .child(div().text_xs().text_color(p.text_secondary).w(px(150.)).child("GPU Texture Cache"))
-            .children([64u64, 128, 256, 512].into_iter().map(|mb| {
-                choice_pill(
-                    ("mem-cap", mb),
-                    format!("{mb} MB"),
-                    mem_cap == mb,
-                    p,
-                    cx.listener(move |this, _, _, cx| {
-                        this.settings.cache.memory_limit_mb = mb;
-                        this.persist_settings();
-                        cx.notify();
-                    }),
+                .children([256u64, 512, 1024, 2048].into_iter().map(|mb| {
+                    choice_pill(
+                        ("disk-cap", mb),
+                        format!("{mb} MB"),
+                        disk_cap == mb,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.settings.cache.disk_limit_mb = mb;
+                            this.persist_settings();
+                            cx.notify();
+                        }),
+                    )
+                })),
+        )
+        .child(
+            h_flex()
+                .gap(px(10.))
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .w(px(150.))
+                        .child("GPU Texture Cache"),
                 )
-            })),
-    );
+                .children([64u64, 128, 256, 512].into_iter().map(|mb| {
+                    choice_pill(
+                        ("mem-cap", mb),
+                        format!("{mb} MB"),
+                        mem_cap == mb,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.settings.cache.memory_limit_mb = mb;
+                            if let Some(ref cache) = this.thumb_cache {
+                                cache.update(cx, |c, cx| c.set_memory_limit_mb(mb, cx));
+                            }
+                            this.persist_settings();
+                            cx.notify();
+                        }),
+                    )
+                }))
+                .child(
+                    h_flex()
+                        .id("clear-gpu-cache")
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(radius::SMALL)
+                        .border(BORDER)
+                        .border_color(p.border)
+                        .text_xs()
+                        .text_color(p.text)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.hover))
+                        .child("Flush GPU Atlas")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(ref cache) = this.thumb_cache {
+                                cache.update(cx, |c, cx| c.clear(cx));
+                            }
+                            this.status_notice = Some("Cleared GPU thumbnail cache".to_string());
+                            cx.notify();
+                        })),
+                ),
+        );
     content = content.child(cache_card);
 
     // 4. Tagger Model Config Placeholder (M6)
@@ -444,7 +491,11 @@ impl SeiriShell {
     }
 }
 
-fn section_card(title: &'static str, subtitle: &'static str, p: &Palette) -> gpui::Div {
+fn section_card(
+    title: &'static str,
+    subtitle: impl Into<gpui::SharedString>,
+    p: &Palette,
+) -> gpui::Div {
     v_flex()
         .max_w(px(780.))
         .p(px(16.))
@@ -463,7 +514,12 @@ fn section_card(title: &'static str, subtitle: &'static str, p: &Palette) -> gpu
                         .text_color(p.text)
                         .child(title),
                 )
-                .child(div().text_xs().text_color(p.text_secondary).child(subtitle)),
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child(subtitle.into()),
+                ),
         )
 }
 

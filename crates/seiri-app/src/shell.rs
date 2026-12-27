@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement, Pixels, Point, Render,
-    Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    canvas, div, hsla, px,
+    InteractiveElement, IntoElement, KeyBinding, MouseButton, ObjectFit, ParentElement, Pixels,
+    Point, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage as _, Subscription, Window, canvas, div, hsla, img, px,
 };
 use seiri_core::{GalleryLayoutMode, MediaItem, MediaKind, Settings};
 use seiri_db::{FolderRecord, LibraryCounts};
@@ -18,6 +18,7 @@ use seiri_ui::scrollbar::{Scrollbar, ScrollbarMode};
 use seiri_ui::tokens::{BORDER, icon, radius, space, typography};
 use seiri_ui::{BackdropMode, FluentBuilder as _, Icon, IconName, Palette, h_flex, themes, v_flex};
 
+use crate::gpu_thumbs::GpuThumbCache;
 use crate::menu::{MenuItem, OpenMenu, render_menu_overlay};
 use crate::settings_view;
 use seiri_app::library::{
@@ -84,6 +85,7 @@ pub struct SeiriShell {
 
     pub(crate) snapshot: LibrarySnapshot,
     pub(crate) visible_items: Vec<MediaItem>,
+    pub(crate) thumb_cache: Option<Entity<GpuThumbCache>>,
     pub(crate) scanning: bool,
     pub(crate) status_notice: Option<String>,
     pub(crate) watchers: WatcherPool,
@@ -156,6 +158,28 @@ impl SeiriShell {
                 }
             });
 
+        let cache_dir = seiri_app::data_directory().join("thumbs");
+        let mem_mb = settings.cache.memory_limit_mb;
+        let disk_mb = settings.cache.disk_limit_mb;
+        let mut subscriptions = vec![sub_search, sub_accent];
+        let mut thumb_error = None;
+        let thumb_cache = match GpuThumbCache::new(db_path.clone(), cache_dir, mem_mb, disk_mb) {
+            Ok(cache) => {
+                let entity = cx.new(|cx| {
+                    let mut cache = cache;
+                    cache.start_pump(cx);
+                    cache
+                });
+                subscriptions.push(cx.observe(&entity, |_, _, cx| cx.notify()));
+                Some(entity)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to start thumbnail pool");
+                thumb_error = Some(err);
+                None
+            }
+        };
+
         let mut shell = Self {
             db_path,
             settings,
@@ -174,12 +198,13 @@ impl SeiriShell {
                 folder_roots: std::collections::HashMap::new(),
             },
             visible_items: Vec::new(),
+            thumb_cache,
             scanning: false,
-            status_notice: None,
+            status_notice: thumb_error.map(|e| format!("Thumbnail cache unavailable: {e}")),
             watchers: WatcherPool::new(),
             search_input,
             accent_input,
-            _subscriptions: vec![sub_search, sub_accent],
+            _subscriptions: subscriptions,
             sidebar_scroll: ScrollHandle::new(),
             content_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
@@ -260,6 +285,9 @@ impl SeiriShell {
                         }
                         shell.visible_items = visible;
                         shell.snapshot = snap;
+                        if let Some(ref cache) = shell.thumb_cache {
+                            cache.update(cx, |c, cx| c.bump_generation(cx));
+                        }
                         shell.refresh_preview_sidecar(cx);
                     }
                     Err(err) => {
@@ -1748,6 +1776,25 @@ impl SeiriShell {
                     };
                     let item_for_ctx = item.clone();
                     let open_path_opt = abs_path_for(item, &self.snapshot.folder_roots);
+                    let edge_px = self.settings.gallery.thumbnail_px;
+                    let thumb_img = self.thumb_cache.as_ref().and_then(|cache| {
+                        cache.update(cx, |c, cx| {
+                            c.get_or_request(item, open_path_opt.as_deref(), edge_px, cx)
+                        })
+                    });
+                    let leading_thumb: AnyElement = match thumb_img {
+                        Some(im) => div()
+                            .size(px(28.))
+                            .rounded(radius::SMALL)
+                            .overflow_hidden()
+                            .flex_shrink_0()
+                            .child(img(im).size_full().object_fit(ObjectFit::Cover))
+                            .into_any_element(),
+                        None => Icon::new(kind_icon)
+                            .size(icon::MD)
+                            .text_color(p.accent)
+                            .into_any_element(),
+                    };
 
                     stack = stack.child(
                         h_flex()
@@ -1765,7 +1812,7 @@ impl SeiriShell {
                             .bg(if selected { p.selection } else { p.tile_bg })
                             .cursor_pointer()
                             .hover(|s| s.bg(if selected { p.selection } else { p.tile_hover }))
-                            .child(Icon::new(kind_icon).size(icon::MD).text_color(p.accent))
+                            .child(leading_thumb)
                             .child(
                                 div()
                                     .flex_1()

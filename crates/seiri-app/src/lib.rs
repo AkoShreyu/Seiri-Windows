@@ -2,6 +2,7 @@
 
 pub mod library;
 pub mod state;
+pub mod thumb_cache;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

@@ -260,6 +260,15 @@ fn encode(thumb: &RgbaThumb) -> Result<(Vec<u8>, &'static str), MediaError> {
 }
 
 fn decode_file(path: &Path) -> Result<RgbaThumb, MediaError> {
+    decode_cached_thumb(path)
+}
+
+/// Decode a cached `.jpg` or `.qoi` thumbnail file back into RGBA pixels.
+///
+/// # Errors
+///
+/// Returns an I/O or decode error if the cache file cannot be read or decoded.
+pub fn decode_cached_thumb(path: &Path) -> Result<RgbaThumb, MediaError> {
     let bytes = fs::read(path)?;
     if path.extension().and_then(|ext| ext.to_str()) == Some("qoi") {
         let (header, pixels) = qoi::decode_to_vec(&bytes)

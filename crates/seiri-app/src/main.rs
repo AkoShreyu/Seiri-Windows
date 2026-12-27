@@ -6,6 +6,8 @@
 #[cfg(windows)]
 mod gpu;
 #[cfg(windows)]
+mod gpu_thumbs;
+#[cfg(windows)]
 mod menu;
 #[cfg(windows)]
 mod settings_view;

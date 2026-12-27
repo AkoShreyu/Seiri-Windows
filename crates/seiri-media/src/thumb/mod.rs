@@ -10,7 +10,7 @@ mod pool;
 #[cfg(windows)]
 pub use decode::fit_size;
 pub use decode::{DEFAULT_EDGE_PX, RgbaThumb, decode_thumbnail};
-pub use disk::{DiskStats, ThumbDisk, ThumbKey};
+pub use disk::{DiskStats, ThumbDisk, ThumbKey, decode_cached_thumb};
 pub use pool::{
     FileThumbnailSource, ThumbDone, ThumbOutcome, ThumbPool, ThumbRequest, ThumbnailSource,
 };
