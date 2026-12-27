@@ -1,8 +1,8 @@
 # STATUS.md — Live Multi-Agent Tracker
 
-> **Last Updated:** 2026-12-27 13:30 IST (2026-12-27 08:00 UTC)  
+> **Last Updated:** 2026-12-27 14:20 IST (2026-12-27 08:50 UTC)  
 > **Current Version:** `0.2.0-beta.0` (Windows pre-release tagged `v0.2.0-beta.0` with local AI tagging & CLIP Find Similar)  
-> **Current Milestone:** `M7 — seiri-bridge Android Companion Protocol Parity` (M0–M6 complete; `v0.2.0-beta.0` released)
+> **Current Milestone:** `M7 Complete — seiri-bridge Android Companion Protocol Parity` (M0–M7 complete; ready for `v0.2.0-beta.1` & M8)
 
 ---
 
@@ -12,7 +12,7 @@
 
 | Task ID | Agent | Branch | Started (UTC / IST) | Notes |
 | --- | --- | --- | --- | --- |
-| *(none)* | — | — | — | — |
+| *(none)* | — | — | — | Ready for `v0.2.0-beta.1` cut or M8 |
 
 ---
 
@@ -27,7 +27,7 @@
 | **M4** | Gallery Views (Grid, River, Masonry) & Search UX | Complete | 5 / 5 | `0.1.0-alpha.4` |
 | **M5** | Preview Pane, Overlay-HWND Video, Lightbox & In-App Updater | Complete | 7 / 7 | `0.1.0-alpha.5` (**first testable release**) |
 | **M6** | Local AI Tagging Worker (ONNX + DirectML) & Tag UI | Complete | 5 / 5 | `0.2.0-beta.0` |
-| **M7** | `seiri-bridge` Android Companion Protocol Parity | Not Started | 0 / 3 | `0.2.0-beta.1` |
+| **M7** | `seiri-bridge` Android Companion Protocol Parity | Complete | 3 / 3 | `0.2.0-beta.1` |
 | **M8** | Packaging, Legacy Migration, Polish & v1.0 Release | Not Started | 0 / 4 | `1.0.0` |
 | **M9** | *(Deferred)* Natural-Language-to-Danbooru-Tags Search | Deferred | 0 / 3 | `1.1.0+` |
 
@@ -71,6 +71,9 @@
 | `M6-T03` | Worker IPC supervisor (`WorkerSupervisor` + stdio JSON-lines), batch queue manager (pause/resume/cancel/priority, crash restart recovery), Union-Max merge preserving `source = 'manual'`, & CLIP batch indexing | Antigravity | `8063d0d` | 2026-12-27 | `cargo clippy -p seiri-tagger --all-targets -- -D warnings` clean; `cargo test -p seiri-tagger` (12 unit + 3 `supervisor_queue` integration tests incl. 500-item manual-preservation retag & mid-batch crash recovery) |
 | `M6-T04` | Tagging Queue & Model Manager UI in `seiri-app` (model download/delete/enable, custom ONNX picker, Danbooru graph sync, threshold sliders, live progress/throughput/log, gallery/preview/search live refresh) & release DML packaging | Antigravity | `f69e404` | 2026-12-27 | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (287 passed), live `seiri.exe` launch verified (`No crash.log`) |
 | `M6-T05` | End-to-end CLIP ViT-B/32 "Find Similar" wired from Preview Pane & context menu via on-demand worker inference and removable similarity chip (`<100 ms` cosine ranking) | Antigravity | `f69e404` | 2026-12-27 | `cargo test --workspace` (`clip_cosine_similarity_ranks_5k_512d_vectors_under_100ms` passed in `seiri-db`, 287 total) |
+| `M7-T01` | `crates/seiri-bridge`: `JobStore` SQLite schema, persistent ECDSA P-256 `CertStore` (DPAPI key protection + SPKI pin), `MdnsAdvertiser` (`_seiribridge._tcp.local`), `SidecarProfiles`, & `BridgeSettings` | Antigravity | `6efbb7e` | 2026-12-27 | `cargo fmt --all -- --check`, `cargo clippy -p seiri-bridge -p seiri-core --all-targets -- -D warnings`, `cargo test -p seiri-bridge` (13 passed) |
+| `M7-T02` | Full `seiri-bridge-contract/1.0` HTTPS REST API (`axum` + `tokio-rustls`), `LanFilter`, `ImageSniffer`, `SpoolManager`, `BackupStore` (`BackupPathSanitizer` + desktop sidecars), `PairingService` (HMAC + QR), `JobEngine` + `WorkerTaggerBackend`, & ported contract suite | Antigravity | `05ab3a5` | 2026-12-27 | `cargo fmt --all -- --check`, `cargo clippy -p seiri-bridge --all-targets -- -D warnings`, `cargo test -p seiri-bridge` (19 unit + 5 integration tests passed) |
+| `M7-T03` | Bridge Pairing & Settings UI in `seiri-app` (enable toggle, port & backup folder config, 6-digit code + QR + countdown, SPKI fingerprint, paired devices + revoke/flags, live job status & status bar chip, graceful shutdown on exit & updater handoff) | Antigravity | `cd56d11` | 2026-12-27 | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (316 passed), live `seiri.exe` HTTPS `/v1/info` `200 OK` & Settings UI verified (no `crash.log`) |
 
 ---
 
@@ -78,8 +81,8 @@
 
 Tasks whose dependencies are satisfied and can be claimed immediately:
 
-1. **Beta cut (`0.2.0-beta.0`, when user directs):** Review M6 on `main`, then bump version to `0.2.0-beta.0` (`./scripts/bump-version.ps1 0.2.0-beta.0`) and tag `v0.2.0-beta.0`.
-2. **`M7-T01`–`M7-T03` (`seiri-bridge` Android Companion Protocol Parity):** Self-signed ECDSA TLS + cert pinning + mDNS (`M7-T01`), REST endpoints `/v1/info`, `/v1/pair`, `/v1/devices/me`, `/v1/jobs/**` matching `seiri-bridge-contract/1.0` (`M7-T02`), and Bridge Status & Pairing UI in `seiri-app` (`M7-T03`).
+1. **Beta cut (`0.2.0-beta.1`, when user directs):** Review M7 on `main`, then bump version to `0.2.0-beta.1` (`./scripts/bump-version.ps1 0.2.0-beta.1`) and tag `v0.2.0-beta.1`.
+2. **`M8-T01`–`M8-T04` (Packaging, Legacy Migration, Polish & v1.0 Release):** MSIX/Velopack packaging, Legacy migration wizard, UI/keyboard polish, and v1.0.0 release prep.
 
 ### Handoff Notes for Next Agent
 - Both reference repositories are available locally on this Windows machine:

@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **`seiri-bridge` Android Companion Protocol Parity (`M7-T01`–`M7-T03`):**
+  - Added `crates/seiri-bridge` with SQLite `JobStore` (`bridge_meta`, `devices`, `jobs`, `job_items`, `results`, `backup_index`), persistent ECDSA P-256 `CertStore` (Windows DPAPI key protection + SPKI SHA-256 pinning), and `_seiribridge._tcp.local` mDNS LAN advertisement (`BridgeSettings` in `seiri-core`).
+  - Implemented the complete `seiri-bridge-contract/1.0` HTTPS REST API (`axum` + `tokio-rustls`: `/v1/info`, `/v1/pair`, `/v1/devices/me`, `/v1/jobs/**`), LAN/Tailscale IP filtering, magic-byte image sniffing, spool quota cleanup, `BackupStore` (`BackupPathSanitizer` + desktop `.txt` sidecar generation), `PairingService` (6-digit code + QR payload/rasterizer), `JobEngine` wired to `seiri-tagger`'s `WorkerSupervisor`, and ported contract integration tests (`tests/contract.rs`).
+  - Added the Android Companion Bridge Settings card & live status bar indicator in `seiri-app` (enable toggle, port/Tailscale/backup folder config, 6-digit code + QR display w/ countdown, SPKI fingerprint, paired devices list + revoke/approval controls, live job queue, and graceful shutdown on exit and updater handoff).
+
 ### Fixed
 - **`.txt` sidecar import on scan & watch (`seiri-media`, `seiri-db`, `seiri-app`):**
   - `scan_roots` and `sync_paths` now parse adjacent Danbooru `.txt` sidecar files with `read_sidecar()`, import non-rating tags (`source = 'sidecar'`, `confidence = 1.0`), update `media.rating` from `rating:` entries, backfill existing libraries where `media_tags` has no `sidecar` rows even when media `mtime` is unchanged, and clear only `source = 'sidecar'` tags when a `.txt` sidecar is removed (preserving `manual` and `model` tags).
