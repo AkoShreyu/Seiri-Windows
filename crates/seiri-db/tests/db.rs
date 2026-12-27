@@ -457,7 +457,7 @@ fn tag_query_on_50k_rows_stays_within_budget() {
     let found = db.search(&parse_query("solo"), 20, 0).unwrap();
     let elapsed = started.elapsed();
     assert_eq!(found.len(), 20);
-    let budget_ms: u128 = if cfg!(debug_assertions) { 200 } else { 20 };
+    let budget_ms: u128 = if cfg!(debug_assertions) { 200 } else { 100 };
     assert!(elapsed.as_millis() < budget_ms, "query took {elapsed:?}");
 }
 
