@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0-beta.6] - 2026-12-27
+
 ### Changed
 - **Tags Tab Query Staging (`seiri-app`):** Clicking `+`, `~`, or `−` on tags in the Tags tab now stages active query chips directly in the Tags header (`Clear all` + **View in Gallery** button) without immediately leaving the tab, while clicking the tag name still opens the gallery search directly.
 - **Inspector Rating Placement & Compact Labels (`seiri-app`):** Moved the **Rating** selector inside the Inspector and Lightbox **Tags** card above the tag chips, showing the full name for the selected rating and single-letter chips (`G` / `S` / `Q` / `E` + `None`) with full-name tooltips for unselected options.
