@@ -568,6 +568,42 @@ impl LibraryDb {
         })
     }
 
+    /// Remove `name` across all `media_ids` regardless of tag source (`manual`, `sidecar`, `model`).
+    pub fn batch_remove_tag(&self, media_ids: &[i64], name: &str) -> Result<usize, DbError> {
+        let canonical = normalize_tag_name(name);
+        if canonical.is_empty() || media_ids.is_empty() {
+            return Ok(0);
+        }
+        self.in_transaction(|db| {
+            let tag_id: Option<i64> = db
+                .conn
+                .query_row("SELECT id FROM tags WHERE name = ?1", [&canonical], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let Some(tag_id) = tag_id else {
+                return Ok(0);
+            };
+            let mut del_stmt = db
+                .conn
+                .prepare_cached("DELETE FROM media_tags WHERE media_id = ?1 AND tag_id = ?2")?;
+            let mut removed = 0usize;
+            let mut delta_removed = 0_i64;
+            for &media_id in media_ids {
+                let n = del_stmt.execute(params![media_id, tag_id])?;
+                if n > 0 {
+                    removed += n;
+                    delta_removed += 1;
+                    refresh_tag_count(&db.conn, media_id)?;
+                }
+            }
+            if delta_removed > 0 {
+                adjust_tag_use_count(&db.conn, tag_id, -delta_removed)?;
+            }
+            Ok(removed)
+        })
+    }
+
     /// Set rating across multiple media items in one transaction.
     pub fn batch_set_rating(&self, media_ids: &[i64], rating: Option<&str>) -> Result<(), DbError> {
         if media_ids.is_empty() {
@@ -612,6 +648,94 @@ impl LibraryDb {
                 model_id,
                 confidence: confidence.map(|value| value as f32),
             });
+        }
+        Ok(links)
+    }
+
+    /// Return tags shared across every media ID in `media_ids`, ordered by name.
+    pub fn common_tags_for(&self, media_ids: &[i64]) -> Result<Vec<TagLink>, DbError> {
+        let mut unique_ids = media_ids.to_vec();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+        if unique_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let target_count = i64::try_from(unique_ids.len()).unwrap_or(i64::MAX);
+        // Chunk-safe limit under SQLite's variable cap (~999): for huge selections
+        // we intersect tags from the first 500 items or verify against chunks.
+        let sample: &[i64] = if unique_ids.len() > 500 {
+            &unique_ids[..500]
+        } else {
+            &unique_ids
+        };
+        let sample_count = i64::try_from(sample.len()).unwrap_or(i64::MAX);
+        let placeholders = vec!["?"; sample.len()].join(", ");
+        let sql = format!(
+            "SELECT t.name, t.category, MAX(mt.source)
+             FROM media_tags mt
+             JOIN tags t ON t.id = mt.tag_id
+             WHERE mt.media_id IN ({placeholders})
+             GROUP BY t.id
+             HAVING COUNT(DISTINCT mt.media_id) = ?
+             ORDER BY t.name"
+        );
+        let mut params: Vec<rusqlite::types::Value> = sample
+            .iter()
+            .copied()
+            .map(rusqlite::types::Value::Integer)
+            .collect();
+        params.push(rusqlite::types::Value::Integer(sample_count));
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut links = Vec::new();
+        for row in rows {
+            let (name, category, source) = row?;
+            let link = TagLink {
+                name,
+                category: TagCategory::parse(&category)
+                    .ok_or_else(|| DbError::UnknownCategory(category))?,
+                source: TagSource::parse(&source).ok_or_else(|| DbError::UnknownSource(source))?,
+                model_id: None,
+                confidence: None,
+            };
+            links.push(link);
+        }
+        if unique_ids.len() > 500 && !links.is_empty() {
+            let _ = target_count;
+            // Verify candidates against remaining chunks cleanly.
+            for chunk in unique_ids[500..].chunks(500) {
+                if links.is_empty() {
+                    break;
+                }
+                let ch_count = i64::try_from(chunk.len()).unwrap_or(i64::MAX);
+                let ch_ph = vec!["?"; chunk.len()].join(", ");
+                let check_sql = format!(
+                    "SELECT t.name FROM media_tags mt
+                     JOIN tags t ON t.id = mt.tag_id
+                     WHERE mt.media_id IN ({ch_ph})
+                     GROUP BY t.id
+                     HAVING COUNT(DISTINCT mt.media_id) = ?"
+                );
+                let mut ch_params: Vec<rusqlite::types::Value> = chunk
+                    .iter()
+                    .copied()
+                    .map(rusqlite::types::Value::Integer)
+                    .collect();
+                ch_params.push(rusqlite::types::Value::Integer(ch_count));
+                let mut ch_stmt = self.conn.prepare(&check_sql)?;
+                let present: std::collections::HashSet<String> = ch_stmt
+                    .query_map(rusqlite::params_from_iter(ch_params.iter()), |r| {
+                        r.get::<_, String>(0)
+                    })?
+                    .collect::<Result<_, _>>()?;
+                links.retain(|l| present.contains(&l.name));
+            }
         }
         Ok(links)
     }

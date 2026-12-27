@@ -5,8 +5,10 @@ use std::path::Path;
 
 pub use seiri_core::{
     GalleryLayoutMode, Group, GroupField, GroupInput, GroupMode, MediaItem, MediaKind, QueryExpr,
-    Rating, SortDir, SortKey, group_label, group_stable, parse_query, sort_natural,
+    QuickAction, Rating, SortDir, SortKey, group_label, group_stable, parse_query, sort_natural,
 };
+
+use crate::query_ux::{SearchTagChip, compile_search_chips};
 
 /// Active navigation destination in the left sidebar / tab.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -171,6 +173,7 @@ pub struct TabState {
     pub group_by: GroupMode,
     pub random_seed: u64,
     pub filters: QuickFilters,
+    pub search_chips: Vec<SearchTagChip>,
     pub search_text: String,
     pub similar_to: Option<(i64, String)>,
     pub selected_ids: HashSet<i64>,
@@ -189,6 +192,7 @@ impl TabState {
             group_by: GroupMode::None,
             random_seed: 0x9E37_79B9_7F4A_7C15 ^ id,
             filters: QuickFilters::default(),
+            search_chips: Vec::new(),
             search_text: String::new(),
             similar_to: None,
             selected_ids: HashSet::new(),
@@ -218,6 +222,18 @@ pub fn build_query_expr(
     filters: &QuickFilters,
     search_text: &str,
 ) -> QueryExpr {
+    build_query_expr_with_chips(section, filters, &[], search_text)
+}
+
+/// Build a structured [`QueryExpr`] combining sidebar destination, quick filters,
+/// structured tag chips, and optional fallback query text.
+#[must_use]
+pub fn build_query_expr_with_chips(
+    section: &NavSection,
+    filters: &QuickFilters,
+    search_chips: &[SearchTagChip],
+    search_text: &str,
+) -> QueryExpr {
     let mut clauses = Vec::new();
     if matches!(section, NavSection::Favorites) {
         clauses.push(QueryExpr::Favorite(true));
@@ -236,9 +252,13 @@ pub fn build_query_expr(
     if let Some(rating) = filters.rating.to_rating() {
         clauses.push(QueryExpr::Rating(rating));
     }
-    let trimmed = search_text.trim();
-    if !trimmed.is_empty() {
-        clauses.push(parse_query(trimmed));
+    if !search_chips.is_empty() {
+        clauses.extend(compile_search_chips(search_chips));
+    } else {
+        let trimmed = search_text.trim();
+        if !trimmed.is_empty() {
+            clauses.push(parse_query(trimmed));
+        }
     }
     match clauses.len() {
         0 => QueryExpr::And(Vec::new()),

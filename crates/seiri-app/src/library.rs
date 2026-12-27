@@ -22,7 +22,9 @@ use seiri_tagger::protocol::{HelloModelSpec, WorkerRequest};
 use seiri_tagger::queue::{TagPriority, TagWorkItem};
 use seiri_tagger::supervisor::{WorkerSupervisor, resolve_worker_exe_path};
 
-use crate::state::{NavSection, TabState, build_query_expr, sort_and_group_items_with_seed};
+use crate::state::{
+    NavSection, TabState, build_query_expr_with_chips, sort_and_group_items_with_seed,
+};
 
 /// Snapshot of library data returned from a background query.
 #[derive(Debug, Clone)]
@@ -168,7 +170,12 @@ pub fn query_snapshot(
     }
 
     let (items, similarity_ranked) = if tab.section.is_gallery() {
-        let expr = build_query_expr(&tab.section, &tab.filters, &tab.search_text);
+        let expr = build_query_expr_with_chips(
+            &tab.section,
+            &tab.filters,
+            &tab.search_chips,
+            &tab.search_text,
+        );
         let mut raw = db
             .search(&expr, 1_000_000, 0)
             .map_err(|err| err.to_string())?;
@@ -317,6 +324,23 @@ pub fn batch_remove_manual_tags(
         .map_err(|err| err.to_string())
 }
 
+/// Remove a tag (any source) across multiple selected items.
+pub fn batch_remove_all_tags(
+    db_path: &Path,
+    media_ids: &[i64],
+    name: &str,
+) -> Result<usize, String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    db.batch_remove_tag(media_ids, name)
+        .map_err(|err| err.to_string())
+}
+
+/// Load common tags shared across all selected media items off the UI thread.
+pub fn load_common_tags(db_path: &Path, media_ids: &[i64]) -> Result<Vec<TagLink>, String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    db.common_tags_for(media_ids).map_err(|err| err.to_string())
+}
+
 /// Update rating (`Some("general")`..`Some("explicit")` or `None`) for one or more items (`M5-T02`).
 pub fn set_items_rating(
     db_path: &Path,
@@ -387,18 +411,20 @@ pub fn reveal_media_file(path: &Path) -> Result<(), String> {
     reveal_path(path).map_err(|err| err.to_string())
 }
 
-/// Copy one or more media paths (`CF_HDROP` + text list on Windows).
-pub fn copy_media_paths(paths: &[PathBuf]) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        seiri_media::copy_paths(&seiri_media::WindowsClipboard, paths)
-            .map_err(|err| err.to_string())
-    }
-    #[cfg(not(windows))]
-    {
-        let store = seiri_media::MemoryClipboard::new();
-        seiri_media::copy_paths(&store, paths).map_err(|err| err.to_string())
-    }
+/// Copy a single image (real DIB bitmap + `CF_HDROP`) or multiple/video files (`CF_HDROP`).
+/// Returns `Ok(true)` when an image bitmap was copied.
+pub fn copy_media_paths(paths: &[PathBuf]) -> Result<bool, String> {
+    seiri_media::copy_media_items(paths).map_err(|err| err.to_string())
+}
+
+/// Copy clean display file paths as plain text to the clipboard.
+pub fn copy_paths_as_text(paths: &[PathBuf]) -> Result<(), String> {
+    let text = paths
+        .iter()
+        .map(|p| seiri_core::display_path(p))
+        .collect::<Vec<_>>()
+        .join("\n");
+    seiri_media::copy_text_to_clipboard(&text).map_err(|err| err.to_string())
 }
 
 /// Read sidecar `.txt` tags for a media file (returns empty if no `.txt` sidecar exists).

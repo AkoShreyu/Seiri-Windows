@@ -548,7 +548,6 @@ pub(crate) fn render_lightbox(
                             .child(render_tags_section(
                                 shell,
                                 vec![item_id],
-                                abs.map(|path| (item_id, path)),
                                 &inspector.tags,
                                 p,
                                 cx,

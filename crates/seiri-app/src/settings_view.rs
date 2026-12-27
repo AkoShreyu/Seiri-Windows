@@ -5,12 +5,13 @@ use gpui::{
     AnyElement, AppContext, Context, InteractiveElement, IntoElement, ParentElement, Role,
     StatefulInteractiveElement, Styled, div, px, rgb,
 };
-use seiri_core::UpdateChannel;
+use seiri_core::{QuickAction, UpdateChannel};
 use seiri_ui::input::Input;
 use seiri_ui::scrollbar::{Scrollbar, ScrollbarMode};
 use seiri_ui::tokens::{BORDER, icon, radius, space, typography};
 use seiri_ui::{BackdropMode, FluentBuilder as _, Icon, IconName, Palette, h_flex, themes, v_flex};
 
+use crate::quick_actions;
 use crate::shell::SeiriShell;
 
 fn accent_input_menu(
@@ -288,7 +289,11 @@ pub fn render_settings(
         );
     content = content.child(theme_card);
 
-    // 3. Cache Limits
+    // 3. Quick Actions Customization
+    let quick_actions_card = render_quick_actions_settings_card(shell, p, cx);
+    content = content.child(quick_actions_card);
+
+    // 4. Cache Limits
     let disk_cap = shell.settings.cache.disk_limit_mb;
     let mem_cap = shell.settings.cache.memory_limit_mb;
     let cache_desc = match shell.thumb_cache.as_ref() {
@@ -540,6 +545,252 @@ impl SeiriShell {
         })
         .detach();
     }
+}
+
+fn render_quick_actions_settings_card(
+    shell: &SeiriShell,
+    p: &Palette,
+    cx: &mut Context<SeiriShell>,
+) -> gpui::Div {
+    #[derive(Clone, Copy)]
+    enum TargetBar {
+        Inspector,
+        SelectionBar,
+    }
+
+    let render_bar_editor = |target: TargetBar,
+                             heading: &'static str,
+                             subtitle: &'static str,
+                             current: Vec<QuickAction>| {
+        let mut ordered = current.clone();
+        for &act in QuickAction::ALL {
+            if !ordered.contains(&act) {
+                ordered.push(act);
+            }
+        }
+        let id_prefix = match target {
+            TargetBar::Inspector => "qa-insp",
+            TargetBar::SelectionBar => "qa-sel",
+        };
+        let mut box_col = v_flex()
+            .p(px(12.))
+            .gap(px(8.))
+            .rounded(radius::SMALL)
+            .bg(p.tile_bg)
+            .border(BORDER)
+            .border_color(p.border)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(heading),
+                            )
+                            .child(div().text_xs().text_color(p.text_tertiary).child(subtitle)),
+                    )
+                    .child(action_chip(
+                        (id_prefix, 9999u64),
+                        "Reset to defaults",
+                        IconName::RotateCcw,
+                        false,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            match target {
+                                TargetBar::Inspector => {
+                                    this.settings.gallery.inspector_actions =
+                                        QuickAction::default_inspector();
+                                }
+                                TargetBar::SelectionBar => {
+                                    this.settings.gallery.selection_bar_actions =
+                                        QuickAction::default_selection_bar();
+                                }
+                            }
+                            this.persist_settings();
+                            cx.notify();
+                        }),
+                    )),
+            );
+
+        let visible_len = current.len();
+        for (row_ix, &action) in ordered.iter().enumerate() {
+            let pos = current.iter().position(|&a| a == action);
+            let enabled = pos.is_some();
+            let can_up = pos.is_some_and(|i| i > 0);
+            let can_down = pos.is_some_and(|i| i + 1 < visible_len);
+            let icon_name = quick_actions::action_icon(action);
+
+            box_col = box_col.child(
+                h_flex()
+                    .h(px(30.))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .items_center()
+                    .rounded(radius::SMALL)
+                    .bg(if enabled {
+                        p.selection.opacity(0.45)
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .border(BORDER)
+                    .border_color(if enabled {
+                        p.border
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .child(
+                        h_flex()
+                            .id((id_prefix, row_ix as u64))
+                            .flex_1()
+                            .gap(px(8.))
+                            .items_center()
+                            .cursor_pointer()
+                            .child(
+                                div()
+                                    .size(px(16.))
+                                    .rounded(px(4.))
+                                    .border(BORDER)
+                                    .border_color(if enabled { p.accent } else { p.border })
+                                    .bg(if enabled { p.accent } else { p.tile_bg })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(enabled, |d| {
+                                        d.child(
+                                            Icon::new(IconName::Check)
+                                                .size(px(10.))
+                                                .text_color(p.accent_text),
+                                        )
+                                    }),
+                            )
+                            .child(Icon::new(icon_name).size(icon::XS).text_color(if enabled {
+                                p.text
+                            } else {
+                                p.text_tertiary
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if enabled { p.text } else { p.text_secondary })
+                                    .child(action.label()),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let list = match target {
+                                    TargetBar::Inspector => {
+                                        &mut this.settings.gallery.inspector_actions
+                                    }
+                                    TargetBar::SelectionBar => {
+                                        &mut this.settings.gallery.selection_bar_actions
+                                    }
+                                };
+                                if let Some(ix) = list.iter().position(|&a| a == action) {
+                                    list.remove(ix);
+                                } else {
+                                    list.push(action);
+                                }
+                                this.persist_settings();
+                                cx.notify();
+                            })),
+                    )
+                    .when(enabled, |d| {
+                        let up_ix = pos.unwrap_or(0);
+                        d.child(
+                            div()
+                                .id((id_prefix, 1000u64 + row_ix as u64))
+                                .size(px(24.))
+                                .rounded(radius::SMALL)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(!can_up, |b| b.opacity(0.3))
+                                .when(can_up, |b| {
+                                    b.cursor_pointer().hover(|s| s.bg(p.hover)).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            let list = match target {
+                                                TargetBar::Inspector => {
+                                                    &mut this.settings.gallery.inspector_actions
+                                                }
+                                                TargetBar::SelectionBar => {
+                                                    &mut this.settings.gallery.selection_bar_actions
+                                                }
+                                            };
+                                            if up_ix > 0 && up_ix < list.len() {
+                                                list.swap(up_ix, up_ix - 1);
+                                                this.persist_settings();
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                })
+                                .child(
+                                    Icon::new(IconName::ArrowUp)
+                                        .size(icon::XS)
+                                        .text_color(p.text_secondary),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id((id_prefix, 2000u64 + row_ix as u64))
+                                .size(px(24.))
+                                .rounded(radius::SMALL)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(!can_down, |b| b.opacity(0.3))
+                                .when(can_down, |b| {
+                                    b.cursor_pointer().hover(|s| s.bg(p.hover)).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            let list = match target {
+                                                TargetBar::Inspector => {
+                                                    &mut this.settings.gallery.inspector_actions
+                                                }
+                                                TargetBar::SelectionBar => {
+                                                    &mut this.settings.gallery.selection_bar_actions
+                                                }
+                                            };
+                                            if up_ix + 1 < list.len() {
+                                                list.swap(up_ix, up_ix + 1);
+                                                this.persist_settings();
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                })
+                                .child(
+                                    Icon::new(IconName::ArrowDown)
+                                        .size(icon::XS)
+                                        .text_color(p.text_secondary),
+                                ),
+                        )
+                    }),
+            );
+        }
+        box_col
+    };
+
+    section_card(
+        "Quick Actions",
+        "Choose which icon buttons appear on the Inspector bar and the bottom floating selection bar; remaining actions live under ⋯.",
+        p,
+    )
+    .child(render_bar_editor(
+        TargetBar::Inspector,
+        "Inspector Quick Actions",
+        "Visible icon buttons in the right Inspector pane",
+        shell.settings.gallery.inspector_actions.clone(),
+    ))
+    .child(render_bar_editor(
+        TargetBar::SelectionBar,
+        "Floating Selection Bar Quick Actions",
+        "Visible icon buttons in the bottom floating selection bar",
+        shell.settings.gallery.selection_bar_actions.clone(),
+    ))
 }
 
 fn section_card(

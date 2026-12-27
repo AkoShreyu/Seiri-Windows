@@ -204,6 +204,93 @@ impl GroupMode {
     }
 }
 
+/// Quick action buttons configurable for the Inspector action row and
+/// the bottom floating selection bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QuickAction {
+    Lightbox,
+    Open,
+    Favorite,
+    Copy,
+    Reveal,
+    FindSimilar,
+    TagRetag,
+    MoveToTrash,
+    DeletePermanently,
+    ExportSidecar,
+    CopyPath,
+}
+
+impl QuickAction {
+    pub const ALL: &[Self] = &[
+        Self::Lightbox,
+        Self::Open,
+        Self::Favorite,
+        Self::Copy,
+        Self::Reveal,
+        Self::FindSimilar,
+        Self::TagRetag,
+        Self::MoveToTrash,
+        Self::DeletePermanently,
+        Self::ExportSidecar,
+        Self::CopyPath,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Lightbox => "Lightbox",
+            Self::Open => "Open",
+            Self::Favorite => "Favorite",
+            Self::Copy => "Copy",
+            Self::Reveal => "Reveal in folder",
+            Self::FindSimilar => "Find Similar",
+            Self::TagRetag => "Tag / Retag",
+            Self::MoveToTrash => "Move to Trash",
+            Self::DeletePermanently => "Delete permanently",
+            Self::ExportSidecar => "Export .txt",
+            Self::CopyPath => "Copy path",
+        }
+    }
+
+    #[must_use]
+    pub fn default_inspector() -> Vec<Self> {
+        vec![
+            Self::Lightbox,
+            Self::Open,
+            Self::Favorite,
+            Self::Copy,
+            Self::Reveal,
+        ]
+    }
+
+    #[must_use]
+    pub fn default_selection_bar() -> Vec<Self> {
+        vec![
+            Self::Favorite,
+            Self::Copy,
+            Self::TagRetag,
+            Self::ExportSidecar,
+            Self::MoveToTrash,
+        ]
+    }
+
+    #[must_use]
+    pub const fn supports_multi(self) -> bool {
+        matches!(
+            self,
+            Self::Favorite
+                | Self::Copy
+                | Self::TagRetag
+                | Self::MoveToTrash
+                | Self::DeletePermanently
+                | Self::ExportSidecar
+                | Self::CopyPath
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GallerySettings {
@@ -213,6 +300,8 @@ pub struct GallerySettings {
     pub sort_key: SortKey,
     pub sort_dir: SortDir,
     pub group_by: GroupMode,
+    pub inspector_actions: Vec<QuickAction>,
+    pub selection_bar_actions: Vec<QuickAction>,
 }
 
 impl Default for GallerySettings {
@@ -224,6 +313,8 @@ impl Default for GallerySettings {
             sort_key: SortKey::DateTaken,
             sort_dir: SortDir::Desc,
             group_by: GroupMode::None,
+            inspector_actions: QuickAction::default_inspector(),
+            selection_bar_actions: QuickAction::default_selection_bar(),
         }
     }
 }

@@ -705,3 +705,37 @@ fn bulk_tag_import_2500_items_with_shared_tags_is_fast() {
         "2,500x{PER_IMAGE_TAGS} bulk replace_tags took {elapsed_ms} ms (budget {budget_ms} ms)"
     );
 }
+
+#[test]
+fn common_tags_and_batch_remove_work_across_selection() {
+    let db = LibraryDb::open_in_memory().unwrap();
+    let a = db.upsert_media(&sample("a.png", MediaKind::Image)).unwrap();
+    let b = db.upsert_media(&sample("b.png", MediaKind::Image)).unwrap();
+    db.replace_tags(
+        a,
+        TagSource::Sidecar,
+        None,
+        &[
+            tag("1girl", TagCategory::General, None),
+            tag("hatsune miku", TagCategory::Character, None),
+        ],
+    )
+    .unwrap();
+    db.replace_tags(
+        b,
+        TagSource::Manual,
+        None,
+        &[
+            tag("1girl", TagCategory::General, None),
+            tag("solo", TagCategory::General, None),
+        ],
+    )
+    .unwrap();
+    let common = db.common_tags_for(&[a, b]).unwrap();
+    let names: Vec<_> = common.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, vec!["1girl"]);
+
+    let removed = db.batch_remove_tag(&[a, b], "1girl").unwrap();
+    assert_eq!(removed, 2);
+    assert!(db.common_tags_for(&[a, b]).unwrap().is_empty());
+}

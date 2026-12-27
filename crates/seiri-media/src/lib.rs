@@ -33,8 +33,9 @@ pub use container::{ContainerInfo, find_embedded_jpeg, probe_container};
 pub use error::MediaError;
 pub use ops::{
     ClipboardPayload, ClipboardStore, ConfirmedPermanent, DeleteFlags, DeleteMode, DeleteReport,
-    Launch, MemoryClipboard, TrashLayout, clipboard_payload, copy_paths, delete_flags,
-    delete_paths, open_launch, open_path, reveal_launch, reveal_path, run_launch,
+    Launch, MemoryClipboard, TrashLayout, build_dib_v3_bgra, clipboard_payload, copy_media_items,
+    copy_paths, copy_text_to_clipboard, delete_flags, delete_paths, open_launch, open_path,
+    reveal_launch, reveal_path, run_launch,
 };
 pub use probe::{Probe, probe_file, read_exif_summary};
 pub use scan::{

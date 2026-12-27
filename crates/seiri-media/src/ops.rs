@@ -365,6 +365,54 @@ impl ClipboardStore for WindowsClipboard {
     }
 }
 
+/// Build a 40-byte `BITMAPINFOHEADER` + bottom-up 32bpp BGRA `CF_DIB` payload.
+///
+/// # Errors
+///
+/// Returns an error if dimensions are zero or `top_down_bgra.len() != width * height * 4`.
+pub fn build_dib_v3_bgra(
+    width: u32,
+    height: u32,
+    top_down_bgra: &[u8],
+) -> Result<Vec<u8>, MediaError> {
+    let w = i32::try_from(width).map_err(|_| MediaError::message("image width exceeds i32"))?;
+    let h = i32::try_from(height).map_err(|_| MediaError::message("image height exceeds i32"))?;
+    if w <= 0 || h <= 0 {
+        return Err(MediaError::message("cannot copy an empty image"));
+    }
+    let stride = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| MediaError::message("image stride overflow"))?;
+    let pixel_bytes = stride
+        .checked_mul(height as usize)
+        .ok_or_else(|| MediaError::message("image byte size overflow"))?;
+    if top_down_bgra.len() != pixel_bytes {
+        return Err(MediaError::message(format!(
+            "unexpected pixel buffer size {} for {width}x{height}",
+            top_down_bgra.len()
+        )));
+    }
+    let image_size = u32::try_from(pixel_bytes)
+        .map_err(|_| MediaError::message("image too large for CF_DIB"))?;
+    let mut dib = Vec::with_capacity(40 + pixel_bytes);
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&w.to_le_bytes()); // biWidth
+    dib.extend_from_slice(&h.to_le_bytes()); // biHeight (>0 = bottom-up)
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    dib.extend_from_slice(&image_size.to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+    for y in (0..height as usize).rev() {
+        let start = y * stride;
+        dib.extend_from_slice(&top_down_bgra[start..start + stride]);
+    }
+    Ok(dib)
+}
+
 /// Put `paths` on `store` as both a text list and an `HDROP`.
 ///
 /// # Errors
@@ -375,6 +423,45 @@ pub fn copy_paths(store: &dyn ClipboardStore, paths: &[PathBuf]) -> Result<(), M
         return Err(MediaError::message("no paths to copy"));
     }
     store.set_payload(&clipboard_payload(paths))
+}
+
+/// Copy a single image (as `CF_DIB` bitmap + `CF_HDROP`) or files (`CF_HDROP`) to
+/// the system clipboard. Returns `Ok(true)` when an image bitmap was placed on the clipboard.
+///
+/// # Errors
+///
+/// Returns an error when `paths` is empty or decoding/clipboard fails.
+pub fn copy_media_items(paths: &[PathBuf]) -> Result<bool, MediaError> {
+    if paths.is_empty() {
+        return Err(MediaError::message("no paths to copy"));
+    }
+    #[cfg(windows)]
+    {
+        crate::win::copy_media_clipboard(paths)
+    }
+    #[cfg(not(windows))]
+    {
+        let store = MemoryClipboard::new();
+        copy_paths(&store, paths)?;
+        Ok(false)
+    }
+}
+
+/// Copy plain text (e.g. a file path) to the system clipboard.
+///
+/// # Errors
+///
+/// Returns an error when the clipboard cannot be updated.
+pub fn copy_text_to_clipboard(text: &str) -> Result<(), MediaError> {
+    #[cfg(windows)]
+    {
+        crate::win::set_clipboard_text(text)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -468,6 +555,29 @@ mod tests {
         .unwrap();
         assert_eq!(store.current().unwrap().text, payload.text);
         assert!(copy_paths(&store, &[]).is_err());
+    }
+
+    #[test]
+    fn dib_v3_header_and_bottom_up_scanlines_match_win32_spec() {
+        // 2x2 top-down BGRA: row 0 = blue/green, row 1 = red/white
+        let top_down = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, // row 0 (top)
+            0, 0, 255, 255, 255, 255, 255, 255, // row 1 (bottom)
+        ];
+        let dib = build_dib_v3_bgra(2, 2, &top_down).unwrap();
+        assert_eq!(dib.len(), 40 + 16);
+        assert_eq!(&dib[..4], &40u32.to_le_bytes()); // biSize
+        assert_eq!(&dib[4..8], &2i32.to_le_bytes()); // biWidth
+        assert_eq!(&dib[8..12], &2i32.to_le_bytes()); // biHeight positive = bottom-up
+        assert_eq!(&dib[12..14], &1u16.to_le_bytes()); // biPlanes
+        assert_eq!(&dib[14..16], &32u16.to_le_bytes()); // biBitCount
+        assert_eq!(&dib[16..20], &0u32.to_le_bytes()); // BI_RGB
+        assert_eq!(&dib[20..24], &16u32.to_le_bytes()); // biSizeImage
+        // Bottom row must appear first in DIB pixel data
+        assert_eq!(&dib[40..48], &top_down[8..16]);
+        assert_eq!(&dib[48..56], &top_down[0..8]);
+        assert!(build_dib_v3_bgra(0, 2, &[]).is_err());
+        assert!(build_dib_v3_bgra(2, 2, &[0; 4]).is_err());
     }
 
     #[test]

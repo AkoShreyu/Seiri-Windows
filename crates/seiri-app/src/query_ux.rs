@@ -1,7 +1,186 @@
 //! Pure Danbooru search bar UX helpers: active-token extraction, suggestion
 //! insertion, `MediaQuery` syntax validation, and recent-search history (`M4-T04`).
 
-use seiri_core::{QueryExpr, TagCategory, parse_query};
+use seiri_core::{QueryExpr, TagCategory, normalize_tag_name, parse_query};
+
+/// Polarity for a committed search tag chip (`Include`, `Exclude` `-`, `AnyOf` `~`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SearchChipPolarity {
+    Include,
+    Exclude,
+    AnyOf,
+}
+
+impl SearchChipPolarity {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Include => "Include",
+            Self::Exclude => "Exclude (-)",
+            Self::AnyOf => "Any of (~)",
+        }
+    }
+}
+
+/// A real canonical tag committed as an interactive chip in the gallery search bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchTagChip {
+    pub name: String,
+    pub category: Option<TagCategory>,
+    pub polarity: SearchChipPolarity,
+}
+
+impl SearchTagChip {
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        match self.polarity {
+            SearchChipPolarity::Include => self.name.clone(),
+            SearchChipPolarity::Exclude => format!("-{}", self.name),
+            SearchChipPolarity::AnyOf => format!("~{}", self.name),
+        }
+    }
+}
+
+/// Parsed tag draft from the search bar (`-blush`, `~blue_eyes`, `character:mik`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagDraft {
+    pub polarity: SearchChipPolarity,
+    pub category: Option<TagCategory>,
+    pub prefix: String,
+}
+
+/// Parse the user's current search input for tag-only autocomplete.
+/// Returns `None` when the draft is blank, just a bare operator (`-` / `~`),
+/// or carries an unrecognized `prefix:` qualifier.
+#[must_use]
+pub fn extract_tag_draft(input: &str) -> Option<TagDraft> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (polarity, rest) = if let Some(r) = trimmed.strip_prefix('-') {
+        (SearchChipPolarity::Exclude, r.trim_start())
+    } else if let Some(r) = trimmed.strip_prefix('~') {
+        (SearchChipPolarity::AnyOf, r.trim_start())
+    } else {
+        (SearchChipPolarity::Include, trimmed)
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let (category, body) = if let Some((cat_raw, body)) = rest.split_once(':') {
+        let parsed = match cat_raw.to_ascii_lowercase().as_str() {
+            "artist" => Some(TagCategory::Artist),
+            "copyright" | "series" => Some(TagCategory::Copyright),
+            "character" | "char" => Some(TagCategory::Character),
+            "meta" => Some(TagCategory::Meta),
+            "general" => Some(TagCategory::General),
+            "rating" => Some(TagCategory::Rating),
+            "tag" => None,
+            _ => return None,
+        };
+        (parsed, body.trim())
+    } else {
+        (None, rest)
+    };
+    let prefix = normalize_tag_name(body);
+    if prefix.is_empty() {
+        return None;
+    }
+    Some(TagDraft {
+        polarity,
+        category,
+        prefix,
+    })
+}
+
+/// Insert or update a committed search tag chip without duplicates.
+pub fn upsert_search_chip(chips: &mut Vec<SearchTagChip>, chip: SearchTagChip) {
+    let canonical = normalize_tag_name(&chip.name);
+    if canonical.is_empty() {
+        return;
+    }
+    let normalized = SearchTagChip {
+        name: canonical.clone(),
+        category: chip.category,
+        polarity: chip.polarity,
+    };
+    if let Some(existing) = chips
+        .iter_mut()
+        .find(|c| normalize_tag_name(&c.name) == canonical)
+    {
+        existing.polarity = normalized.polarity;
+        if existing.category.is_none() {
+            existing.category = normalized.category;
+        }
+    } else {
+        chips.push(normalized);
+    }
+}
+
+/// Switch a chip's polarity (`Include`, `Exclude`, `AnyOf`) by index.
+pub fn set_search_chip_polarity(
+    chips: &mut [SearchTagChip],
+    index: usize,
+    polarity: SearchChipPolarity,
+) {
+    if let Some(chip) = chips.get_mut(index) {
+        chip.polarity = polarity;
+    }
+}
+
+/// Remove a chip by index.
+pub fn remove_search_chip(chips: &mut Vec<SearchTagChip>, index: usize) {
+    if index < chips.len() {
+        chips.remove(index);
+    }
+}
+
+/// Serialize committed chips into readable `MediaQuery` text for display / recent searches.
+#[must_use]
+pub fn serialize_search_chips(chips: &[SearchTagChip]) -> String {
+    let mut parts = Vec::new();
+    let mut any_of = Vec::new();
+    for chip in chips {
+        match chip.polarity {
+            SearchChipPolarity::Include => parts.push(format_tag_token(&chip.name, false, None)),
+            SearchChipPolarity::Exclude => parts.push(format_tag_token(&chip.name, true, None)),
+            SearchChipPolarity::AnyOf => any_of.push(format_tag_token(&chip.name, false, None)),
+        }
+    }
+    if any_of.len() == 1 {
+        parts.push(any_of.remove(0));
+    } else if any_of.len() > 1 {
+        parts.push(format!("({})", any_of.join(" OR ")));
+    }
+    parts.join(" ")
+}
+
+/// Compile committed [`SearchTagChip`]s into structured [`QueryExpr`] clauses (`AND`, `NOT`, `OR`).
+#[must_use]
+pub fn compile_search_chips(chips: &[SearchTagChip]) -> Vec<QueryExpr> {
+    let mut clauses = Vec::new();
+    let mut any_of = Vec::new();
+    for chip in chips {
+        let tag_expr = QueryExpr::Tag {
+            name: normalize_tag_name(&chip.name),
+            category: None,
+            min_confidence: None,
+            expand_implications: true,
+        };
+        match chip.polarity {
+            SearchChipPolarity::Include => clauses.push(tag_expr),
+            SearchChipPolarity::Exclude => clauses.push(QueryExpr::Not(Box::new(tag_expr))),
+            SearchChipPolarity::AnyOf => any_of.push(tag_expr),
+        }
+    }
+    match any_of.len() {
+        0 => {}
+        1 => clauses.push(any_of.remove(0)),
+        _ => clauses.push(QueryExpr::Or(any_of)),
+    }
+    clauses
+}
 
 /// Extracted trailing token currently being edited in the search input.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,5 +485,78 @@ mod tests {
         assert!(ok.valid, "{:?}", ok.warnings);
         let bad_fav = validate_query("fav:maybe");
         assert!(!bad_fav.valid);
+    }
+
+    #[test]
+    fn strict_tag_draft_handles_exclude_anyof_and_category_prefixes() {
+        assert_eq!(extract_tag_draft("   "), None);
+        assert_eq!(extract_tag_draft("-"), None);
+        assert_eq!(extract_tag_draft("~"), None);
+        assert_eq!(extract_tag_draft("unknown:foo"), None);
+
+        let inc = extract_tag_draft("bre").unwrap();
+        assert_eq!(inc.polarity, SearchChipPolarity::Include);
+        assert_eq!(inc.category, None);
+        assert_eq!(inc.prefix, "bre");
+
+        let exc = extract_tag_draft("-blush").unwrap();
+        assert_eq!(exc.polarity, SearchChipPolarity::Exclude);
+        assert_eq!(exc.prefix, "blush");
+
+        let any = extract_tag_draft("~char:hatsune_miku").unwrap();
+        assert_eq!(any.polarity, SearchChipPolarity::AnyOf);
+        assert_eq!(any.category, Some(TagCategory::Character));
+        assert_eq!(any.prefix, "hatsune miku");
+    }
+
+    #[test]
+    fn chip_management_and_compilation_preserve_and_or_not_semantics() {
+        let mut chips = Vec::new();
+        upsert_search_chip(
+            &mut chips,
+            SearchTagChip {
+                name: "1girl".to_string(),
+                category: Some(TagCategory::General),
+                polarity: SearchChipPolarity::Include,
+            },
+        );
+        upsert_search_chip(
+            &mut chips,
+            SearchTagChip {
+                name: "blush".to_string(),
+                category: Some(TagCategory::General),
+                polarity: SearchChipPolarity::Exclude,
+            },
+        );
+        upsert_search_chip(
+            &mut chips,
+            SearchTagChip {
+                name: "blue_eyes".to_string(),
+                category: Some(TagCategory::General),
+                polarity: SearchChipPolarity::AnyOf,
+            },
+        );
+        upsert_search_chip(
+            &mut chips,
+            SearchTagChip {
+                name: "red eyes".to_string(),
+                category: Some(TagCategory::General),
+                polarity: SearchChipPolarity::AnyOf,
+            },
+        );
+        assert_eq!(chips.len(), 4);
+        assert_eq!(
+            serialize_search_chips(&chips),
+            "1girl -blush (blue_eyes OR red_eyes)"
+        );
+        let exprs = compile_search_chips(&chips);
+        assert_eq!(exprs.len(), 3);
+        assert!(matches!(exprs[1], QueryExpr::Not(_)));
+        assert!(matches!(exprs[2], QueryExpr::Or(ref v) if v.len() == 2));
+
+        set_search_chip_polarity(&mut chips, 1, SearchChipPolarity::Include);
+        assert_eq!(chips[1].polarity, SearchChipPolarity::Include);
+        remove_search_chip(&mut chips, 0);
+        assert_eq!(chips.len(), 3);
     }
 }

@@ -274,6 +274,11 @@ pub fn wic_size(path: &Path) -> Result<(u32, u32), MediaError> {
 }
 
 fn wic_pixels(path: &Path, edge: Option<u32>) -> Result<(u32, u32, Vec<u8>), MediaError> {
+    let (width, height, bgra) = wic_bgra_pixels(path, edge)?;
+    Ok((width, height, bgra_to_rgba(bgra)))
+}
+
+fn wic_bgra_pixels(path: &Path, edge: Option<u32>) -> Result<(u32, u32, Vec<u8>), MediaError> {
     ensure_mta();
     let wide = wide_path(path);
     // SAFETY: `wide` is NUL-terminated and the buffer passed to CopyPixels is exactly stride * height.
@@ -340,7 +345,7 @@ fn wic_pixels(path: &Path, edge: Option<u32>) -> Result<(u32, u32, Vec<u8>), Med
         source
             .CopyPixels(std::ptr::null(), stride, &mut bgra)
             .map_err(|err| MediaError::message(err.to_string()))?;
-        Ok((width, height, bgra_to_rgba(bgra)))
+        Ok((width, height, bgra))
     }
 }
 
@@ -521,29 +526,105 @@ pub fn open_with_default(path: &Path) -> Result<(), MediaError> {
     Ok(())
 }
 
+fn decode_image_bgra_full(path: &Path) -> Result<(u32, u32, Vec<u8>), MediaError> {
+    if let Ok(decoded) = wic_bgra_pixels(path, None) {
+        return Ok(decoded);
+    }
+    let dyn_img = if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("qoi"))
+    {
+        let bytes = std::fs::read(path)?;
+        let (header, rgba) = qoi::decode_to_vec(&bytes)
+            .map_err(|err| MediaError::message(format!("qoi decode: {err}")))?;
+        return Ok((header.width, header.height, rgba_to_bgra(rgba)));
+    } else {
+        image::ImageReader::open(path)?
+            .with_guessed_format()?
+            .decode()
+            .map_err(|err| MediaError::message(format!("image decode: {err}")))?
+    };
+    let rgba = dyn_img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Ok((w, h, rgba_to_bgra(rgba.into_raw())))
+}
+
+fn rgba_to_bgra(mut pixels: Vec<u8>) -> Vec<u8> {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    pixels
+}
+
 pub fn set_clipboard(payload: &ClipboardPayload) -> Result<(), MediaError> {
+    set_clipboard_formats(&payload.hdrop, None)
+}
+
+/// Copy a single image (as `CF_DIB` bitmap + `CF_HDROP`, without path text) or
+/// multiple files / videos (`CF_HDROP` only) to the Windows clipboard.
+pub fn copy_media_clipboard(paths: &[PathBuf]) -> Result<bool, MediaError> {
+    if paths.is_empty() {
+        return Err(MediaError::message("no paths to copy"));
+    }
+    let clean: Vec<PathBuf> = paths.iter().map(|p| openable_path(p)).collect();
+    let payload = crate::ops::clipboard_payload(&clean);
+    let is_single_image = clean.len() == 1
+        && clean[0]
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(crate::classify_ext)
+            == Some(seiri_core::MediaKind::Image);
+    let dib = if is_single_image {
+        let (w, h, bgra) = decode_image_bgra_full(&clean[0])?;
+        Some(crate::ops::build_dib_v3_bgra(w, h, &bgra)?)
+    } else {
+        None
+    };
+    let copied_image = dib.is_some();
+    set_clipboard_formats(&payload.hdrop, dib.as_deref())?;
+    Ok(copied_image)
+}
+
+/// Copy plain UTF-16 text (`CF_UNICODETEXT`) to the Windows clipboard.
+pub fn set_clipboard_text(text: &str) -> Result<(), MediaError> {
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard};
     use windows::Win32::System::Ole::CF_UNICODETEXT;
-    // SAFETY: the clipboard is opened and closed on this thread. On success the system
-    // owns the HGLOBAL. On failure it is freed here.
+    let mut wide_bytes: Vec<u8> = text
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    wide_bytes.extend_from_slice(&0u16.to_le_bytes());
+    // SAFETY: clipboard is opened, cleared, written, and closed synchronously on this thread.
     unsafe {
         OpenClipboard(None).map_err(|err| MediaError::message(format!("clipboard: {err}")))?;
-        let cleared = EmptyClipboard();
-        if cleared.is_err() {
+        if EmptyClipboard().is_err() {
             let _ = CloseClipboard();
             return Err(MediaError::message("EmptyClipboard failed"));
         }
-        if let Err(err) = set_global(CF_HDROP.0 as u32, &payload.hdrop) {
+        let res = set_global(CF_UNICODETEXT.0 as u32, &wide_bytes);
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+fn set_clipboard_formats(hdrop: &[u8], dib: Option<&[u8]>) -> Result<(), MediaError> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard};
+    use windows::Win32::System::Ole::CF_DIB;
+    // SAFETY: the clipboard is opened and closed on this thread. On success the system
+    // owns every allocated HGLOBAL. On failure any unhanded handle is freed inside `set_global`.
+    unsafe {
+        OpenClipboard(None).map_err(|err| MediaError::message(format!("clipboard: {err}")))?;
+        if EmptyClipboard().is_err() {
+            let _ = CloseClipboard();
+            return Err(MediaError::message("EmptyClipboard failed"));
+        }
+        if let Some(dib_bytes) = dib
+            && let Err(err) = set_global(CF_DIB.0 as u32, dib_bytes)
+        {
             let _ = CloseClipboard();
             return Err(err);
         }
-        let mut text: Vec<u8> = payload
-            .text
-            .encode_utf16()
-            .flat_map(|unit| unit.to_le_bytes())
-            .collect();
-        text.extend_from_slice(&0u16.to_le_bytes());
-        if let Err(err) = set_global(CF_UNICODETEXT.0 as u32, &text) {
+        if let Err(err) = set_global(CF_HDROP.0 as u32, hdrop) {
             let _ = CloseClipboard();
             return Err(err);
         }

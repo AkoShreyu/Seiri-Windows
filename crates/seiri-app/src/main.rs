@@ -16,6 +16,8 @@ mod menu;
 #[cfg(windows)]
 mod preview_pane;
 #[cfg(windows)]
+mod quick_actions;
+#[cfg(windows)]
 mod settings_view;
 #[cfg(windows)]
 mod shell;

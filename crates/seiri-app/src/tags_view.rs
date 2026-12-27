@@ -12,7 +12,7 @@ use seiri_ui::{FluentBuilder as _, Icon, IconName, Palette, h_flex, v_flex};
 
 use crate::shell::{SeiriShell, category_color};
 use seiri_app::library::load_tags_directory;
-use seiri_app::query_ux::append_query_term;
+use seiri_app::query_ux::{SearchChipPolarity, SearchTagChip};
 use seiri_app::state::NavSection;
 
 fn input_context_menu(
@@ -169,6 +169,7 @@ pub(crate) fn render_tags_explorer(
                     let mut row = h_flex().w_full().h(px(50.)).px(px(20.)).gap(px(8.));
                     for (offset, tag) in rows_data[start..end].iter().enumerate() {
                         let cat_color = category_color(tag.category, &p);
+                        let tag_cat = tag.category;
                         let tag_name_inc = tag.name.clone();
                         let tag_name_exc = tag.name.clone();
                         let tag_name_search = tag.name.clone();
@@ -208,12 +209,16 @@ pub(crate) fn render_tags_explorer(
                                         })
                                         .child("−")
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            let next = append_query_term(
-                                                &this.current_tab().search_text,
-                                                &tag_name_exc,
+                                            this.commit_tag_chip(
+                                                SearchTagChip {
+                                                    name: tag_name_exc.clone(),
+                                                    category: Some(tag_cat),
+                                                    polarity: SearchChipPolarity::Exclude,
+                                                },
                                                 true,
+                                                window,
+                                                cx,
                                             );
-                                            this.apply_tag_to_gallery(next, true, window, cx);
                                         })),
                                 )
                                 .child(
@@ -270,9 +275,16 @@ pub(crate) fn render_tags_explorer(
                                                 .child(tag.use_count.to_string()),
                                         )
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            let next =
-                                                append_query_term("", &tag_name_search, false);
-                                            this.apply_tag_to_gallery(next, true, window, cx);
+                                            this.commit_tag_chip(
+                                                SearchTagChip {
+                                                    name: tag_name_search.clone(),
+                                                    category: Some(tag_cat),
+                                                    polarity: SearchChipPolarity::Include,
+                                                },
+                                                true,
+                                                window,
+                                                cx,
+                                            );
                                         })),
                                 )
                                 .child(
@@ -295,12 +307,16 @@ pub(crate) fn render_tags_explorer(
                                         })
                                         .child("+")
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            let next = append_query_term(
-                                                &this.current_tab().search_text,
-                                                &tag_name_inc,
-                                                false,
+                                            this.commit_tag_chip(
+                                                SearchTagChip {
+                                                    name: tag_name_inc.clone(),
+                                                    category: Some(tag_cat),
+                                                    polarity: SearchChipPolarity::Include,
+                                                },
+                                                true,
+                                                window,
+                                                cx,
                                             );
-                                            this.apply_tag_to_gallery(next, true, window, cx);
                                         })),
                                 ),
                         );

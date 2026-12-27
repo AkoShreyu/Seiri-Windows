@@ -1,22 +1,26 @@
-//! Dockable, resizable right Preview Pane (`M5-T01`), inline manual Danbooru
-//! tag & rating editor (`M5-T02`), and overlay-HWND video transport bar (`M5-T03`).
+//! Dockable, resizable right Preview Pane / Inspector (`M5-T01`),
+//! Gallery/Folder overview card, single-item & multi-select collage preview,
+//! customizable icon-only quick action bar, clean category-tinted tag chips,
+//! and overlay-HWND video transport bar (`M5-T03`).
 
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
-    StatefulInteractiveElement, Styled, StyledImage as _, Window, canvas, div, hsla, img, px,
+    Role, StatefulInteractiveElement, Styled, StyledImage as _, Window, canvas, div, hsla, img, px,
 };
-use seiri_core::{MediaItem, MediaKind, Rating, TagCategory, TagSource};
+use seiri_core::{MediaItem, MediaKind, QuickAction, Rating, TagCategory};
 use seiri_db::TagLink;
 use seiri_ui::input::Input;
 use seiri_ui::scrollbar::{Scrollbar, ScrollbarMode};
 use seiri_ui::tokens::{BORDER, icon, radius};
 use seiri_ui::{FluentBuilder as _, Icon, IconName, Palette, h_flex, v_flex};
 
+use crate::quick_actions;
 use crate::shell::{SeiriShell, category_color};
 use crate::video_host;
 use seiri_app::gallery_layout::format_duration;
 use seiri_app::library::abs_path_for;
-use seiri_app::state::format_bytes;
+use seiri_app::query_ux::{SearchChipPolarity, SearchTagChip};
+use seiri_app::state::{NavSection, format_bytes, format_count};
 
 fn noop_ctx_menu(
     _: &gpui::Entity<seiri_ui::input::InputState>,
@@ -24,6 +28,15 @@ fn noop_ctx_menu(
     _: &mut Window,
     _: &mut gpui::App,
 ) {
+}
+
+fn chip_tint(category: TagCategory, p: &Palette) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla) {
+    let base = category_color(category, p);
+    if p.dark {
+        (base.opacity(0.16), base.opacity(0.36), p.text)
+    } else {
+        (base.opacity(0.14), base.opacity(0.38), p.text)
+    }
 }
 
 pub(crate) fn render_preview_pane(
@@ -40,24 +53,7 @@ pub(crate) fn render_preview_pane(
     } else if let Some(item) = shell.primary_selected_item().cloned() {
         render_single_inspector(shell, &item, p, window, cx)
     } else {
-        v_flex()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .p(px(20.))
-            .gap(px(8.))
-            .child(
-                Icon::new(IconName::PanelRight)
-                    .size(px(28.))
-                    .text_color(p.text_tertiary),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(p.text_secondary)
-                    .child("Select a media item to inspect metadata"),
-            )
-            .into_any_element()
+        render_overview_inspector(shell, p)
     };
 
     h_flex()
@@ -108,7 +104,7 @@ pub(crate) fn render_preview_pane(
                         .child(
                             div()
                                 .id("close-preview-pane")
-                                .role(gpui::Role::Button)
+                                .role(Role::Button)
                                 .aria_label("Close Preview Pane")
                                 .size(px(24.))
                                 .rounded(radius::SMALL)
@@ -137,6 +133,255 @@ pub(crate) fn render_preview_pane(
         .into_any_element()
 }
 
+fn render_overview_inspector(shell: &SeiriShell, p: &Palette) -> AnyElement {
+    let tab = shell.current_tab();
+    let title = tab.section.title();
+    let subtitle = match &tab.section {
+        NavSection::Folder(root) => Some(seiri_core::strip_verbatim_str(root)),
+        NavSection::AllMedia => Some("Entire indexed library".to_string()),
+        NavSection::Favorites => Some("Starred media items".to_string()),
+        _ => None,
+    };
+
+    let total = shell.visible_items.len();
+    let tagged = shell
+        .visible_items
+        .iter()
+        .filter(|it| it.tag_count > 0)
+        .count();
+    let untagged = total.saturating_sub(tagged);
+    let favorites = shell
+        .visible_items
+        .iter()
+        .filter(|it| it.is_favorite)
+        .count();
+    let total_bytes: i64 = shell
+        .visible_items
+        .iter()
+        .map(|it| it.byte_size.max(0))
+        .sum();
+
+    let stat_row = |label: &'static str, value: String| {
+        h_flex()
+            .justify_between()
+            .items_center()
+            .py(px(5.))
+            .border_b(BORDER)
+            .border_color(p.divider)
+            .child(div().text_xs().text_color(p.text_secondary).child(label))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(p.text)
+                    .child(value),
+            )
+    };
+
+    v_flex()
+        .flex_1()
+        .min_h_0()
+        .p(px(14.))
+        .gap(px(12.))
+        .child(
+            v_flex()
+                .p(px(14.))
+                .gap(px(10.))
+                .rounded(radius::MEDIUM)
+                .bg(p.tile_bg)
+                .border(BORDER)
+                .border_color(p.border)
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(
+                            div()
+                                .size(px(30.))
+                                .rounded(radius::SMALL)
+                                .bg(p.selection)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(match &tab.section {
+                                        NavSection::Favorites => IconName::Heart,
+                                        NavSection::Folder(_) => IconName::Folder,
+                                        _ => IconName::Images,
+                                    })
+                                    .size(icon::SM)
+                                    .text_color(p.accent),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(title),
+                                )
+                                .when_some(subtitle, |d, sub| {
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_tertiary)
+                                            .truncate()
+                                            .child(sub),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .pt(px(2.))
+                        .child(stat_row("Total items", format_count(total)))
+                        .child(stat_row("Tagged", format_count(tagged)))
+                        .child(stat_row("Untagged", format_count(untagged)))
+                        .child(stat_row("Favorites", format_count(favorites)))
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .pt(px(5.))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .child("Size on disk"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child(format_bytes(total_bytes)),
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .px(px(2.))
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .child("Select an item to preview, tag, or copy it."),
+        )
+        .into_any_element()
+}
+
+fn render_quick_action_row(
+    shell: &SeiriShell,
+    p: &Palette,
+    cx: &mut Context<SeiriShell>,
+) -> AnyElement {
+    let selection_count = shell.current_tab().selected_ids.len();
+    let pairs = shell.selected_items_with_paths();
+    let has_paths = !pairs.is_empty();
+    let any_unfavorited = quick_actions::selection_any_unfavorited(shell);
+    let is_single_image = shell
+        .primary_selected_item()
+        .is_some_and(|i| i.kind == MediaKind::Image);
+    let visible_actions = shell.settings.gallery.inspector_actions.clone();
+    let overflow_visible = visible_actions.clone();
+
+    let mut row = h_flex()
+        .flex_shrink_0()
+        .gap(px(4.))
+        .items_center()
+        .flex_wrap();
+    for (ix, &action) in visible_actions.iter().enumerate() {
+        let available = quick_actions::is_action_available(action, selection_count, has_paths);
+        let label =
+            quick_actions::action_label(action, selection_count, any_unfavorited, is_single_image);
+        let icon_name = quick_actions::action_icon(action);
+        let danger = matches!(
+            action,
+            QuickAction::MoveToTrash | QuickAction::DeletePermanently
+        );
+        let favorited_active = action == QuickAction::Favorite && !any_unfavorited;
+        let icon_color = if !available {
+            p.text_tertiary
+        } else if danger {
+            p.danger
+        } else if favorited_active {
+            p.accent
+        } else {
+            p.text
+        };
+
+        row = row.child(
+            h_flex()
+                .id(("pv-qa", ix))
+                .role(Role::Button)
+                .aria_label(label)
+                .flex_1()
+                .min_w(px(32.))
+                .h(px(30.))
+                .justify_center()
+                .items_center()
+                .rounded(radius::SMALL)
+                .border(BORDER)
+                .border_color(if favorited_active && available {
+                    p.selection_border
+                } else {
+                    p.border
+                })
+                .bg(if favorited_active && available {
+                    p.selection
+                } else {
+                    p.tile_bg
+                })
+                .tooltip(move |_, cx| seiri_ui::tooltip::label(label, cx))
+                .when(!available, |d| d.opacity(0.4))
+                .when(available, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(p.hover))
+                        .active(|s| s.bg(p.pressed))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            quick_actions::execute_quick_action(this, action, window, cx);
+                        }))
+                })
+                .child(Icon::new(icon_name).size(icon::SM).text_color(icon_color)),
+        );
+    }
+
+    row = row.child(
+        h_flex()
+            .id("pv-qa-more")
+            .role(Role::Button)
+            .aria_label("More actions")
+            .w(px(32.))
+            .h(px(30.))
+            .flex_shrink_0()
+            .justify_center()
+            .items_center()
+            .rounded(radius::SMALL)
+            .border(BORDER)
+            .border_color(p.border)
+            .bg(p.tile_bg)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover))
+            .active(|s| s.bg(p.pressed))
+            .tooltip(|_, cx| seiri_ui::tooltip::label("More actions", cx))
+            .child(
+                Icon::new(IconName::Ellipsis)
+                    .size(icon::SM)
+                    .text_color(p.text_secondary),
+            )
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                quick_actions::open_overflow_menu(this, &overflow_visible, ev.position(), cx);
+            })),
+    );
+
+    row.into_any_element()
+}
+
 fn render_single_inspector(
     shell: &mut SeiriShell,
     item: &MediaItem,
@@ -146,7 +391,6 @@ fn render_single_inspector(
 ) -> AnyElement {
     let abs = abs_path_for(item, &shell.snapshot.folder_roots);
     let item_id = item.id;
-    let fav = item.is_favorite;
 
     let preview_visual: AnyElement = if item.kind == MediaKind::Video {
         let video_cell = shell.preview_video_bounds.clone();
@@ -155,6 +399,7 @@ fn render_single_inspector(
         let snap = video_host::snapshot();
         let snap_path = snap.active_path.clone();
         v_flex()
+            .flex_shrink_0()
             .gap(px(6.))
             .child(
                 div()
@@ -162,6 +407,7 @@ fn render_single_inspector(
                     .relative()
                     .w_full()
                     .h(px(210.))
+                    .flex_shrink_0()
                     .rounded(radius::MEDIUM)
                     .overflow_hidden()
                     .bg(hsla(0., 0., 0., 0.85))
@@ -213,7 +459,8 @@ fn render_single_inspector(
         div()
             .id("preview-image-box")
             .w_full()
-            .h(px(220.))
+            .h(px(230.))
+            .flex_shrink_0()
             .rounded(radius::MEDIUM)
             .overflow_hidden()
             .bg(p.tile_bg)
@@ -246,158 +493,90 @@ fn render_single_inspector(
         .map(|(_, d)| d.clone())
         .unwrap_or_default();
 
-    let mut stack = v_flex()
-        .id("preview-scroll")
-        .flex_1()
-        .min_h_0()
-        .p(px(12.))
-        .gap(px(10.))
-        .overflow_y_scroll()
-        .track_scroll(&shell.preview_scroll)
-        .child(preview_visual)
-        .child(
-            div()
-                .p(px(10.))
-                .rounded(radius::MEDIUM)
-                .bg(p.tile_bg)
-                .border(BORDER)
-                .border_color(p.border)
-                .child(
-                    v_flex()
-                        .gap(px(5.))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(p.text)
-                                .child(item.file_name.clone()),
-                        )
-                        .child(div().text_xs().text_color(p.text_secondary).child(format!(
-                            "{} · {} · {}",
-                            item.ext.trim_start_matches('.').to_ascii_uppercase(),
-                            match (item.width, item.height) {
-                                (Some(w), Some(h)) => format!("{w}×{h}"),
-                                _ => "—".to_string(),
-                            },
-                            format_bytes(item.byte_size),
-                        )))
-                        .when_some(item.taken_at.as_ref().or(Some(&item.mtime_utc)), |d, ts| {
-                            d.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_tertiary)
-                                    .child(format!("Date: {ts}")),
-                            )
-                        })
-                        .when_some(item.color_bucket.as_ref(), |d, bucket| {
-                            d.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_tertiary)
-                                    .child(format!("Color: {bucket}")),
-                            )
-                        })
-                        .when_some(abs.as_ref(), |d, path| {
-                            d.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_tertiary)
-                                    .child(seiri_core::display_path(path)),
-                            )
-                        }),
-                ),
-        )
+    let summary_line = format!(
+        "{} • {} • {}",
+        item.ext.trim_start_matches('.').to_ascii_uppercase(),
+        match (item.width, item.height) {
+            (Some(w), Some(h)) => format!("{w}×{h}"),
+            _ => "—".to_string(),
+        },
+        format_bytes(item.byte_size),
+    );
+
+    let details_open = shell.preview_details_open;
+    let mut details_box = v_flex()
+        .flex_shrink_0()
+        .p(px(10.))
+        .gap(px(5.))
+        .rounded(radius::MEDIUM)
+        .bg(p.tile_bg)
+        .border(BORDER)
+        .border_color(p.border)
         .child(
             h_flex()
-                .gap(px(5.))
-                .flex_wrap()
-                .child(action_pill(
-                    "pv-lightbox",
-                    "Lightbox",
-                    IconName::Maximize2,
-                    p,
-                    cx.listener(move |this, _, window, cx| {
-                        this.open_lightbox_for(item_id, window, cx);
-                    }),
-                ))
-                .when_some(abs.clone(), |d, path| {
-                    let p1 = path.clone();
-                    let p2 = path.clone();
-                    d.child(action_pill(
-                        "pv-open",
-                        "Open",
-                        IconName::ExternalLink,
-                        p,
-                        cx.listener(move |this, _, _, cx| {
-                            this.run_open_path(p1.clone(), cx);
-                        }),
-                    ))
-                    .child(action_pill(
-                        "pv-reveal",
-                        "Reveal",
-                        IconName::FolderOpen,
-                        p,
-                        cx.listener(move |this, _, _, cx| {
-                            this.run_reveal_path(p2.clone(), cx);
-                        }),
-                    ))
-                    .child(action_pill(
-                        "pv-copy",
-                        "Copy",
-                        IconName::Copy,
-                        p,
-                        cx.listener(move |this, _, _, cx| {
-                            this.run_copy_paths(vec![path.clone()], cx);
-                        }),
-                    ))
-                })
-                .child(action_pill(
-                    "pv-fav",
-                    if fav { "Unfavorite" } else { "Favorite" },
-                    IconName::Heart,
-                    p,
-                    cx.listener(move |this, _, _, cx| {
-                        this.toggle_favorite(item_id, !fav, cx);
-                    }),
-                ))
-                .child({
-                    let sim_item = item.clone();
-                    action_pill(
-                        "pv-similar",
-                        "Similar",
-                        IconName::Sparkles,
-                        p,
-                        cx.listener(move |this, _, _, cx| {
-                            this.trigger_find_similar(&sim_item, cx);
-                        }),
-                    )
-                }),
-        )
-        .child(render_rating_bar(
-            vec![item_id],
-            Some(item.rating.as_deref()),
-            p,
-            cx,
-        ))
-        .child(render_tags_section(
-            shell,
-            vec![item_id],
-            abs.as_ref().map(|path| (item_id, path.clone())),
-            &inspector.tags,
-            p,
-            cx,
-        ));
+                .id("pv-details-toggle")
+                .justify_between()
+                .items_center()
+                .cursor_pointer()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(p.text_secondary)
+                        .child("Details"),
+                )
+                .child(
+                    Icon::new(if details_open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .size(icon::XS)
+                    .text_color(p.text_tertiary),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.preview_details_open = !this.preview_details_open;
+                    cx.notify();
+                })),
+        );
 
-    if !inspector.exif.is_empty() {
-        let open = shell.preview_exif_open;
-        let mut exif_box = v_flex()
-            .p(px(10.))
-            .gap(px(4.))
-            .rounded(radius::MEDIUM)
-            .bg(p.tile_bg)
-            .border(BORDER)
-            .border_color(p.border)
+    if details_open {
+        details_box = details_box
             .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(p.text)
+                    .child(item.file_name.clone()),
+            )
+            .when_some(item.taken_at.as_ref().or(Some(&item.mtime_utc)), |d, ts| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child(format!("Date: {ts}")),
+                )
+            })
+            .when_some(item.color_bucket.as_ref(), |d, bucket| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child(format!("Color: {bucket}")),
+                )
+            })
+            .when_some(abs.as_ref(), |d, path| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child(seiri_core::display_path(path)),
+                )
+            });
+
+        if !inspector.exif.is_empty() {
+            let exif_open = shell.preview_exif_open;
+            let mut exif_section = v_flex().pt(px(4.)).gap(px(4.)).child(
                 h_flex()
                     .id("pv-exif-toggle")
                     .justify_between()
@@ -407,10 +586,10 @@ fn render_single_inspector(
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(p.text_secondary)
-                            .child(format!("EXIF Metadata ({})", inspector.exif.len())),
+                            .child(format!("EXIF ({})", inspector.exif.len())),
                     )
                     .child(
-                        Icon::new(if open {
+                        Icon::new(if exif_open {
                             IconName::ChevronDown
                         } else {
                             IconName::ChevronRight
@@ -423,31 +602,232 @@ fn render_single_inspector(
                         cx.notify();
                     })),
             );
-        if open {
-            for (k, v) in &inspector.exif {
-                exif_box = exif_box.child(
-                    h_flex()
-                        .gap(px(8.))
-                        .text_xs()
-                        .child(
-                            div()
-                                .w(px(72.))
-                                .flex_shrink_0()
-                                .text_color(p.text_tertiary)
-                                .child(k.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(p.text)
-                                .child(v.clone()),
-                        ),
-                );
+            if exif_open {
+                for (k, v) in &inspector.exif {
+                    exif_section = exif_section.child(
+                        h_flex()
+                            .gap(px(8.))
+                            .text_xs()
+                            .child(
+                                div()
+                                    .w(px(72.))
+                                    .flex_shrink_0()
+                                    .text_color(p.text_tertiary)
+                                    .child(k.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(p.text)
+                                    .child(v.clone()),
+                            ),
+                    );
+                }
             }
+            details_box = details_box.child(exif_section);
         }
-        stack = stack.child(exif_box);
+    }
+
+    let stack = v_flex()
+        .id("preview-scroll")
+        .flex_1()
+        .min_h_0()
+        .p(px(12.))
+        .gap(px(10.))
+        .overflow_y_scroll()
+        .track_scroll(&shell.preview_scroll)
+        .child(preview_visual)
+        .child(
+            div()
+                .px(px(2.))
+                .text_xs()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(p.text_secondary)
+                .child(summary_line),
+        )
+        .child(render_quick_action_row(shell, p, cx))
+        .child(render_rating_bar(
+            vec![item_id],
+            Some(item.rating.as_deref()),
+            p,
+            cx,
+        ))
+        .child(render_tags_section(
+            shell,
+            vec![item_id],
+            &inspector.tags,
+            p,
+            cx,
+        ))
+        .child(details_box);
+
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(stack)
+        .child(Scrollbar::vertical(
+            "preview-bar",
+            &shell.preview_scroll,
+            ScrollbarMode::Hover,
+        ))
+        .into_any_element()
+}
+
+fn render_multi_collage(
+    shell: &mut SeiriShell,
+    items: &[MediaItem],
+    total_count: usize,
+    p: &Palette,
+    cx: &mut Context<SeiriShell>,
+) -> AnyElement {
+    let shown: Vec<&MediaItem> = items.iter().take(4).collect();
+    let extra = total_count.saturating_sub(4);
+
+    let mut tiles = Vec::with_capacity(shown.len());
+    for (ix, item) in shown.iter().enumerate() {
+        let abs = abs_path_for(item, &shell.snapshot.folder_roots);
+        let thumb = shell.thumb_cache.as_ref().and_then(|cache| {
+            cache.update(cx, |c, cx| c.get_or_request(item, abs.as_deref(), 256, cx))
+        });
+        let tile_el = div()
+            .id(("pv-collage", ix))
+            .flex_1()
+            .h(px(88.))
+            .rounded(radius::SMALL)
+            .overflow_hidden()
+            .bg(p.hover)
+            .border(BORDER)
+            .border_color(p.border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(match thumb {
+                Some(im) => img(im)
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element(),
+                None => Icon::new(if item.kind == MediaKind::Video {
+                    IconName::FileVideoCamera
+                } else {
+                    IconName::FileImage
+                })
+                .size(px(22.))
+                .text_color(p.text_tertiary)
+                .into_any_element(),
+            });
+        tiles.push(tile_el);
+    }
+
+    let mut grid = v_flex().gap(px(4.));
+    if tiles.len() <= 2 {
+        let mut row = h_flex().gap(px(4.));
+        for tile in tiles {
+            row = row.child(tile);
+        }
+        grid = grid.child(row);
+    } else {
+        let mut iter = tiles.into_iter();
+        let top = h_flex()
+            .gap(px(4.))
+            .when_some(iter.next(), |d, t| d.child(t))
+            .when_some(iter.next(), |d, t| d.child(t));
+        let bottom = h_flex()
+            .gap(px(4.))
+            .when_some(iter.next(), |d, t| d.child(t))
+            .when_some(iter.next(), |d, t| d.child(t));
+        grid = grid.child(top).child(bottom);
+    }
+
+    div()
+        .relative()
+        .flex_shrink_0()
+        .w_full()
+        .p(px(4.))
+        .rounded(radius::MEDIUM)
+        .bg(p.tile_bg)
+        .border(BORDER)
+        .border_color(p.border)
+        .child(grid)
+        .when(extra > 0, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .bottom(px(10.))
+                    .right(px(10.))
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(10.))
+                    .bg(hsla(0., 0., 0., 0.72))
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(hsla(0., 0., 1., 0.96))
+                    .child(format!("+{}", format_count(extra))),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_multi_inspector(
+    shell: &mut SeiriShell,
+    count: usize,
+    p: &Palette,
+    cx: &mut Context<SeiriShell>,
+) -> AnyElement {
+    let pairs = shell.selected_items_with_paths();
+    let ids: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
+    let selected_set = &shell.current_tab().selected_ids;
+    let selected_items: Vec<MediaItem> = shell
+        .visible_items
+        .iter()
+        .filter(|it| selected_set.contains(&it.id))
+        .cloned()
+        .collect();
+    let total_bytes: i64 = selected_items.iter().map(|it| it.byte_size.max(0)).sum();
+    let mut selected_ratings = selected_items.iter().map(|it| it.rating.as_deref());
+    let common_rating = selected_ratings
+        .next()
+        .filter(|&first| selected_ratings.all(|r| r == first));
+    let common_tags: Vec<TagLink> = shell
+        .preview_common_tags
+        .as_ref()
+        .map(|(_, tags)| tags.clone())
+        .unwrap_or_default();
+
+    let collage = render_multi_collage(shell, &selected_items, count, p, cx);
+    let summary = format!(
+        "{} items • {}",
+        format_count(count),
+        format_bytes(total_bytes)
+    );
+
+    let mut stack = v_flex()
+        .id("preview-multi-scroll")
+        .flex_1()
+        .min_h_0()
+        .p(px(12.))
+        .gap(px(10.))
+        .overflow_y_scroll()
+        .track_scroll(&shell.preview_scroll)
+        .child(collage)
+        .child(
+            div()
+                .px(px(2.))
+                .text_xs()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(p.text_secondary)
+                .child(summary),
+        )
+        .child(render_quick_action_row(shell, p, cx))
+        .child(render_rating_bar(ids.clone(), common_rating, p, cx))
+        .child(render_tags_section(shell, ids, &common_tags, p, cx));
+
+    if let Some(notice) = shell.status_notice.as_ref() {
+        stack = stack.child(div().text_xs().text_color(p.accent).child(notice.clone()));
     }
 
     div()
@@ -465,82 +845,6 @@ fn render_single_inspector(
         .into_any_element()
 }
 
-fn render_multi_inspector(
-    shell: &SeiriShell,
-    count: usize,
-    p: &Palette,
-    cx: &mut Context<SeiriShell>,
-) -> AnyElement {
-    let pairs = shell.selected_items_with_paths();
-    let ids: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
-    let selected_set = &shell.current_tab().selected_ids;
-    let mut selected_ratings = shell
-        .visible_items
-        .iter()
-        .filter(|it| selected_set.contains(&it.id))
-        .map(|it| it.rating.as_deref());
-    let common_rating = selected_ratings
-        .next()
-        .filter(|&first| selected_ratings.all(|r| r == first));
-    let mut stack = v_flex()
-        .id("preview-multi-scroll")
-        .flex_1()
-        .min_h_0()
-        .p(px(12.))
-        .gap(px(12.))
-        .overflow_y_scroll()
-        .track_scroll(&shell.preview_scroll)
-        .child(
-            div()
-                .p(px(12.))
-                .rounded(radius::MEDIUM)
-                .bg(p.tile_bg)
-                .border(BORDER)
-                .border_color(p.border)
-                .child(
-                    v_flex()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(p.text)
-                                .child(format!("{count} items selected")),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text_secondary)
-                                .child("Manual tag & rating edits apply to every selected item."),
-                        ),
-                ),
-        )
-        .child(render_rating_bar(ids.clone(), common_rating, p, cx))
-        .child(render_tags_section(shell, ids.clone(), None, &[], p, cx))
-        .child(h_flex().gap(px(6.)).flex_wrap().child(action_pill(
-            "multi-export-sidecar",
-            "Sync .txt Sidecars",
-            IconName::FileText,
-            p,
-            cx.listener(move |this, _, _, cx| {
-                this.batch_export_sidecars(pairs.clone(), cx);
-            }),
-        )));
-
-    if let Some(notice) = shell.status_notice.as_ref() {
-        stack = stack.child(div().text_xs().text_color(p.accent).child(notice.clone()));
-    }
-
-    div()
-        .relative()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .child(stack)
-        .into_any_element()
-}
-
 pub(crate) fn render_rating_bar(
     target_ids: Vec<i64>,
     current: Option<Option<&str>>,
@@ -554,14 +858,19 @@ pub(crate) fn render_rating_bar(
         (Some(Rating::Questionable.as_str()), "Q"),
         (Some(Rating::Explicit.as_str()), "E"),
     ];
-    let mut row = h_flex().gap(px(4.)).items_center().flex_wrap().child(
-        div()
-            .text_xs()
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(p.text_secondary)
-            .pr(px(4.))
-            .child("Rating"),
-    );
+    let mut row = h_flex()
+        .flex_shrink_0()
+        .gap(px(4.))
+        .items_center()
+        .flex_wrap()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(p.text_secondary)
+                .pr(px(4.))
+                .child("Rating"),
+        );
     for (ix, &(val, label)) in options.iter().enumerate() {
         let active = current == Some(val);
         let ids = target_ids.clone();
@@ -592,7 +901,6 @@ pub(crate) fn render_rating_bar(
 pub(crate) fn render_tags_section(
     shell: &SeiriShell,
     target_ids: Vec<i64>,
-    single_sidecar: Option<(i64, std::path::PathBuf)>,
     tags: &[TagLink],
     p: &Palette,
     cx: &mut Context<SeiriShell>,
@@ -613,7 +921,9 @@ pub(crate) fn render_tags_section(
             cat_cycle[(ix + 1) % cat_cycle.len()]
         });
 
+    let multi = target_ids.len() > 1;
     let mut box_div = v_flex()
+        .flex_shrink_0()
         .gap(px(8.))
         .p(px(10.))
         .rounded(radius::MEDIUM)
@@ -629,149 +939,188 @@ pub(crate) fn render_tags_section(
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(p.text_secondary)
-                        .child(if target_ids.len() > 1 {
-                            "Batch Manual Tags".to_string()
+                        .child(if multi {
+                            format!("Common tags ({})", tags.len())
                         } else {
                             format!("Tags ({})", tags.len())
                         }),
                 )
-                .when_some(single_sidecar, |d, (id, path)| {
-                    d.child(action_pill(
-                        "pv-sync-sidecar",
-                        "Sync .txt",
-                        IconName::FileText,
-                        p,
-                        cx.listener(move |this, _, _, cx| {
-                            this.write_sidecar_file(id, path.clone(), cx);
-                        }),
-                    ))
+                .when(!shell.preview_add_tag_open, |d| {
+                    d.child(
+                        h_flex()
+                            .id("pv-expand-add-tag")
+                            .role(Role::Button)
+                            .h(px(24.))
+                            .px(px(8.))
+                            .gap(px(4.))
+                            .items_center()
+                            .rounded(radius::SMALL)
+                            .border(BORDER)
+                            .border_color(p.border)
+                            .bg(p.hover.opacity(0.65))
+                            .text_xs()
+                            .text_color(p.text)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover))
+                            .child(
+                                Icon::new(IconName::Plus)
+                                    .size(icon::XS)
+                                    .text_color(p.accent),
+                            )
+                            .child("Add tag")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.preview_add_tag_open = true;
+                                this.preview_tag_input
+                                    .update(cx, |s, cx| s.focus(window, cx));
+                                cx.notify();
+                            })),
+                    )
                 }),
         );
 
-    // Inline manual tag input + category picker (`M5-T02`)
-    let add_ids = target_ids.clone();
-    let rm_ids = target_ids.clone();
-    let multi = target_ids.len() > 1;
-    let mut input_row = h_flex()
-        .gap(px(5.))
-        .items_center()
-        .child(
-            h_flex()
-                .id("pv-tag-cat-btn")
-                .h(px(28.))
-                .px(px(7.))
-                .gap(px(4.))
-                .items_center()
-                .rounded(radius::SMALL)
-                .border(BORDER)
-                .border_color(p.border)
-                .bg(p.hover)
-                .cursor_pointer()
-                .text_xs()
-                .text_color(p.text)
-                .child(
-                    div()
-                        .size(px(7.))
-                        .rounded_full()
-                        .bg(category_color(active_cat, p)),
-                )
-                .child(match active_cat {
-                    TagCategory::General => "gen",
-                    TagCategory::Artist => "art",
-                    TagCategory::Copyright => "copy",
-                    TagCategory::Character => "char",
-                    TagCategory::Meta => "meta",
-                    TagCategory::Rating => "rate",
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.preview_tag_category = next_cat;
+    if shell.preview_add_tag_open {
+        let add_ids = target_ids.clone();
+        let rm_ids = target_ids.clone();
+        let mut input_row = h_flex()
+            .gap(px(4.))
+            .items_center()
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    this.preview_add_tag_open = false;
+                    this.preview_tag_suggestions.clear();
                     cx.notify();
-                })),
-        )
-        .child(
-            div().flex_1().min_w_0().child(
-                Input::new(&shell.preview_tag_input, noop_ctx_menu)
-                    .filled(px(28.), p.hover)
-                    .clear_button("Clear tag"),
-            ),
-        )
-        .child(
-            div()
-                .id("pv-tag-add-btn")
-                .h(px(28.))
-                .px(px(9.))
-                .rounded(radius::SMALL)
-                .bg(p.accent)
-                .text_xs()
-                .text_color(p.accent_text)
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .child("Add")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.submit_manual_tag_input(add_ids.clone(), window, cx);
-                })),
-        );
-
-    if multi {
-        input_row = input_row.child(
-            div()
-                .id("pv-tag-rm-batch-btn")
-                .h(px(28.))
-                .px(px(8.))
-                .rounded(radius::SMALL)
-                .border(BORDER)
-                .border_color(p.border)
-                .text_xs()
-                .text_color(p.danger)
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .hover(|s| s.bg(p.hover))
-                .child("Remove")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.remove_manual_tag_from_input(rm_ids.clone(), window, cx);
-                })),
-        );
-    }
-    box_div = box_div.child(input_row);
-
-    // Autocomplete suggestions for `+ Add tag…`
-    if !shell.preview_tag_suggestions.is_empty() {
-        let mut sug_wrap = h_flex().gap(px(4.)).flex_wrap();
-        for (ix, sug) in shell.preview_tag_suggestions.iter().enumerate() {
-            let sug_name = sug.name.clone();
-            let sug_cat = sug.category;
-            let ids = target_ids.clone();
-            sug_wrap = sug_wrap.child(
+                }
+            }))
+            .child(
                 h_flex()
-                    .id(("pv-tag-sug", ix))
-                    .h(px(22.))
+                    .id("pv-tag-cat-btn")
+                    .h(px(28.))
                     .px(px(7.))
-                    .gap(px(4.))
                     .items_center()
                     .rounded(radius::SMALL)
-                    .bg(p.hover)
                     .border(BORDER)
                     .border_color(p.border)
+                    .bg(p.hover)
                     .cursor_pointer()
-                    .hover(|s| s.bg(p.selection).border_color(p.selection_border))
-                    .child(
-                        div()
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(category_color(sug_cat, p)),
-                    )
-                    .child(div().text_xs().text_color(p.text).child(sug.name.clone()))
+                    .text_xs()
+                    .text_color(p.text)
+                    .tooltip(|_, cx| seiri_ui::tooltip::label("Switch tag category", cx))
+                    .child(match active_cat {
+                        TagCategory::General => "gen",
+                        TagCategory::Artist => "art",
+                        TagCategory::Copyright => "copy",
+                        TagCategory::Character => "char",
+                        TagCategory::Meta => "meta",
+                        TagCategory::Rating => "rate",
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.preview_tag_category = next_cat;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&shell.preview_tag_input, noop_ctx_menu)
+                        .filled(px(28.), p.hover)
+                        .clear_button("Clear tag"),
+                ),
+            )
+            .child(
+                div()
+                    .id("pv-tag-add-btn")
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(radius::SMALL)
+                    .bg(p.accent)
+                    .text_xs()
+                    .text_color(p.accent_text)
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .child("Add")
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.add_manual_tag_direct(ids.clone(), &sug_name, sug_cat, window, cx);
+                        this.submit_manual_tag_input(add_ids.clone(), window, cx);
+                    })),
+            );
+
+        if multi {
+            input_row = input_row.child(
+                div()
+                    .id("pv-tag-rm-batch-btn")
+                    .h(px(28.))
+                    .px(px(7.))
+                    .rounded(radius::SMALL)
+                    .border(BORDER)
+                    .border_color(p.border)
+                    .text_xs()
+                    .text_color(p.danger)
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .child("Remove")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.remove_manual_tag_from_input(rm_ids.clone(), window, cx);
                     })),
             );
         }
-        box_div = box_div.child(sug_wrap);
+
+        input_row = input_row.child(
+            div()
+                .id("pv-tag-collapse-btn")
+                .role(Role::Button)
+                .aria_label("Close add tag input")
+                .size(px(24.))
+                .rounded(radius::SMALL)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(p.hover))
+                .tooltip(|_, cx| seiri_ui::tooltip::label("Close (Esc)", cx))
+                .child(
+                    Icon::new(IconName::X)
+                        .size(icon::XS)
+                        .text_color(p.text_tertiary),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.preview_add_tag_open = false;
+                    this.preview_tag_suggestions.clear();
+                    cx.notify();
+                })),
+        );
+        box_div = box_div.child(input_row);
+
+        if !shell.preview_tag_suggestions.is_empty() {
+            let mut sug_wrap = h_flex().gap(px(4.)).flex_wrap();
+            for (ix, sug) in shell.preview_tag_suggestions.iter().enumerate() {
+                let sug_name = sug.name.clone();
+                let sug_cat = sug.category;
+                let ids = target_ids.clone();
+                let (tint_bg, tint_border, tint_fg) = chip_tint(sug_cat, p);
+                sug_wrap = sug_wrap.child(
+                    h_flex()
+                        .id(("pv-tag-sug", ix))
+                        .h(px(22.))
+                        .px(px(8.))
+                        .items_center()
+                        .rounded(px(11.))
+                        .bg(tint_bg)
+                        .border(BORDER)
+                        .border_color(tint_border)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.selection).border_color(p.selection_border))
+                        .child(div().text_xs().text_color(tint_fg).child(sug.name.clone()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.add_manual_tag_direct(ids.clone(), &sug_name, sug_cat, window, cx);
+                        })),
+                );
+            }
+            box_div = box_div.child(sug_wrap);
+        }
     }
 
-    // Grouped Danbooru tag chips (`M5-T01`)
+    // Clean Legacy-style Danbooru tag chips (no colored dot, no S/M source badge)
     let categories = [
         (TagCategory::Artist, "Artist"),
         (TagCategory::Copyright, "Copyright"),
@@ -780,84 +1129,99 @@ pub(crate) fn render_tags_section(
         (TagCategory::Meta, "Meta"),
         (TagCategory::Rating, "Rating"),
     ];
-    let single_id = target_ids.first().copied();
+    let single_id = (!multi).then(|| target_ids.first().copied()).flatten();
+
+    if tags.is_empty() {
+        box_div = box_div.child(div().text_xs().text_color(p.text_tertiary).child(if multi {
+            "No common tags shared by all selected items."
+        } else {
+            "No tags yet."
+        }));
+    }
 
     for (cat, label) in categories {
         let group: Vec<&TagLink> = tags.iter().filter(|t| t.category == cat).collect();
         if group.is_empty() {
             continue;
         }
-        let mut chips = h_flex().gap(px(4.)).flex_wrap();
+        let mut chips = h_flex().gap(px(5.)).flex_wrap();
         for (ix, tag) in group.into_iter().enumerate() {
-            let dot = category_color(tag.category, p);
-            let src_badge = match tag.source {
-                TagSource::Manual => "M".to_string(),
-                TagSource::Sidecar => "S".to_string(),
-                TagSource::Model => match tag.confidence {
-                    Some(c) => format!("AI {}%", (c * 100.0).round() as i32),
-                    None => "AI".to_string(),
-                },
-            };
+            let (tint_bg, tint_border, tint_fg) = chip_tint(tag.category, p);
             let search_name = tag.name.clone();
+            let search_cat = tag.category;
             let remove_name = tag.name.clone();
             let remove_source = tag.source;
+            let remove_ids = target_ids.clone();
+
             chips = chips.child(
                 h_flex()
                     .id(("pv-chip", (cat as usize) * 10_000 + ix))
                     .h(px(24.))
-                    .pl(px(7.))
-                    .pr(px(5.))
-                    .gap(px(5.))
+                    .pl(px(9.))
+                    .pr(px(4.))
+                    .gap(px(4.))
                     .items_center()
-                    .rounded(radius::SMALL)
-                    .bg(p.hover)
+                    .rounded(px(12.))
+                    .bg(tint_bg)
                     .border(BORDER)
-                    .border_color(p.border)
-                    .child(div().size(px(6.)).rounded_full().bg(dot))
+                    .border_color(tint_border)
                     .child(
                         div()
                             .id(("pv-chip-search", (cat as usize) * 10_000 + ix))
                             .text_xs()
-                            .text_color(p.text)
+                            .text_color(tint_fg)
                             .cursor_pointer()
                             .hover(|s| s.text_color(p.accent))
+                            .tooltip(|_, cx| seiri_ui::tooltip::label("Filter by this tag", cx))
                             .child(tag.name.clone())
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                let q =
-                                    seiri_app::query_ux::append_query_term("", &search_name, false);
-                                this.apply_tag_to_gallery(q, true, window, cx);
+                                this.commit_tag_chip(
+                                    SearchTagChip {
+                                        name: search_name.clone(),
+                                        category: Some(search_cat),
+                                        polarity: SearchChipPolarity::Include,
+                                    },
+                                    true,
+                                    window,
+                                    cx,
+                                );
                             })),
                     )
-                    .child(div().text_xs().text_color(p.text_tertiary).child(src_badge))
-                    .when_some(single_id, |d, mid| {
-                        d.child(
-                            div()
-                                .id(("pv-chip-del", (cat as usize) * 10_000 + ix))
-                                .role(gpui::Role::Button)
-                                .aria_label("Remove tag")
-                                .size(px(16.))
-                                .rounded(px(3.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(p.pressed))
-                                .tooltip(|_, cx| seiri_ui::tooltip::label("Remove tag", cx))
-                                .child(
-                                    Icon::new(IconName::X)
-                                        .size(px(10.))
-                                        .text_color(p.text_tertiary),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                    .child(
+                        div()
+                            .id(("pv-chip-del", (cat as usize) * 10_000 + ix))
+                            .role(Role::Button)
+                            .aria_label("Remove tag")
+                            .size(px(16.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.pressed))
+                            .tooltip(|_, cx| seiri_ui::tooltip::label("Remove tag", cx))
+                            .child(
+                                Icon::new(IconName::X)
+                                    .size(px(10.))
+                                    .text_color(p.text_secondary),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(mid) = single_id {
                                     this.remove_single_tag(
                                         mid,
                                         remove_name.clone(),
                                         Some(remove_source),
                                         cx,
                                     );
-                                })),
-                        )
-                    }),
+                                } else {
+                                    this.batch_remove_common_tag(
+                                        remove_ids.clone(),
+                                        remove_name.clone(),
+                                        cx,
+                                    );
+                                }
+                            })),
+                    ),
             );
         }
         box_div = box_div.child(
