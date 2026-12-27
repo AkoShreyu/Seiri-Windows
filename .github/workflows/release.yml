@@ -55,28 +55,52 @@ jobs:
       - name: Build release binaries
         run: cargo build --workspace --release
 
-      - name: Package portable zip
+      - name: Package portable zip & SHA256SUMS.txt
         shell: pwsh
         run: |
+          $seiriExe = "target\release\seiri.exe"
+          $helperExe = "target\release\seiri-update-helper.exe"
+          if (-not (Test-Path $seiriExe)) {
+            throw "Required release binary missing: $seiriExe"
+          }
+          if (-not (Test-Path $helperExe)) {
+            throw "Required release binary missing: $helperExe (M5-T05 blocker)"
+          }
           $stage = "release-stage"
+          Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item LICENSE, THIRD-PARTY-NOTICES.md, README.md $stage
-          Get-ChildItem target\release\*.exe -ErrorAction SilentlyContinue | Copy-Item -Destination $stage
+          Copy-Item $seiriExe, $helperExe $stage
           $zipName = "Seiri-Windows-v$($env:RELEASE_VERSION)-x86_64-portable.zip"
+          Remove-Item -Force $zipName, SHA256SUMS.txt -ErrorAction SilentlyContinue
           Compress-Archive -Path "$stage\*" -DestinationPath $zipName -Force
+          if (-not (Test-Path $zipName)) {
+            throw "Failed to create $zipName"
+          }
+          $hash = (Get-FileHash -Path $zipName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $line = "$hash  $zipName`n"
+          [System.IO.File]::WriteAllText((Join-Path $PWD "SHA256SUMS.txt"), $line, [System.Text.UTF8Encoding]::new($false))
+          $written = Get-Content SHA256SUMS.txt -Raw
+          if ($written -notmatch "^[0-9a-f]{64}  $([regex]::Escape($zipName))\r?\n$") {
+            throw "Unexpected SHA256SUMS.txt format: $written"
+          }
           echo "ZIP_NAME=$zipName" >> $env:GITHUB_ENV
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: Seiri-Windows-${{ env.RELEASE_TAG }}
-          path: ${{ env.ZIP_NAME }}
+          path: |
+            ${{ env.ZIP_NAME }}
+            SHA256SUMS.txt
           retention-days: 14
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ env.ZIP_NAME }}
+          files: |
+            ${{ env.ZIP_NAME }}
+            SHA256SUMS.txt
           generate_release_notes: true
           prerelease: ${{ contains(env.RELEASE_VERSION, '-') }}

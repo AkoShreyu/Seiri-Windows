@@ -1,0 +1,22 @@
+[package]
+name = "seiri-updater"
+description = "Cross-platform GitHub Releases updater, SHA-256 verifier, and portable zip stager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+seiri-core = { path = "../seiri-core" }
+hex = "0.4"
+semver = "1"
+serde = { workspace = true }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = { workspace = true }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
