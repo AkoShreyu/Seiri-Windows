@@ -1044,8 +1044,89 @@ fn render_tagging_section(
         models_card = models_card.child(row);
     }
 
+    let providers = [
+        (ExecutionProvider::Auto, "Auto"),
+        (ExecutionProvider::Cuda, "CUDA"),
+        (ExecutionProvider::DirectMl, "DirectML"),
+        (ExecutionProvider::Cpu, "CPU"),
+    ];
+    let active_provider_badge = st
+        .last_active_provider
+        .clone()
+        .map(|prov| format!("Active: {prov}"));
+    let provider_hint = st.last_provider_note.clone().or_else(|| {
+        if matches!(ts.execution_provider, ExecutionProvider::Auto | ExecutionProvider::Cuda)
+            && !seiri_app::data_directory().join("cuda").is_dir()
+        {
+            Some(
+                "Auto tries CUDA → DirectML → CPU. CUDA requires CUDA 13 / cuDNN 9 runtime DLLs in PATH or %LOCALAPPDATA%\\Seiri\\cuda."
+                    .to_string(),
+            )
+        } else {
+            None
+        }
+    });
+
     // 2. Everyday Tagging Options Card
     let options_card = section_card("Tagging Options", None, p)
+        .child(
+            v_flex()
+                .gap(px(6.))
+                .py(px(2.))
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .child("Hardware Acceleration"),
+                                )
+                                .when_some(active_provider_badge, |d, badge| {
+                                    d.child(
+                                        div()
+                                            .px(px(7.))
+                                            .py(px(1.))
+                                            .rounded(px(8.))
+                                            .bg(p.selection)
+                                            .border(BORDER)
+                                            .border_color(p.selection_border)
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(p.accent)
+                                            .child(badge),
+                                    )
+                                }),
+                        )
+                        .child(h_flex().gap(px(6.)).children(providers.into_iter().map(
+                            |(ep, label)| {
+                                choice_pill(
+                                    ("st-ep", ep as u64),
+                                    label,
+                                    ts.execution_provider == ep,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.settings.tagger.execution_provider = ep;
+                                        this.persist_settings();
+                                        cx.notify();
+                                    }),
+                                )
+                            },
+                        ))),
+                )
+                .when_some(provider_hint, |d, hint| {
+                    d.child(div().text_xs().text_color(p.text_tertiary).child(hint))
+                }),
+        )
+        .child(div().h(px(1.)).my(px(2.)).bg(p.divider))
         .child(
             h_flex()
                 .justify_between()
@@ -1193,11 +1274,6 @@ fn render_tagging_section(
 
     // 3. Collapsible Advanced Section
     let adv_open = shell.settings_tagger_advanced_open;
-    let providers = [
-        (ExecutionProvider::Auto, "Auto (GPU → CPU)"),
-        (ExecutionProvider::DirectMl, "DirectML"),
-        (ExecutionProvider::Cpu, "CPU"),
-    ];
     let preprocess_bounds = st.preprocess_dropdown_bounds.clone();
     let preprocess_paint = preprocess_bounds.clone();
     let custom_pp = st.custom_preprocess;
@@ -1253,33 +1329,6 @@ fn render_tagging_section(
 
     if adv_open {
         adv_card = adv_card
-            .child(div().h(px(1.)).bg(p.divider))
-            .child(
-                h_flex()
-                    .gap(px(8.))
-                    .items_center()
-                    .flex_wrap()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_secondary)
-                            .w(px(130.))
-                            .child("Inference device"),
-                    )
-                    .children(providers.into_iter().map(|(ep, label)| {
-                        choice_pill(
-                            ("st-ep", ep as u64),
-                            label,
-                            ts.execution_provider == ep,
-                            p,
-                            cx.listener(move |this, _, _, cx| {
-                                this.settings.tagger.execution_provider = ep;
-                                this.persist_settings();
-                                cx.notify();
-                            }),
-                        )
-                    })),
-            )
             .child(div().h(px(1.)).bg(p.divider))
             .child(
                 v_flex()

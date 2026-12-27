@@ -62,6 +62,8 @@ jobs:
           $helperExe = "target\release\seiri-update-helper.exe"
           $workerExe = "target\release\seiri-tagger-worker.exe"
           $dmlDll = "target\release\DirectML.dll"
+          $cudaProviderDll = "target\release\onnxruntime_providers_cuda.dll"
+          $sharedProviderDll = "target\release\onnxruntime_providers_shared.dll"
           if (-not (Test-Path $seiriExe)) {
             throw "Required release binary missing: $seiriExe"
           }
@@ -74,21 +76,30 @@ jobs:
           if (-not (Test-Path $dmlDll)) {
             throw "Required runtime DLL missing: $dmlDll (DirectML execution provider)"
           }
+          if (-not (Test-Path $cudaProviderDll)) {
+            throw "Required runtime DLL missing: $cudaProviderDll (CUDA execution provider)"
+          }
+          if (-not (Test-Path $sharedProviderDll)) {
+            throw "Required runtime DLL missing: $sharedProviderDll (ONNX Runtime shared provider bridge)"
+          }
           $stage = "release-stage"
           Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item LICENSE, THIRD-PARTY-NOTICES.md, README.md $stage
           Copy-Item $seiriExe, $helperExe, $workerExe $stage
-          # `ort-sys` places DirectML.dll as a symlink into `%LOCALAPPDATA%\ort.pyke.io`; resolve and copy real bytes.
+          # `ort-sys` places DirectML.dll and onnxruntime*.dll as symlinks into `%LOCALAPPDATA%\ort.pyke.io`; resolve and copy real bytes.
           $dmlItem = Get-Item $dmlDll
-          $dmlSource = if ($dmlItem.LinkType) { (Resolve-Path $dmlItem.Target).Path } else { $dmlItem.FullName }
+          $dmlSource = if ($dmlItem.LinkType) { (Resolve-Path @($dmlItem.Target)[0]).Path } else { $dmlItem.FullName }
           [System.IO.File]::Copy($dmlSource, (Join-Path (Resolve-Path $stage).Path "DirectML.dll"), $true)
           if ((Get-Item "$stage\DirectML.dll").Length -lt 1000000) {
             throw "Packaged DirectML.dll looks unexpectedly small/symlinked"
           }
           Get-ChildItem target\release\onnxruntime*.dll -ErrorAction SilentlyContinue | ForEach-Object {
-            $src = if ($_.LinkType) { (Resolve-Path $_.Target).Path } else { $_.FullName }
+            $src = if ($_.LinkType) { (Resolve-Path @($_.Target)[0]).Path } else { $_.FullName }
             [System.IO.File]::Copy($src, (Join-Path (Resolve-Path $stage).Path $_.Name), $true)
+          }
+          if ((Get-Item "$stage\onnxruntime_providers_cuda.dll").Length -lt 10000000) {
+            throw "Packaged onnxruntime_providers_cuda.dll looks unexpectedly small/symlinked"
           }
           $zipName = "Seiri-Windows-v$($env:RELEASE_VERSION)-x86_64-portable.zip"
           Remove-Item -Force $zipName, SHA256SUMS.txt -ErrorAction SilentlyContinue

@@ -355,6 +355,19 @@ pub fn run_tagging_batch(
         .iter()
         .map(|m| format!("{}: {}", m.id, m.provider))
         .collect();
+    let provider_notes: Vec<&str> = ready_models
+        .iter()
+        .filter_map(|m| m.note.as_deref())
+        .collect();
+    let log_line = if provider_notes.is_empty() {
+        format!("Worker ready ({})", provider_summary.join(", "))
+    } else {
+        format!(
+            "Worker ready ({}) — {}",
+            provider_summary.join(", "),
+            provider_notes[0]
+        )
+    };
     on_progress(QueueProgress {
         phase: QueuePhase::Tagging,
         done: 0,
@@ -366,7 +379,7 @@ pub fn run_tagging_batch(
         items_per_sec: 0.0,
         current_file: "Ready".to_string(),
         ready_models: ready_models.clone(),
-        log_line: Some(format!("Worker ready ({})", provider_summary.join(", "))),
+        log_line: Some(log_line),
         updated_media_id: None,
     });
 

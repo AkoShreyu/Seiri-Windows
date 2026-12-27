@@ -363,6 +363,8 @@ impl Default for CacheSettings {
 pub enum ExecutionProvider {
     #[default]
     Auto,
+    Cuda,
+    #[serde(alias = "directml")]
     DirectMl,
     Cpu,
 }
@@ -584,5 +586,25 @@ mod tests {
     fn malformed_toml_is_an_error() {
         let err = Settings::from_toml("updates = [").expect_err("bad toml");
         assert!(err.to_string().contains("parse settings"));
+    }
+
+    #[test]
+    fn execution_provider_parses_all_variants_and_legacy_directml() {
+        for (raw, expected) in [
+            ("auto", ExecutionProvider::Auto),
+            ("cuda", ExecutionProvider::Cuda),
+            ("direct-ml", ExecutionProvider::DirectMl),
+            ("directml", ExecutionProvider::DirectMl),
+            ("cpu", ExecutionProvider::Cpu),
+        ] {
+            let parsed =
+                Settings::from_toml(&format!("[tagger]\nexecution_provider = \"{raw}\"\n"))
+                    .expect(raw);
+            assert_eq!(parsed.tagger.execution_provider, expected);
+        }
+        let mut settings = Settings::default();
+        settings.tagger.execution_provider = ExecutionProvider::Cuda;
+        let toml = settings.to_toml().unwrap();
+        assert!(toml.contains("execution_provider = \"cuda\""));
     }
 }

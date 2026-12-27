@@ -63,6 +63,8 @@ pub(crate) struct TaggerUiState {
     pub queue_handle: Option<TagQueueHandle>,
     pub progress: Option<QueueProgress>,
     pub last_summary: Option<String>,
+    pub last_active_provider: Option<String>,
+    pub last_provider_note: Option<String>,
     pub logs: Vec<String>,
     pub logs_open: bool,
     pub downloads: HashMap<String, ActiveModelDownload>,
@@ -86,6 +88,8 @@ impl TaggerUiState {
             queue_handle: None,
             progress: None,
             last_summary: None,
+            last_active_provider: None,
+            last_provider_note: None,
             logs: Vec::new(),
             logs_open: false,
             downloads: HashMap::new(),
@@ -781,6 +785,21 @@ impl SeiriShell {
                                 touched_selected = true;
                             }
                         }
+                        if !ev.ready_models.is_empty() {
+                            let providers: Vec<&str> = ev
+                                .ready_models
+                                .iter()
+                                .map(|m| m.provider.as_str())
+                                .collect();
+                            let unique = if providers.iter().all(|&p| p == providers[0]) {
+                                providers[0].to_string()
+                            } else {
+                                providers.join(" / ")
+                            };
+                            shell.tagger_ui.last_active_provider = Some(unique);
+                            shell.tagger_ui.last_provider_note =
+                                ev.ready_models.iter().find_map(|m| m.note.clone());
+                        }
                         shell.tagger_ui.progress = Some(ev);
                     }
                     if let Some(res) = finished_res.take() {
@@ -1139,11 +1158,29 @@ pub(crate) fn render_tagging_view(
                         v_flex()
                             .gap(px(2.))
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(p.text)
-                                    .child("Current job"),
+                                h_flex()
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child("Current job"),
+                                    )
+                                    .when_some(st.last_active_provider.as_ref(), |d, prov| {
+                                        d.child(
+                                            div()
+                                                .px(px(7.))
+                                                .py(px(1.))
+                                                .rounded(px(8.))
+                                                .bg(p.selection)
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(p.accent)
+                                                .child(format!("Active: {prov}")),
+                                        )
+                                    }),
                             )
                             .child(
                                 div().text_xs().text_color(p.text_secondary).child(

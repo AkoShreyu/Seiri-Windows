@@ -1390,7 +1390,7 @@ pub fn ensure_clip_embedding_for_item(
         let hello = WorkerRequest::Hello {
             models_dir: models_directory(data_dir),
             log_dir: Some(data_dir.join("logs")),
-            provider: ExecutionProvider::Cpu,
+            provider: ExecutionProvider::Auto,
             max_tags: 1,
             video_keyframes: 1,
             models: vec![HelloModelSpec {

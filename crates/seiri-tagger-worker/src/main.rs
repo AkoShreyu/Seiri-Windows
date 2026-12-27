@@ -1,10 +1,10 @@
-//! Isolated child worker binary (`M6-T02`, `RSK-004`).
+//! Isolated child worker binary (`M6-T02`, `RSK-004`, `Phase C`).
 //!
 //! Reads newline-delimited [`WorkerRequest`] JSON from stdin and writes
-//! [`WorkerResponse`] JSON to stdout. Runs ONNX Runtime with DirectML on
-//! Windows (`OnnxDmlSanitizer` `allowzero` rewrite + automatic CPU fallback)
-//! so GPU driver faults cannot crash the gallery UI. Never opens `library.db`
-//! and never writes `.txt` sidecars.
+//! [`WorkerResponse`] JSON to stdout. Runs ONNX Runtime with CUDA (when
+//! available) / DirectML (`OnnxDmlSanitizer` `allowzero` rewrite) / CPU fallback
+//! on Windows so GPU driver faults cannot crash the gallery UI. Never opens
+//! `library.db` and never writes `.txt` sidecars.
 
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufWriter, Write};
@@ -30,6 +30,23 @@ use seiri_tagger::protocol::{
     HelloModelSpec, ReadyModelInfo, WorkerRequest, WorkerResponse, encode_line,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveProvider {
+    Cuda,
+    DirectMl,
+    Cpu,
+}
+
+impl ActiveProvider {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Cuda => "CUDA",
+            Self::DirectMl => "DirectML",
+            Self::Cpu => "CPU",
+        }
+    }
+}
+
 struct LoadedModel {
     id: String,
     onnx_path: PathBuf,
@@ -39,13 +56,15 @@ struct LoadedModel {
     session: Session,
     input_name: String,
     output_name: String,
-    is_directml: bool,
+    active_provider: ActiveProvider,
+    allow_directml: bool,
+    provider_note: Option<String>,
     input_is_f16: bool,
 }
 
 impl LoadedModel {
     fn provider_label(&self) -> &'static str {
-        if self.is_directml { "DirectML" } else { "CPU" }
+        self.active_provider.label()
     }
 
     fn load(
@@ -87,12 +106,11 @@ impl LoadedModel {
             Vec::new()
         };
 
-        // Quantized CLIP vision towers crash on DirectML in practice; keep Clip224 on CPU.
-        let want_dml = cfg!(windows)
-            && requested != ExecutionProvider::Cpu
-            && spec.preprocess != PreprocessKind::Clip224;
+        // Quantized CLIP vision towers crash on DirectML in practice; skip DirectML for Clip224.
+        let allow_directml = cfg!(windows) && spec.preprocess != PreprocessKind::Clip224;
+        let (session, active_provider, provider_note) =
+            open_session_with_fallback(env, &onnx_path, requested, allow_directml)?;
 
-        let (session, is_directml) = open_session_with_fallback(env, &onnx_path, want_dml)?;
         let input_name = session
             .inputs()
             .first()
@@ -118,15 +136,26 @@ impl LoadedModel {
             session,
             input_name,
             output_name,
-            is_directml,
+            active_provider,
+            allow_directml,
+            provider_note,
             input_is_f16,
         })
     }
 
-    fn recreate_on_cpu(&mut self, env: &Environment) -> Result<(), String> {
-        let session = build_cpu_session(env, &self.onnx_path)?;
+    fn recreate_on_fallback(&mut self, env: &Environment) -> Result<(), String> {
+        let next_request = match self.active_provider {
+            ActiveProvider::Cuda if self.allow_directml => ExecutionProvider::DirectMl,
+            ActiveProvider::Cuda | ActiveProvider::DirectMl => ExecutionProvider::Cpu,
+            ActiveProvider::Cpu => ExecutionProvider::Cpu,
+        };
+        let (session, active_provider, note) =
+            open_session_with_fallback(env, &self.onnx_path, next_request, self.allow_directml)?;
         self.session = session;
-        self.is_directml = false;
+        self.active_provider = active_provider;
+        if note.is_some() {
+            self.provider_note = note;
+        }
         Ok(())
     }
 
@@ -138,13 +167,15 @@ impl LoadedModel {
     ) -> Result<Vec<f32>, String> {
         match self.run_once(&shape, &data) {
             Ok(scores) => Ok(scores),
-            Err(err) if self.is_directml => {
-                // DirectML runtime error: cleanly recreate the session on CPU and retry once.
+            Err(err) if self.active_provider != ActiveProvider::Cpu => {
+                // Runtime GPU inference error: cleanly recreate the session on fallback EP and retry once.
+                let from = self.active_provider.label();
+                self.recreate_on_fallback(env)?;
+                let to = self.active_provider.label();
                 log_worker(&format!(
-                    "DirectML inference failed for '{}', falling back to CPU: {err}",
+                    "{from} inference failed for '{}', falling back to {to}: {err}",
                     self.id
                 ));
-                self.recreate_on_cpu(env)?;
                 self.run_once(&shape, &data)
             }
             Err(err) => Err(err),
@@ -227,34 +258,123 @@ fn pick_output_name(session: &Session, preprocess: PreprocessKind) -> Result<Str
     Ok(names[0].to_string())
 }
 
+fn classify_cuda_failure(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("cudnn")
+        || lower.contains("cublas")
+        || lower.contains("cudart")
+        || lower.contains("specified module could not be found")
+        || lower.contains("error 126")
+        || lower.contains("cannot open shared object file")
+        || lower.contains("cuda")
+            && (lower.contains("dll") || lower.contains("library") || lower.contains("loadlibrary"))
+    {
+        "CUDA runtime DLLs (CUDA 13 / cuDNN 9) were not found; drop them in %LOCALAPPDATA%\\Seiri\\cuda or install CUDA/cuDNN".to_string()
+    } else if lower.contains("no cuda") || lower.contains("insufficient driver") {
+        "No compatible NVIDIA CUDA device or driver detected".to_string()
+    } else {
+        format!("CUDA initialization failed ({err})")
+    }
+}
+
 fn open_session_with_fallback(
     env: &Environment,
     onnx_path: &Path,
-    want_dml: bool,
-) -> Result<(Session, bool), String> {
+    requested: ExecutionProvider,
+    allow_directml: bool,
+) -> Result<(Session, ActiveProvider, Option<String>), String> {
+    let mut notes: Vec<String> = Vec::new();
+
+    if cfg!(windows) && matches!(requested, ExecutionProvider::Auto | ExecutionProvider::Cuda) {
+        match try_load_cuda(env, onnx_path) {
+            Ok(session) => return Ok((session, ActiveProvider::Cuda, None)),
+            Err(cuda_err) => {
+                let diag = classify_cuda_failure(&cuda_err);
+                log_worker(&format!(
+                    "CUDA EP unavailable ({cuda_err}); attempting fallback"
+                ));
+                if requested == ExecutionProvider::Cuda || !cuda_err.is_empty() {
+                    notes.push(diag);
+                }
+            }
+        }
+    }
+
+    let want_dml = cfg!(windows)
+        && allow_directml
+        && matches!(
+            requested,
+            ExecutionProvider::Auto | ExecutionProvider::Cuda | ExecutionProvider::DirectMl
+        );
     if want_dml {
         match build_dml_session(env, onnx_path) {
-            Ok(session) => return Ok((session, true)),
+            Ok(session) => {
+                let note = notes
+                    .into_iter()
+                    .next()
+                    .map(|n| format!("{n}; using DirectML"));
+                return Ok((session, ActiveProvider::DirectMl, note));
+            }
             Err(first_err) => {
                 if let Some(dml_onnx) = try_prepare_dml_model(onnx_path) {
                     match build_dml_session(env, &dml_onnx) {
-                        Ok(session) => return Ok((session, true)),
+                        Ok(session) => {
+                            let note = notes
+                                .into_iter()
+                                .next()
+                                .map(|n| format!("{n}; using DirectML"));
+                            return Ok((session, ActiveProvider::DirectMl, note));
+                        }
                         Err(san_err) => {
                             log_worker(&format!(
                                 "DirectML load failed even after Reshape allowzero sanitization ({san_err}); falling back to CPU"
                             ));
+                            notes.push("DirectML initialization failed; using CPU".to_string());
                         }
                     }
                 } else {
                     log_worker(&format!(
                         "DirectML load failed ({first_err}); falling back to CPU"
                     ));
+                    notes.push("DirectML initialization failed; using CPU".to_string());
                 }
             }
         }
     }
+
     let session = build_cpu_session(env, onnx_path)?;
-    Ok((session, false))
+    let note = if notes.is_empty() {
+        None
+    } else {
+        Some(notes.join("; "))
+    };
+    Ok((session, ActiveProvider::Cpu, note))
+}
+
+#[cfg(windows)]
+fn try_load_cuda(env: &Environment, onnx_path: &Path) -> Result<Session, String> {
+    // 4 GiB arena cap with SameAsRequested prevents doubling OOM spikes on 8 GB GPUs (RTX 3060 Ti / 3070).
+    let cuda_ep = ep::CUDA::default()
+        .with_device_id(0)
+        .with_memory_limit(4 * 1024 * 1024 * 1024)
+        .with_arena_extend_strategy(ep::ArenaExtendStrategy::SameAsRequested)
+        .with_conv_algorithm_search(ep::cuda::ConvAlgorithmSearch::Heuristic)
+        .with_conv_max_workspace(false)
+        .build()
+        .error_on_failure();
+    Session::builder(env)
+        .map_err(|e| format!("Session::builder: {e}"))?
+        .with_optimization_level(GraphOptimizationLevel::Level1)
+        .map_err(|e| format!("with_optimization_level: {e}"))?
+        .with_execution_providers([cuda_ep])
+        .map_err(|e| format!("with_execution_providers CUDA: {e}"))?
+        .commit_from_file(onnx_path)
+        .map_err(|e| format!("commit_from_file CUDA: {e}"))
+}
+
+#[cfg(not(windows))]
+fn try_load_cuda(_env: &Environment, _onnx_path: &Path) -> Result<Session, String> {
+    Err("CUDA worker bundle is only configured for Windows".to_string())
 }
 
 #[cfg(windows)]
@@ -273,7 +393,7 @@ fn build_dml_session(env: &Environment, onnx_path: &Path) -> Result<Session, Str
         .map_err(|e| format!("ep.dml.enable_graph_capture: {e}"))?
         .with_config_entry("ep.dml.enable_dynamic_graph_fusion", "0")
         .map_err(|e| format!("ep.dml.enable_dynamic_graph_fusion: {e}"))?
-        .with_execution_providers([ep::DirectML::default().build()])
+        .with_execution_providers([ep::DirectML::default().build().error_on_failure()])
         .map_err(|e| format!("with_execution_providers DML: {e}"))?
         .commit_from_file(onnx_path)
         .map_err(|e| format!("commit_from_file DML: {e}"))
@@ -357,7 +477,50 @@ fn decode_frames_for_request(
     }
 }
 
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "SetDllDirectoryW and single-threaded startup PATH update register %LOCALAPPDATA%\\Seiri\\cuda before ort::init() spawns threads"
+)]
+fn configure_cuda_dll_search_path() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::System::LibraryLoader::SetDllDirectoryW;
+    use windows::core::PCWSTR;
+
+    let cuda_dir = if let Some(over) = std::env::var_os("SEIRI_DATA_DIR") {
+        PathBuf::from(over).join("cuda")
+    } else if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        PathBuf::from(local).join("Seiri").join("cuda")
+    } else {
+        return;
+    };
+    if !cuda_dir.is_dir() {
+        return;
+    }
+
+    let mut wide: Vec<u16> = cuda_dir.as_os_str().encode_wide().collect();
+    wide.push(0);
+    // SAFETY: `wide` is a NUL-terminated UTF-16 directory path kept alive for the call.
+    unsafe {
+        let _ = SetDllDirectoryW(PCWSTR(wide.as_ptr()));
+    }
+
+    if let Some(existing) = std::env::var_os("PATH") {
+        let mut combined = std::ffi::OsString::from(cuda_dir.as_os_str());
+        combined.push(";");
+        combined.push(existing);
+        // SAFETY: called once at startup on the single main thread before worker threads or ort::init().
+        unsafe {
+            std::env::set_var("PATH", combined);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn configure_cuda_dll_search_path() {}
+
 fn main() {
+    configure_cuda_dll_search_path();
     let ort_env = match ort::init().with_name("seiri-tagger-worker").build() {
         Ok(e) => e,
         Err(err) => {
@@ -441,6 +604,7 @@ fn main() {
                                 ready_models.push(ReadyModelInfo {
                                     id: m.id.clone(),
                                     provider: m.provider_label().to_string(),
+                                    note: m.provider_note.clone(),
                                 });
                                 loaded.push(m);
                             }
@@ -724,7 +888,7 @@ mod tests {
     }
 
     #[test]
-    fn real_ort_session_loads_and_runs_with_dml_or_cpu_fallback() {
+    fn real_ort_session_loads_and_runs_with_auto_cuda_dml_or_cpu_fallback() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -735,15 +899,34 @@ mod tests {
         std::fs::write(&onnx, tiny_identity_onnx()).unwrap();
 
         let env = ort::init().with_name("seiri-ort-test").build().unwrap();
-        let (mut session, is_dml) = open_session_with_fallback(&env, &onnx, cfg!(windows)).unwrap();
-        let tensor = Tensor::from_array((vec![1i64, 4], vec![0.25f32, 0.5, 0.75, 1.0]))
-            .unwrap()
-            .into_dyn();
-        let outputs = session.run(vec![("x", tensor)]).unwrap();
-        let val = outputs.get("y").unwrap();
-        let (_, slice) = val.try_extract_tensor::<f32>().unwrap();
-        assert_eq!(slice, &[0.25f32, 0.5, 0.75, 1.0]);
-        let _ = is_dml;
+        for requested in [
+            ExecutionProvider::Auto,
+            ExecutionProvider::Cuda,
+            ExecutionProvider::DirectMl,
+            ExecutionProvider::Cpu,
+        ] {
+            let (mut session, active, _note) =
+                open_session_with_fallback(&env, &onnx, requested, true).unwrap();
+            let info = ReadyModelInfo {
+                id: "tiny".to_string(),
+                provider: active.label().to_string(),
+                note: _note,
+            };
+            assert!(matches!(
+                info.provider.as_str(),
+                "CUDA" | "DirectML" | "CPU"
+            ));
+            if requested == ExecutionProvider::Cpu {
+                assert_eq!(active, ActiveProvider::Cpu);
+            }
+            let tensor = Tensor::from_array((vec![1i64, 4], vec![0.25f32, 0.5, 0.75, 1.0]))
+                .unwrap()
+                .into_dyn();
+            let outputs = session.run(vec![("x", tensor)]).unwrap();
+            let val = outputs.get("y").unwrap();
+            let (_, slice) = val.try_extract_tensor::<f32>().unwrap();
+            assert_eq!(slice, &[0.25f32, 0.5, 0.75, 1.0]);
+        }
 
         // Also confirm L2 normalization on CLIP vector extraction.
         let clip = extract_clip_vector(&[3.0, 4.0]);
@@ -751,5 +934,26 @@ mod tests {
         assert!((clip[1] - 0.8).abs() < 1e-5);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cuda_diagnostic_and_worker_ready_response_report_provider() {
+        let missing_dll = classify_cuda_failure("LoadLibrary failed: error 126 cudnn64_9.dll");
+        assert!(missing_dll.contains("cuDNN 9"));
+
+        let no_gpu = classify_cuda_failure("no CUDA-capable device is detected");
+        assert!(no_gpu.contains("NVIDIA CUDA device"));
+
+        let resp = WorkerResponse::Ready {
+            pid: 42,
+            models: vec![ReadyModelInfo {
+                id: "pixai-tagger-v1.0".to_string(),
+                provider: "DirectML".to_string(),
+                note: Some(missing_dll),
+            }],
+        };
+        let encoded = encode_line(&resp).unwrap();
+        let parsed: WorkerResponse = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(parsed, resp);
     }
 }

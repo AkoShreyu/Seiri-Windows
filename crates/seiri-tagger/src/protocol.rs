@@ -45,6 +45,8 @@ pub enum WorkerRequest {
 pub struct ReadyModelInfo {
     pub id: String,
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

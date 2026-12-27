@@ -180,6 +180,7 @@ impl BridgeTaggerBackend for WorkerTaggerBackend {
         let model_sig = compute_model_sig(&models, max_tags, "UnionMax");
         let provider = match settings.tagger.execution_provider {
             seiri_core::ExecutionProvider::Auto => "Auto",
+            seiri_core::ExecutionProvider::Cuda => "CUDA",
             seiri_core::ExecutionProvider::DirectMl => "DirectML",
             seiri_core::ExecutionProvider::Cpu => "CPU",
         }
