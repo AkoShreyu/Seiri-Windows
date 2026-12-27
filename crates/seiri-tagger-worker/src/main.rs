@@ -480,11 +480,14 @@ fn decode_frames_for_request(
 #[cfg(windows)]
 #[expect(
     unsafe_code,
-    reason = "SetDllDirectoryW and single-threaded startup PATH update register %LOCALAPPDATA%\\Seiri\\cuda before ort::init() spawns threads"
+    reason = "AddDllDirectory/SetDefaultDllDirectories and single-threaded startup PATH update register %LOCALAPPDATA%\\Seiri\\cuda for transitive CUDA/cuDNN sub-DLLs before ort::init()"
 )]
 fn configure_cuda_dll_search_path() {
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::System::LibraryLoader::SetDllDirectoryW;
+    use windows::Win32::System::LibraryLoader::{
+        AddDllDirectory, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, SetDefaultDllDirectories,
+        SetDllDirectoryW,
+    };
     use windows::core::PCWSTR;
 
     let cuda_dir = if let Some(over) = std::env::var_os("SEIRI_DATA_DIR") {
@@ -498,11 +501,30 @@ fn configure_cuda_dll_search_path() {
         return;
     }
 
-    let mut wide: Vec<u16> = cuda_dir.as_os_str().encode_wide().collect();
-    wide.push(0);
-    // SAFETY: `wide` is a NUL-terminated UTF-16 directory path kept alive for the call.
+    let to_wide = |p: &Path| -> Vec<u16> {
+        let mut w: Vec<u16> = p.as_os_str().encode_wide().collect();
+        w.push(0);
+        w
+    };
+
+    let wide_cuda = to_wide(&cuda_dir);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+
+    // SAFETY: called once on main thread before ort::init(). Keeping both AddDllDirectory
+    // (with LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) and SetDllDirectoryW/PATH guarantees every
+    // LoadLibrary / LoadLibraryEx call resolves transitive cublas/cudnn/nvrtc/nvjitlink DLLs.
     unsafe {
-        let _ = SetDllDirectoryW(PCWSTR(wide.as_ptr()));
+        if SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS).is_ok() {
+            if let Some(ref ed) = exe_dir {
+                let wide_exe = to_wide(ed);
+                let _ = AddDllDirectory(PCWSTR(wide_exe.as_ptr()));
+            }
+            let _ = AddDllDirectory(PCWSTR(wide_cuda.as_ptr()));
+        } else {
+            let _ = SetDllDirectoryW(PCWSTR(wide_cuda.as_ptr()));
+        }
     }
 
     if let Some(existing) = std::env::var_os("PATH") {

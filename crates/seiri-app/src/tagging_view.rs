@@ -18,6 +18,10 @@ use seiri_tagger::catalog::{
     ModelCatalogEntry, PreprocessKind, build_custom_hf_entry, delete_model_files,
     install_local_custom_model, is_model_installed, merged_catalog,
 };
+use seiri_tagger::cuda_runtime::{
+    CudaInstallProgress, CudaRuntimeStatus, cuda_runtime_status, install_cuda_runtime,
+    remove_cuda_runtime,
+};
 use seiri_tagger::danbooru::{DanbooruEndpoints, sync_danbooru_graph};
 use seiri_tagger::download::{DownloadProgress, download_model};
 use seiri_tagger::models_directory;
@@ -68,6 +72,10 @@ pub(crate) struct TaggerUiState {
     pub logs: Vec<String>,
     pub logs_open: bool,
     pub downloads: HashMap<String, ActiveModelDownload>,
+    pub cuda_status: CudaRuntimeStatus,
+    pub cuda_installing: bool,
+    pub cuda_progress: Option<CudaInstallProgress>,
+    pub cuda_cancel: Option<Arc<AtomicBool>>,
     pub danbooru_syncing: bool,
     pub danbooru_counts: (usize, usize),
     pub custom_repo_input: Entity<InputState>,
@@ -93,6 +101,10 @@ impl TaggerUiState {
             logs: Vec::new(),
             logs_open: false,
             downloads: HashMap::new(),
+            cuda_status: cuda_runtime_status(&seiri_app::data_directory()),
+            cuda_installing: false,
+            cuda_progress: None,
+            cuda_cancel: None,
             danbooru_syncing: false,
             danbooru_counts: (0, 0),
             custom_repo_input,
@@ -197,6 +209,111 @@ impl SeiriShell {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn start_cuda_runtime_install(&mut self, cx: &mut Context<Self>) {
+        if self.tagger_ui.cuda_installing {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.tagger_ui.cuda_installing = true;
+        self.tagger_ui.cuda_cancel = Some(Arc::clone(&cancel));
+        self.tagger_ui.cuda_progress = None;
+        self.tagger_ui
+            .push_log("Installing CUDA 13 + cuDNN 9 runtime DLLs from PyPI…");
+        cx.notify();
+
+        let (tx, rx) = mpsc::channel::<CudaInstallProgress>();
+        let data_dir = seiri_app::data_directory();
+        let cancel_bg = Arc::clone(&cancel);
+
+        let task_bg = cx.background_spawn(async move {
+            install_cuda_runtime(&data_dir, &cancel_bg, &mut |p| {
+                let _ = tx.send(p);
+            })
+            .map_err(|e| e.to_string())
+        });
+
+        cx.spawn(async move |this, cx| {
+            let mut task = Some(task_bg);
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let mut latest = None;
+                while let Ok(p) = rx.try_recv() {
+                    latest = Some(p);
+                }
+                let mut done_res: Option<Result<CudaRuntimeStatus, String>> = None;
+                if let Some(t) = task.as_mut()
+                    && futures_poll_ready(t, &mut done_res)
+                {
+                    task = None;
+                }
+                let _ = this.update(cx, |shell, cx| {
+                    if let Some(prog) = latest {
+                        shell.tagger_ui.cuda_progress = Some(prog);
+                    }
+                    if let Some(res) = done_res.take() {
+                        shell.tagger_ui.cuda_installing = false;
+                        shell.tagger_ui.cuda_cancel = None;
+                        shell.tagger_ui.cuda_progress = None;
+                        match res {
+                            Ok(status) => {
+                                shell.tagger_ui.cuda_status = status;
+                                shell.tagger_ui.last_provider_note = None;
+                                shell.tagger_ui.last_active_provider = None;
+                                shell.tagger_ui.push_log("CUDA Runtime installed cleanly.");
+                                shell.status_notice = Some(
+                                    "CUDA Runtime installed — next tagging job will use CUDA"
+                                        .to_string(),
+                                );
+                            }
+                            Err(err) => {
+                                shell.tagger_ui.cuda_status =
+                                    cuda_runtime_status(&seiri_app::data_directory());
+                                shell
+                                    .tagger_ui
+                                    .push_log(format!("CUDA Runtime install error: {err}"));
+                                shell.status_notice = Some(format!("CUDA Runtime install: {err}"));
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+                if task.is_none() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn cancel_cuda_runtime_install(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref c) = self.tagger_ui.cuda_cancel {
+            c.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn remove_cuda_runtime_files(&mut self, cx: &mut Context<Self>) {
+        if self.tagger_ui.cuda_installing || self.tagger_ui.running_job.is_some() {
+            return;
+        }
+        let data_dir = seiri_app::data_directory();
+        match remove_cuda_runtime(&data_dir) {
+            Ok(()) => {
+                self.tagger_ui.cuda_status = cuda_runtime_status(&data_dir);
+                self.tagger_ui.last_active_provider = None;
+                self.tagger_ui.last_provider_note = None;
+                self.tagger_ui.push_log("Removed CUDA Runtime DLLs.");
+                self.status_notice = Some("Removed CUDA Runtime DLLs".to_string());
+            }
+            Err(err) => {
+                self.status_notice = Some(format!("Failed removing CUDA Runtime: {err}"));
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn start_model_download(

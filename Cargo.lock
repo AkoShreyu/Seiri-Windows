@@ -4937,6 +4937,7 @@ dependencies = [
  "sha2",
  "thiserror 2.0.24",
  "ureq",
+ "zip",
 ]
 
 [[package]]

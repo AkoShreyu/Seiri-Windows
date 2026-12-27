@@ -10,6 +10,7 @@
 //! - [`queue`]: Pause/resume/cancel/priority batch queue manager and Union-Max persistence.
 
 pub mod catalog;
+pub mod cuda_runtime;
 pub mod danbooru;
 pub mod dml_sanitizer;
 pub mod download;

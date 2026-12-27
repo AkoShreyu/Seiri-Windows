@@ -8,6 +8,7 @@ use gpui::{
 };
 use seiri_core::{ExecutionProvider, QuickAction, UpdateChannel};
 use seiri_tagger::catalog::{PreprocessKind, ThresholdPreset, is_model_installed, merged_catalog};
+use seiri_tagger::cuda_runtime::CudaInstallPhase;
 use seiri_tagger::models_directory;
 use seiri_ui::input::Input;
 use seiri_ui::scrollbar::{Scrollbar, ScrollbarMode};
@@ -1055,17 +1056,176 @@ fn render_tagging_section(
         .clone()
         .map(|prov| format!("Active: {prov}"));
     let provider_hint = st.last_provider_note.clone().or_else(|| {
-        if matches!(ts.execution_provider, ExecutionProvider::Auto | ExecutionProvider::Cuda)
-            && !seiri_app::data_directory().join("cuda").is_dir()
+        if matches!(
+            ts.execution_provider,
+            ExecutionProvider::Auto | ExecutionProvider::Cuda
+        ) && !st.cuda_status.installed
         {
             Some(
-                "Auto tries CUDA → DirectML → CPU. CUDA requires CUDA 13 / cuDNN 9 runtime DLLs in PATH or %LOCALAPPDATA%\\Seiri\\cuda."
+                "Auto tries CUDA → DirectML → CPU. CUDA requires CUDA 13 & cuDNN 9 DLLs in PATH or %LOCALAPPDATA%\\Seiri\\cuda."
                     .to_string(),
             )
         } else {
             None
         }
     });
+
+    let cuda_row: AnyElement = if st.cuda_installing {
+        let (label, frac) = if let Some(ref prog) = st.cuda_progress {
+            let phase = match prog.phase {
+                CudaInstallPhase::Querying => "Resolving",
+                CudaInstallPhase::Downloading => "Downloading",
+                CudaInstallPhase::Extracting => "Extracting",
+            };
+            let bytes = format_bytes(i64::try_from(prog.bytes_received).unwrap_or(i64::MAX));
+            let text = match prog.total_bytes {
+                Some(t) if t > 0 => {
+                    let pct = ((prog.bytes_received as f64 / t as f64) * 100.0).clamp(0.0, 100.0);
+                    format!(
+                        "{phase} {} ({}/{}) • {bytes} ({pct:.0}%)",
+                        prog.package, prog.package_index, prog.package_total
+                    )
+                }
+                _ => format!(
+                    "{phase} {} ({}/{}) • {bytes}",
+                    prog.package, prog.package_index, prog.package_total
+                ),
+            };
+            let pkg_base = (prog.package_index.saturating_sub(1)) as f32;
+            let pkg_inner = match prog.phase {
+                CudaInstallPhase::Querying => 0.05,
+                CudaInstallPhase::Downloading => {
+                    prog.total_bytes.filter(|&t| t > 0).map_or(0.35, |t| {
+                        (prog.bytes_received as f32 / t as f32).clamp(0.0, 1.0)
+                    })
+                }
+                CudaInstallPhase::Extracting => 0.95,
+            };
+            let overall =
+                ((pkg_base + pkg_inner) / (prog.package_total.max(1) as f32)).clamp(0.02, 1.0);
+            (text, overall)
+        } else {
+            ("Preparing CUDA runtime install…".to_string(), 0.02)
+        };
+
+        v_flex()
+            .p(px(10.))
+            .gap(px(6.))
+            .rounded(radius::SMALL)
+            .bg(p.tile_bg)
+            .border(BORDER)
+            .border_color(p.border)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(p.text)
+                            .truncate()
+                            .child(label),
+                    )
+                    .child(action_chip(
+                        "st-cuda-cancel",
+                        "Cancel",
+                        IconName::X,
+                        false,
+                        p,
+                        cx.listener(|this, _, _, cx| this.cancel_cuda_runtime_install(cx)),
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(p.hover)
+                    .overflow_hidden()
+                    .child(div().h_full().w(gpui::relative(frac)).bg(p.accent)),
+            )
+            .into_any_element()
+    } else if st.cuda_status.installed {
+        let size_txt = format_bytes(i64::try_from(st.cuda_status.total_bytes).unwrap_or(i64::MAX));
+        h_flex()
+            .justify_between()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
+            .pt(px(2.))
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded(px(8.))
+                            .bg(gpui::hsla(0.36, 0.55, 0.45, 0.18))
+                            .border(BORDER)
+                            .border_color(gpui::hsla(0.36, 0.55, 0.55, 0.45))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(gpui::hsla(0.36, 0.65, 0.68, 1.0))
+                            .child(format!("CUDA Runtime installed • {size_txt}")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child(format!("{} DLLs", st.cuda_status.dll_count)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("st-cuda-remove")
+                    .role(Role::Button)
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(radius::SMALL)
+                    .text_xs()
+                    .text_color(if is_busy {
+                        p.text_tertiary
+                    } else {
+                        p.text_secondary
+                    })
+                    .when(!is_busy, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(p.hover).text_color(p.danger))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.remove_cuda_runtime_files(cx);
+                            }))
+                    })
+                    .child("Remove"),
+            )
+            .into_any_element()
+    } else {
+        h_flex()
+            .justify_between()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
+            .pt(px(2.))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child("Downloads NVIDIA CUDA 13 & cuDNN 9 DLLs for Nvidia GPU acceleration"),
+            )
+            .child(action_chip(
+                "st-cuda-install",
+                "Install CUDA Runtime",
+                IconName::Download,
+                false,
+                p,
+                cx.listener(|this, _, _, cx| this.start_cuda_runtime_install(cx)),
+            ))
+            .into_any_element()
+    };
 
     // 2. Everyday Tagging Options Card
     let options_card = section_card("Tagging Options", None, p)
@@ -1124,7 +1284,8 @@ fn render_tagging_section(
                 )
                 .when_some(provider_hint, |d, hint| {
                     d.child(div().text_xs().text_color(p.text_tertiary).child(hint))
-                }),
+                })
+                .child(cuda_row),
         )
         .child(div().h(px(1.)).my(px(2.)).bg(p.divider))
         .child(
