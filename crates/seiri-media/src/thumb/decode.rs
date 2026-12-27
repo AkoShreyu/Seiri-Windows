@@ -222,13 +222,14 @@ pub fn build_ffmpeg_scene_args(
 ) -> Vec<String> {
     let count = target_count.clamp(1, 16);
     let edge = edge.max(224);
+    let clean_input = seiri_core::strip_verbatim_path(input);
     vec![
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "error".to_string(),
         "-y".to_string(),
         "-i".to_string(),
-        input.to_string_lossy().into_owned(),
+        clean_input.to_string_lossy().into_owned(),
         "-vf".to_string(),
         format!(
             "select='gt(scene,0.25)',scale=w={edge}:h={edge}:force_original_aspect_ratio=decrease"
@@ -306,11 +307,12 @@ fn extract_video_keyframes_ffmpeg(
     }
 
     let mut frames = decode_sorted_pngs(&tmp_dir, "scene_")?;
+    let clean_input = seiri_core::strip_verbatim_path(path);
     let min_expected = (target_count as usize).min(4);
     if frames.len() < min_expected {
         let needed = (target_count as usize).saturating_sub(frames.len());
         if needed > 0
-            && let Some(duration) = probe_duration_ffmpeg(ffmpeg, path)
+            && let Some(duration) = probe_duration_ffmpeg(ffmpeg, &clean_input)
         {
             for i in 0..needed {
                 let frac = if needed == 1 {
@@ -330,7 +332,7 @@ fn extract_video_keyframes_ffmpeg(
                         &format!("{ts:.3}"),
                         "-i",
                     ])
-                    .arg(path)
+                    .arg(&clean_input)
                     .args([
                         "-frames:v",
                         "1",
@@ -358,9 +360,10 @@ fn extract_video_keyframes_ffmpeg(
 }
 
 fn probe_duration_ffmpeg(ffmpeg: &Path, path: &Path) -> Option<f64> {
+    let clean_input = seiri_core::strip_verbatim_path(path);
     let out = new_ffmpeg_command(ffmpeg)
         .args(["-hide_banner", "-i"])
-        .arg(path)
+        .arg(&clean_input)
         .output()
         .ok()?;
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -533,10 +536,22 @@ mod tests {
         assert!(parse_ffmpeg_duration_secs("Duration: N/A, bitrate: N/A").is_none());
 
         let args = build_ffmpeg_scene_args(
-            Path::new("C:/clips/sample.mp4"),
+            Path::new(r"\\?\C:\clips\sample.mp4"),
             Path::new("C:/tmp/scene_%04d.png"),
             12,
             448,
+        );
+        assert!(args.windows(2).any(|w| w == ["-i", r"C:\clips\sample.mp4"]));
+        let unc_args = build_ffmpeg_scene_args(
+            Path::new(r"\\?\UNC\server\share\sample.mp4"),
+            Path::new("C:/tmp/scene_%04d.png"),
+            8,
+            448,
+        );
+        assert!(
+            unc_args
+                .windows(2)
+                .any(|w| w == ["-i", r"\\server\share\sample.mp4"])
         );
         assert!(args.iter().any(|a| a.contains("select='gt(scene,0.25)'")));
         assert!(

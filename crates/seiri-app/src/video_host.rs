@@ -343,7 +343,9 @@ fn load_mfp_create() -> Option<MfpCreateFn> {
 
 fn wide_null(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
-    path.as_os_str()
+    let clean = seiri_core::strip_verbatim_path(path);
+    clean
+        .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
@@ -517,7 +519,8 @@ fn handle_cmd(cmd: VideoCmd) {
                     }
                     return;
                 };
-                let wide = wide_null(&path);
+                let clean_path = seiri_core::strip_verbatim_path(&path);
+                let wide = wide_null(&clean_path);
                 let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
                 #[expect(unsafe_code, reason = "Create MFPlay player bound to host HWND")]
                 // SAFETY: `wide` is null-terminated UTF-16 and `hwnd` is alive on this STA thread.
@@ -878,5 +881,26 @@ unsafe extern "system" fn sta_wndproc(
             // SAFETY: Standard fallback DefWindowProcW.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_null_strips_verbatim_prefixes_for_media_foundation() {
+        let decode_utf16_nul = |units: Vec<u16>| -> String {
+            assert_eq!(units.last().copied(), Some(0));
+            String::from_utf16_lossy(&units[..units.len() - 1])
+        };
+        assert_eq!(
+            decode_utf16_nul(wide_null(Path::new(r"\\?\C:\Users\Test\video.mp4"))),
+            r"C:\Users\Test\video.mp4"
+        );
+        assert_eq!(
+            decode_utf16_nul(wide_null(Path::new(r"\\?\UNC\nas\media\clip.mp4"))),
+            r"\\nas\media\clip.mp4"
+        );
     }
 }

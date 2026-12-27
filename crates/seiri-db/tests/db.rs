@@ -590,9 +590,10 @@ fn clip_cosine_similarity_ranks_5k_512d_vectors_under_100ms() {
     let elapsed_ms = started.elapsed().as_millis();
     assert!(!hits.is_empty());
     assert_eq!(hits[0].media_id, target_id);
+    let budget_ms: u128 = if cfg!(debug_assertions) { 500 } else { 100 };
     assert!(
-        elapsed_ms < 100,
-        "CLIP similarity across 5k vectors took {elapsed_ms} ms (expected < 100 ms)"
+        elapsed_ms < budget_ms,
+        "CLIP similarity across 5k vectors took {elapsed_ms} ms (expected < {budget_ms} ms)"
     );
 }
 

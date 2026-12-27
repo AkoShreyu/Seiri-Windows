@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Windows Video Playback & Shell/FFmpeg Verbatim Path Handling (`seiri-app`, `seiri-media`):** Stripped Windows `\\?\` / `\\?\UNC\` verbatim path prefixes via `seiri_core::strip_verbatim_path` before calling Media Foundation (`MFPCreateMediaPlayer`, `MFCreateSourceReaderFromURL`), Shell (`SHCreateItemFromParsingName`, `SHParseDisplayName`), WIC, and `ffmpeg -i`, resolving `Cannot open video (HRESULT(0x80070035))` errors for files under canonicalized library roots.
+
 ### Added
 - **Uncensored Video Tagging — Scene-Change Keyframes, JoyTag & NudeNet v3 (`seiri-core`, `seiri-media`, `seiri-tagger`, `seiri-tagger-worker`, `seiri-app`):**
   - Raised `video_keyframes` range to `1..=16` (default `8`) in `TaggerSettings`, `seiri-tagger`, `seiri-tagger-worker`, and **Settings → Tagging & Models**.

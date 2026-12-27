@@ -775,8 +775,9 @@ pub fn extract_video_keyframes_mf(
         attrs
     };
 
-    let wide = wide_path(path);
-    // SAFETY: `wide` is NUL-terminated UTF-16.
+    let clean = seiri_core::strip_verbatim_path(path);
+    let wide = wide_path(&clean);
+    // SAFETY: `wide` is NUL-terminated.
     let reader: IMFSourceReader =
         unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attrs) }
             .map_err(|e| MediaError::message(format!("MFCreateSourceReaderFromURL: {e}")))?;
@@ -912,7 +913,9 @@ pub fn extract_video_keyframes_mf(
 }
 
 pub(crate) fn wide_path(path: &Path) -> Vec<u16> {
-    path.as_os_str()
+    let clean = seiri_core::strip_verbatim_path(path);
+    clean
+        .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
@@ -983,6 +986,18 @@ mod tests {
         assert_eq!(
             openable_path(Path::new(r"\\?\UNC\server\share\img.png")),
             PathBuf::from(r"\\server\share\img.png")
+        );
+        let decode_wide = |units: Vec<u16>| -> String {
+            assert_eq!(units.last().copied(), Some(0));
+            String::from_utf16_lossy(&units[..units.len() - 1])
+        };
+        assert_eq!(
+            decode_wide(wide_path(Path::new(r"\\?\C:\Videos\clip.mp4"))),
+            r"C:\Videos\clip.mp4"
+        );
+        assert_eq!(
+            decode_wide(wide_path(Path::new(r"\\?\UNC\server\share\clip.mp4"))),
+            r"\\server\share\clip.mp4"
         );
         lower_thread_priority();
         let _ = std::fs::remove_dir_all(dir);
