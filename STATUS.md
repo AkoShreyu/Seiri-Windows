@@ -1,8 +1,8 @@
 # STATUS.md — Live Multi-Agent Tracker
 
-> **Last Updated:** 2026-12-27 11:46 IST (2026-12-27 06:16 UTC)  
-> **Current Version:** `0.1.0-alpha.0` (not bumped; M4 is in tree, no tag)  
-> **Current Milestone:** `M4 — Gallery Views (Grid, River, Masonry) & Search UX` (complete; next work is M5)
+> **Last Updated:** 2026-12-27 12:20 IST (2026-12-27 06:50 UTC)  
+> **Current Version:** `0.1.0-alpha.0` (not bumped; M5 is complete in tree, awaiting review before `v0.1.0-alpha.5` release cut)  
+> **Current Milestone:** `M5 — Preview Pane, Overlay-HWND Video, Lightbox & In-App Updater` (complete; next work is `v0.1.0-alpha.5` tag or `M6`)
 
 ---
 
@@ -12,7 +12,7 @@
 
 | Task ID | Agent | Branch | Started (UTC / IST) | Notes |
 | --- | --- | --- | --- | --- |
-| *None* | — | — | — | M4 complete; claim an M5 task before starting work |
+| *(none)* | — | — | — | — |
 
 ---
 
@@ -25,7 +25,7 @@
 | **M2** | Media Scanner, Watcher & Thumbnail Pipeline | Complete | 4 / 4 | `0.1.0-alpha.2` |
 | **M3** | `seiri-ui` Kit, Theme System & Fluent Shell | Complete | 5 / 5 | `0.1.0-alpha.3` |
 | **M4** | Gallery Views (Grid, River, Masonry) & Search UX | Complete | 5 / 5 | `0.1.0-alpha.4` |
-| **M5** | Preview Pane, Overlay-HWND Video, Lightbox & In-App Updater | Not Started | 0 / 7 | `0.1.0-alpha.5` (**first testable release**) |
+| **M5** | Preview Pane, Overlay-HWND Video, Lightbox & In-App Updater | Complete | 7 / 7 | `0.1.0-alpha.5` (**first testable release**) |
 | **M6** | Local AI Tagging Worker (ONNX + DirectML) & Tag UI | Not Started | 0 / 5 | `0.2.0-beta.0` |
 | **M7** | `seiri-bridge` Android Companion Protocol Parity | Not Started | 0 / 3 | `0.2.0-beta.1` |
 | **M8** | Packaging, Legacy Migration, Polish & v1.0 Release | Not Started | 0 / 4 | `1.0.0` |
@@ -59,6 +59,13 @@
 | `M4-T03` | Implement virtualized Grid & Masonry views sharing `TabState` selection, click/Ctrl/Shift/marquee/arrow navigation, scroll-anchor preservation across layouts, and batch action bar | Antigravity | `c5a8771` | 2026-12-27 | `cargo clippy -p seiri-app --all-targets -- -D warnings` clean; `cargo test -p seiri-app` (spatial nav, marquee hit, range & 25k tests passed) |
 | `M4-T04` | Add Danbooru prefix/alias search autocomplete (`suggest_tags_rich`), inline `MediaQuery` validation (`query_ux`), recent searches, and CLIP "Find Similar" filter chip (`first_embedding_for_media` + `similar`) | Antigravity | `9aa0438` | 2026-12-27 | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (258 passed: 19 `seiri-app`, 65 `seiri-core`, 11 `seiri-db`, 27 unit + 5 pipeline `seiri-media`, 131 `seiri-ui`) |
 | `M4-T05` | Implement virtualized Tags Explorer (`tags_view`, `browse_tags`) grouped with category pills, alias/implication badges, counts, and one-click `-` / `<tag>` / `+` search actions | Antigravity | `9aa0438` | 2026-12-27 | `cargo test --workspace` (258 passed) + live River (`15` thumbs) & Masonry visual verification on Windows (`RTX 3070` / `d3d11`) |
+| `M5-T01` | Upgrade right Preview Pane to dockable/resizable inspector (`preview_width_px`, EXIF summary, high-res preview decode, grouped Danbooru tags with source & confidence) | Antigravity | `d39775b` | 2026-12-27 | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (261 passed) |
+| `M5-T02` | Inline manual tag & rating editor (`source = 'manual'`, Danbooru autocomplete, batch add/remove tags & rating, live `.txt` sidecar sync) | Antigravity | `d39775b` | 2026-12-27 | `cargo test --workspace` (`manual_tag_add_remove_batch_rating_survive_model_retag` + workspace 261 passed) |
+| `M5-T03` | Owned borderless popup HWND video host (`seiri-video-sta` + MFPlay) synced to GPUI rect with play/pause, scrub, volume/mute, loop, and menu/modal/minimize occlusion hiding (`RSK-002`) | Antigravity | `d39775b` | 2026-12-27 | `cargo clippy --workspace --all-targets -- -D warnings` & `cargo test --workspace` (261 passed) |
+| `M5-T04` | DirectLook-style Lightbox (`Space`/`Enter`/double-click open, `Esc` close, zoom/pan, fit vs 1:1, prev/next nav, animated GIF/WebP, video overlay, collapsible drawer) | Antigravity | `d39775b` | 2026-12-27 | `cargo test --workspace` (`zoom` unit tests + workspace 261 passed) |
+| `M5-T05` | Extend `.github/workflows/release.yml` to verify `seiri.exe` + `seiri-update-helper.exe`, build `Seiri-Windows-v<ver>-x86_64-portable.zip`, generate & verify `SHA256SUMS.txt`, mark prerelease on `-` | Antigravity | `1f97813` | 2026-12-27 | Workflow YAML validated; zip + `SHA256SUMS.txt` format covered by `seiri-updater` tests |
+| `M5-T06` | Pure-Rust `crates/seiri-updater`: GitHub Releases list API + `User-Agent`, SemVer vs `CARGO_PKG_VERSION`, Pre-release/Stable channel filtering, SHA-256 verification (delete on mismatch), safe zip staging, `UpdateBackend` trait | Antigravity | `1f97813` | 2026-12-27 | `cargo clippy -p seiri-updater --all-targets -- -D warnings` clean; `cargo test -p seiri-updater` (5 passed including local HTTP `TcpListener` tests) |
+| `M5-T07` | `crates/seiri-update-helper` (`seiri-update-helper.exe`: PID wait, writability check, `*.old` backup + rollback swap, relaunch, `%LOCALAPPDATA%\Seiri\logs`), Settings -> Updates UI, non-blocking shell banner, WAL/watcher/video-host shutdown handoff & Windows E2E test | Antigravity | `8ef6d9d` | 2026-12-27 | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (270 passed incl. 2 `seiri-update-helper` E2E tests), live `seiri.exe` window launch (`HWND=854364`) |
 
 ---
 
@@ -66,8 +73,8 @@
 
 Tasks whose dependencies are satisfied and can be claimed immediately:
 
-1. **`M5-T01`–`M5-T04` (Preview Pane, Inline Tagging, Overlay-HWND Video & Lightbox):** Upgrade right Inspector to high-res Preview Pane (`M5-T01`), inline manual tag & rating editor (`M5-T02`), owned popup HWND video playback (`M5-T03`, never WebView2), and DirectLook-style Lightbox (`M5-T04`).
-2. **`M5-T05`–`M5-T07` (Portable Release Artifacts + In-App Auto-Updater):** Release zip + `SHA256SUMS.txt` workflow (`M5-T05`), `crates/seiri-updater` (`M5-T06`), and `crates/seiri-update-helper` + Updates UI + Windows E2E test (`M5-T07`). All updater blockers must pass **before** bumping/tagging `v0.1.0-alpha.5` (ADR-007).
+1. **Pre-release gate (`v0.1.0-alpha.5`):** Review M5 on `main`, then bump version to `0.1.0-alpha.5` (`./scripts/bump-version.sh 0.1.0-alpha.5`) and tag `v0.1.0-alpha.5` to exercise `.github/workflows/release.yml` and test the portable zip + in-app updater live (`M5-T05`–`M5-T07`).
+2. **`M6-T01`–`M6-T05` (Local AI Tagging Worker & Tag UI):** `crates/seiri-tagger-worker` ONNX Runtime + DirectML isolated subprocess with `Reshape` `allowzero` sanitization (`M6-T01`), WD EVA02-Large v3 / WD SwinV2 v3 / PixAI / CLIP ViT-B/32 registry & download (`M6-T02`), Union-Max tagger preserving `source = 'manual'` + embeddings storage (`M6-T03`), Tagging Queue UI (`M6-T04`), and batch AI auto-tagger controls (`M6-T05`).
 
 ### Handoff Notes for Next Agent
 - Both reference repositories are available locally on this Windows machine:

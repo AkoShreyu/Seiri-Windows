@@ -7,6 +7,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- Dockable, resizable right Preview Pane (`[gallery].preview_width_px`, EXIF metadata collapsible drawer, high-res preview decode, grouped color-coded Danbooru tags showing `manual`/`sidecar`/`model` source and confidence).
+- Inline manual tag & rating editor with live Danbooru prefix autocomplete, multi-selection batch tag add/remove, rating editing, immediate `.txt` sidecar sync, and guaranteed `source = 'manual'` preservation across AI retagging.
+- Owned borderless popup HWND video host (`seiri-video-sta` + Media Foundation `MFPlay`) synced tightly to GPUI rects with play/pause, scrub bar, volume, mute, loop, and immediate hiding when menus, modals, or Lightbox overlays open.
+- DirectLook-style in-app Lightbox (`Space`/`Enter`/double-click open, `Esc` close, smooth cursor-anchored zoom/pan, fit-to-screen vs 1:1 toggle, next/prev navigation, animated GIF/WebP playback, video overlay, and collapsible inspector drawer).
+- Portable release packaging in `.github/workflows/release.yml` bundling `seiri.exe` + `seiri-update-helper.exe` into `Seiri-Windows-v<ver>-x86_64-portable.zip` and generating/verifying `SHA256SUMS.txt`.
+- Cross-platform `seiri-updater` crate querying GitHub Releases list endpoint with `User-Agent`, SemVer comparison against `CARGO_PKG_VERSION`, Pre-release vs Stable channel filtering, SHA-256 verification (aborting & deleting mismatched downloads), and zip-slip-safe staging.
+- Out-of-process `seiri-update-helper.exe` (PID wait, read-only install detection, `*.old` backup swap with rollback, `%LOCALAPPDATA%\Seiri\logs\seiri-updater.log` logging, relaunch), wired to Settings → Updates, a non-blocking shell banner, and graceful WAL/watcher/video-host shutdown.
 - Bounded in-memory GPU `ImageCache` (`BoundedImageLru` calling `cx.drop_image` on every eviction, respecting `[cache].memory_limit_mb` / `disk_limit_mb`) wired to `ThumbPool` with viewport prioritization and generation cancellation.
 - Virtualized River, Grid, and Masonry gallery views over 4 px `uniform_list` slices with collapsible group headers, zero-reflow stored SQLite dimensions, video duration & favorite overlays, shared click/Ctrl/Shift/marquee/arrow selection preserving scroll anchor across layouts, and a batch action bar.
 - Search bar Danbooru tag autocomplete with category-colored chips and `tag_aliases` hints (`suggest_tags_rich`), inline `MediaQuery` validation, recent searches, removable CLIP "Find Similar" filter chip, and a virtualized Tags Explorer (`browse_tags`) with category filters and one-click include/exclude actions.
@@ -22,6 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - SQLite v6 library database with distinct `manual` / `sidecar` / `model` tag sources, alias and implication tables, a non-destructive Legacy v5 migration (backup `library.db.v5.bak`), and a `MediaQuery` SQL compiler with tag autocomplete and CLIP cosine search.
 
 ### Fixed
+- `seiri-media`: eliminated an $O(N^2)$ hash lookup and repeated `SELECT root_path` / `exists()` calls inside `scan_roots` when many scanned files share identical BLAKE3 hashes (such as duplicate images or synthetic benchmarks).
 - `seiri-db`: use `BEGIN IMMEDIATE` transactions and retry cold-start WAL contention in `LibraryDb::open`, preventing immediate `SQLITE_BUSY` (`database is locked`) errors when concurrent startup queries, scans, and thumbnail persistence overlap.
 - Windows thumbnail workers bound Shell `IShellItemImageFactory::GetImage` to 3 seconds on a dedicated STA thread. A video the shell does not decode stores the sized poster instead of holding a worker. Two calls that do not return cause later shell requests to be skipped until those calls finish. Video files no longer go through WIC.
 - Thumbnail workers create the disk-cache directory before they start, and a concurrent `create_dir_all` on Windows is retried. That race returned "Access is denied" (os error 5) for one of the first thumbnails. In-progress `.tmp` cache files are no longer deleted by a trim running on another worker.
