@@ -66,6 +66,112 @@ pub fn database_path() -> PathBuf {
     data_directory().join("library.db")
 }
 
+#[must_use]
+pub fn updates_directory() -> PathBuf {
+    data_directory().join("updates")
+}
+
+/// Probe whether `dir` permits writing files (detecing read-only installs such as Program Files).
+#[must_use]
+pub fn is_install_dir_writable(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe = dir.join(format!(".seiri-write-probe-{}-{nanos}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(mut f) => {
+            let ok = f.write_all(b"ok").is_ok();
+            drop(f);
+            let _ = std::fs::remove_file(&probe);
+            ok
+        }
+        Err(_) => false,
+    }
+}
+
+/// Remove any stale `*.old` update backup files left beside the executable.
+pub fn sweep_stale_update_backups() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".old"))
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Checkpoint and truncate SQLite WAL cleanly prior to updater handoff.
+pub fn flush_sqlite_wal(db_path: &Path) {
+    if let Ok(db) = seiri_db::LibraryDb::open(db_path) {
+        let _ = db
+            .connection()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+}
+
+/// Format update download progress concisely for Settings and banner UI.
+#[must_use]
+pub fn format_download_progress(progress: seiri_updater::DownloadProgress) -> String {
+    let dl = state::format_bytes(i64::try_from(progress.downloaded_bytes).unwrap_or(i64::MAX));
+    match progress.total_bytes {
+        Some(total) if total > 0 => {
+            let pct = ((progress.downloaded_bytes as f64 / total as f64) * 100.0)
+                .clamp(0.0, 100.0)
+                .round() as u32;
+            format!(
+                "{dl} / {} ({pct}%)",
+                state::format_bytes(i64::try_from(total).unwrap_or(i64::MAX))
+            )
+        }
+        _ => dl,
+    }
+}
+
+/// Open an external `https://` or `http://` URL in the user's default browser.
+///
+/// # Errors
+///
+/// Returns an error for non-HTTP URLs or OS launch failures.
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("unsupported URL scheme".to_string());
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()
+            .map_err(|err| format!("failed to open URL: {err}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Ok(())
+    }
+}
+
 /// Load `settings.toml` from [`data_directory`], falling back to defaults when missing
 /// or unreadable (logging a warning on parse/read errors).
 #[must_use]
@@ -231,7 +337,8 @@ fn panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-fn utc_now() -> String {
+#[must_use]
+pub fn utc_now() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())

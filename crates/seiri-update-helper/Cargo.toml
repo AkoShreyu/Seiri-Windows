@@ -1,0 +1,32 @@
+[package]
+name = "seiri-update-helper"
+description = "Tiny out-of-process Windows update swap helper for Seiri (no GPUI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "seiri_update_helper"
+path = "src/lib.rs"
+
+[[bin]]
+name = "seiri-update-helper"
+path = "src/main.rs"
+
+[dependencies]
+# Pure std on non-Windows; tiny Win32 process wait handle on Windows.
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[dev-dependencies]
+seiri-core = { path = "../seiri-core" }
+seiri-updater = { path = "../seiri-updater" }
+hex = "0.4"
+sha2 = "0.11"
+zip = { version = "2", default-features = false, features = ["deflate"] }

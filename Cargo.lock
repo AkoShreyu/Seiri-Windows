@@ -4263,6 +4263,7 @@ dependencies = [
  "seiri-db",
  "seiri-media",
  "seiri-ui",
+ "seiri-updater",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -4317,6 +4318,18 @@ dependencies = [
  "unicode-bidi",
  "unicode-segmentation",
  "windows",
+]
+
+[[package]]
+name = "seiri-update-helper"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "hex",
+ "seiri-core",
+ "seiri-updater",
+ "sha2",
+ "windows",
+ "zip",
 ]
 
 [[package]]

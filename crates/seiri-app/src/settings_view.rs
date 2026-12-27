@@ -396,7 +396,7 @@ pub fn render_settings(
     let check_startup = shell.settings.updates.check_on_startup;
     let about_card = section_card(
         "About & Updates",
-        "Version is sourced from root Cargo.toml; in-app updater helper ships in M5-T06/M5-T07 before v0.1.0-alpha.5.",
+        "Version is sourced from root Cargo.toml; checks GitHub Releases, verifies SHA-256, and swaps via seiri-update-helper.",
         p,
     )
     .child(
@@ -456,7 +456,8 @@ pub fn render_settings(
                     cx.notify();
                 }),
             )),
-    );
+    )
+    .child(crate::updater_ui::render_updates_controls(shell, p, cx));
     content = content.child(about_card);
 
     div()

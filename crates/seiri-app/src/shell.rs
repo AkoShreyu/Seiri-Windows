@@ -27,6 +27,7 @@ use crate::menu::{MenuItem, OpenMenu, render_menu_overlay};
 use crate::preview_pane;
 use crate::settings_view;
 use crate::tags_view;
+use crate::updater_ui::{self, AppUpdateState};
 use crate::video_host;
 use seiri_app::gallery_layout::{
     GAP_PX, GalleryLayout, GallerySlice, PlacedTile, UNIT_PX, format_duration,
@@ -184,6 +185,7 @@ pub struct SeiriShell {
     pub(crate) preview_tag_category: TagCategory,
     pub(crate) preview_tag_suggestions: Vec<TagSuggestion>,
     pub(crate) lightbox: Option<LightboxState>,
+    pub(crate) update_state: AppUpdateState,
     video_poll_active: bool,
 
     search_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -379,6 +381,7 @@ impl SeiriShell {
             preview_tag_category: TagCategory::General,
             preview_tag_suggestions: Vec::new(),
             lightbox: None,
+            update_state: AppUpdateState::default(),
             video_poll_active: false,
             search_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             slider_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
@@ -396,6 +399,9 @@ impl SeiriShell {
         shell.start_watcher_poll(cx);
         if !shell.settings.library.roots.is_empty() {
             shell.trigger_rescan(None, cx);
+        }
+        if shell.settings.updates.check_on_startup {
+            shell.check_for_updates(false, cx);
         }
         shell
     }
@@ -3704,6 +3710,10 @@ impl Render for SeiriShell {
                 }),
             )
             .child(self.render_titlebar(&p, cx))
+            .when_some(
+                updater_ui::render_update_banner(self, &p, cx),
+                |d, banner| d.child(banner),
+            )
             .child(
                 h_flex()
                     .flex_1()

@@ -89,6 +89,11 @@ impl WatcherPool {
     pub fn active_count(&self) -> usize {
         self.watchers.len()
     }
+
+    /// Stop all active directory watchers prior to update handoff.
+    pub fn clear(&mut self) {
+        self.watchers.clear();
+    }
 }
 
 /// Run `scan_roots` on the configured roots (reconciling missing/removed roots).

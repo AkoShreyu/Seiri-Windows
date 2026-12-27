@@ -22,12 +22,15 @@ mod tags_view;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]
+mod updater_ui;
+#[cfg(windows)]
 mod video_host;
 #[cfg(windows)]
 mod win_dialogs;
 
 fn main() {
     let guard = seiri_app::init_logging();
+    seiri_app::sweep_stale_update_backups();
     let code = dispatch();
     tracing::info!("clean shutdown");
     drop(guard);
