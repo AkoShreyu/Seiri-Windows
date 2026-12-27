@@ -4254,7 +4254,7 @@ checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
 
 [[package]]
 name = "seiri-app"
-version = "0.1.0-alpha.0"
+version = "0.1.0-alpha.5"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -4272,7 +4272,7 @@ dependencies = [
 
 [[package]]
 name = "seiri-core"
-version = "0.1.0-alpha.0"
+version = "0.1.0-alpha.5"
 dependencies = [
  "serde",
  "toml 0.8.23",
@@ -4280,7 +4280,7 @@ dependencies = [
 
 [[package]]
 name = "seiri-db"
-version = "0.1.0-alpha.0"
+version = "0.1.0-alpha.5"
 dependencies = [
  "rusqlite",
  "seiri-core",
@@ -4289,7 +4289,7 @@ dependencies = [
 
 [[package]]
 name = "seiri-media"
-version = "0.1.0-alpha.0"
+version = "0.1.0-alpha.5"
 dependencies = [
  "blake3",
  "image",
@@ -4306,7 +4306,7 @@ dependencies = [
 
 [[package]]
 name = "seiri-ui"
-version = "0.1.0-alpha.0"
+version = "0.1.0-alpha.5"
 dependencies = [
  "data-url",
  "gpui",
@@ -4322,7 +4322,7 @@ dependencies = [
 
 [[package]]
 name = "seiri-update-helper"
-version = "0.1.0-alpha.0"
+version = "0.1.0-alpha.5"
 dependencies = [
  "hex",
  "seiri-core",
@@ -4334,7 +4334,7 @@ dependencies = [
 
 [[package]]
 name = "seiri-updater"
-version = "0.1.0-alpha.0"
+version = "0.1.0-alpha.5"
 dependencies = [
  "hex",
  "seiri-core",

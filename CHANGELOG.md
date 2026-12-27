@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0-alpha.5] - 2026-12-27
+
 ### Added
 - Dockable, resizable right Preview Pane (`[gallery].preview_width_px`, EXIF metadata collapsible drawer, high-res preview decode, grouped color-coded Danbooru tags showing `manual`/`sidecar`/`model` source and confidence).
 - Inline manual tag & rating editor with live Danbooru prefix autocomplete, multi-selection batch tag add/remove, rating editing, immediate `.txt` sidecar sync, and guaranteed `source = 'manual'` preservation across AI retagging.

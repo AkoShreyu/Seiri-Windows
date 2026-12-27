@@ -1,8 +1,8 @@
 # STATUS.md — Live Multi-Agent Tracker
 
-> **Last Updated:** 2026-12-27 12:20 IST (2026-12-27 06:50 UTC)  
-> **Current Version:** `0.1.0-alpha.0` (not bumped; M5 is complete in tree, awaiting review before `v0.1.0-alpha.5` release cut)  
-> **Current Milestone:** `M5 — Preview Pane, Overlay-HWND Video, Lightbox & In-App Updater` (complete; next work is `v0.1.0-alpha.5` tag or `M6`)
+> **Last Updated:** 2026-12-27 12:26 IST (2026-12-27 06:56 UTC)  
+> **Current Version:** `0.1.0-alpha.5` (first testable Windows pre-release tagged `v0.1.0-alpha.5`)  
+> **Current Milestone:** `M6 — Local AI Tagging Worker (ONNX + DirectML) & Tag UI` (M0–M5 complete; `v0.1.0-alpha.5` released)
 
 ---
 
