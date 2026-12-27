@@ -4917,6 +4917,8 @@ dependencies = [
  "thiserror 2.0.24",
  "walkdir",
  "windows",
+ "windows-collections",
+ "windows-core",
 ]
 
 [[package]]

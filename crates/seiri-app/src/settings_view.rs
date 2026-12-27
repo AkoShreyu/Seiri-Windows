@@ -101,7 +101,7 @@ pub fn render_settings(
                                     .text_sm()
                                     .text_color(p.text)
                                     .truncate()
-                                    .child(root.clone()),
+                                    .child(seiri_core::strip_verbatim_str(root)),
                             )
                             .child(
                                 div()
@@ -458,7 +458,10 @@ pub fn render_settings(
         div()
             .text_xs()
             .text_color(p.text_tertiary)
-            .child(format!("Data folder: {}", seiri_app::data_directory().display())),
+            .child(format!(
+                "Data folder: {}",
+                seiri_core::display_path(&seiri_app::data_directory())
+            )),
     )
     .child(
         h_flex()

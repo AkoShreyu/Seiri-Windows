@@ -44,7 +44,10 @@ use seiri_app::library::{
 use seiri_app::query_ux::{
     QueryValidation, apply_suggestion, extract_active_token, record_recent_search, validate_query,
 };
-use seiri_app::state::{GroupMode, NavSection, RatingFilter, SortDir, SortKey, TabState};
+use seiri_app::state::{
+    FileTypeFilter, GroupMode, NavSection, QuickFilters, RatingFilter, SortDir, SortKey, TabState,
+    TaggedFilter, format_count,
+};
 use seiri_app::thumb_cache::rgba_to_bgra;
 
 pub(crate) fn category_color(category: TagCategory, p: &Palette) -> gpui::Hsla {
@@ -122,6 +125,44 @@ pub fn register_keybindings(cx: &mut App) {
     lightbox::register_keybindings(cx);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolbarPopover {
+    Sort,
+    Filter,
+}
+
+#[expect(
+    unsafe_code,
+    reason = "DwmSetWindowAttribute requires a Win32 HWND pointer"
+)]
+pub(crate) fn sync_dwm_frame(window: &Window, dark: bool) {
+    let Some(hwnd) = video_host::owner_hwnd(window) else {
+        return;
+    };
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT,
+        DwmSetWindowAttribute,
+    };
+    let h = HWND(hwnd as *mut _);
+    let dark_val: i32 = i32::from(dark);
+    let corner = DWMWCP_DEFAULT;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark_val).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner).cast(),
+            std::mem::size_of_val(&corner) as u32,
+        );
+    }
+}
+
 pub(crate) struct ConfirmPermanentDelete {
     pub items: Vec<(i64, PathBuf)>,
 }
@@ -181,8 +222,10 @@ pub struct SeiriShell {
     pub(crate) preview_scroll: ScrollHandle,
 
     pub(crate) open_menu: Option<OpenMenu>,
+    pub(crate) open_popover: Option<ToolbarPopover>,
     pub(crate) confirm_delete: Option<ConfirmPermanentDelete>,
     pub(crate) shortcuts_open: bool,
+    applied_frame_dark: Option<(bool, gpui::WindowAppearance)>,
     pub(crate) preview_sidecar: Option<(i64, PathBuf, Vec<SidecarTag>)>,
     pub(crate) preview_inspector: Option<(i64, InspectorData)>,
     pub(crate) preview_image: Option<(i64, Arc<RenderImage>)>,
@@ -202,8 +245,7 @@ pub struct SeiriShell {
     slider_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     slider_dragging: bool,
     sort_btn_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
-    group_btn_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
-    rating_btn_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    filter_btn_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     viewport: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
 
     focus: FocusHandle,
@@ -337,6 +379,9 @@ impl SeiriShell {
 
         let bridge_ui = BridgeUiState::new(&settings, window, cx);
 
+        let initial_dark = cx.global::<Palette>().dark;
+        sync_dwm_frame(window, initial_dark);
+
         let mut shell = Self {
             db_path,
             settings,
@@ -383,8 +428,10 @@ impl SeiriShell {
             settings_scroll: ScrollHandle::new(),
             preview_scroll: ScrollHandle::new(),
             open_menu: None,
+            open_popover: None,
             confirm_delete: None,
             shortcuts_open: false,
+            applied_frame_dark: Some((initial_dark, window.appearance())),
             preview_sidecar: None,
             preview_inspector: None,
             preview_image: None,
@@ -403,8 +450,7 @@ impl SeiriShell {
             slider_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             slider_dragging: false,
             sort_btn_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
-            group_btn_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
-            rating_btn_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            filter_btn_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             viewport: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             focus: cx.focus_handle(),
             gallery_focus: cx.focus_handle(),
@@ -512,7 +558,6 @@ impl SeiriShell {
             return;
         }
         self.scanning = true;
-        self.status_notice = Some("Scanning library folders…".to_string());
         cx.notify();
 
         let db_path = self.db_path.clone();
@@ -522,16 +567,8 @@ impl SeiriShell {
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 shell.scanning = false;
-                match result {
-                    Ok(report) => {
-                        shell.status_notice = Some(format!(
-                            "Scan complete: {} seen, {} added, {} updated, {} missing",
-                            report.seen, report.added, report.updated, report.missing
-                        ));
-                    }
-                    Err(err) => {
-                        shell.status_notice = Some(format!("Scan failed: {err}"));
-                    }
+                if let Err(err) = result {
+                    shell.status_notice = Some(format!("Scan failed: {err}"));
                 }
                 shell.tag_directory.clear();
                 shell.reload_active_tab(cx);
@@ -550,14 +587,10 @@ impl SeiriShell {
             };
             let _ = this.update(cx, |shell, cx| {
                 let canonical = path.canonicalize().unwrap_or(path);
-                let text = canonical.display().to_string();
-                if !shell
-                    .settings
-                    .library
-                    .roots
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(&text))
-                {
+                let text = seiri_core::display_path(&canonical);
+                if !shell.settings.library.roots.iter().any(|existing| {
+                    seiri_core::strip_verbatim_str(existing).eq_ignore_ascii_case(&text)
+                }) {
                     shell.settings.library.roots.push(text.clone());
                     shell.persist_settings();
                     shell.trigger_rescan(Some(text), cx);
@@ -646,7 +679,7 @@ impl SeiriShell {
         self.apply_appearance(window, cx);
     }
 
-    pub(crate) fn apply_appearance(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn apply_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let backdrop = BackdropMode::parse(&self.settings.appearance.backdrop);
         window.set_background_appearance(backdrop.window_background());
         let custom_dir = themes::default_themes_dir();
@@ -656,6 +689,9 @@ impl SeiriShell {
             custom_dir.as_deref(),
             cx,
         );
+        let dark = cx.global::<Palette>().dark;
+        sync_dwm_frame(window, dark);
+        self.applied_frame_dark = Some((dark, window.appearance()));
         cx.notify();
     }
 
@@ -666,6 +702,7 @@ impl SeiriShell {
         cx: &mut Context<Self>,
     ) {
         self.open_menu = None;
+        self.open_popover = None;
         self.search_popup_open = false;
         let idx = self.active_tab;
         self.tabs[idx].section = section.clone();
@@ -1131,8 +1168,10 @@ impl SeiriShell {
     }
 
     fn sync_video_overlay(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let occluded =
-            self.open_menu.is_some() || self.confirm_delete.is_some() || self.shortcuts_open;
+        let occluded = self.open_menu.is_some()
+            || self.open_popover.is_some()
+            || self.confirm_delete.is_some()
+            || self.shortcuts_open;
         let owner = video_host::owner_hwnd(window).unwrap_or(0);
         if occluded || owner == 0 {
             video_host::hide_immediate();
@@ -1761,8 +1800,9 @@ impl SeiriShell {
             let _ = this.update(cx, |shell, cx| {
                 match res {
                     Ok((sidecar, tags)) => {
+                        let shown = seiri_core::display_path(&sidecar);
                         shell.status_notice = Some(if tags.is_empty() {
-                            format!("No sidecar tags in {}", sidecar.display())
+                            format!("No sidecar tags in {shown}")
                         } else {
                             let names: Vec<&str> =
                                 tags.iter().map(|t| t.name.as_str()).take(6).collect();
@@ -1788,7 +1828,7 @@ impl SeiriShell {
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 shell.status_notice = Some(match res {
-                    Ok(sidecar) => format!("Wrote sidecar {}", sidecar.display()),
+                    Ok(sidecar) => format!("Wrote sidecar {}", seiri_core::display_path(&sidecar)),
                     Err(err) => format!("Write sidecar failed: {err}"),
                 });
                 shell.refresh_preview_sidecar(cx);
@@ -1838,104 +1878,547 @@ impl SeiriShell {
         .detach();
     }
 
-    fn open_sort_menu(&mut self, cx: &mut Context<Self>) {
-        let bounds = self.sort_btn_bounds.get();
-        let pos = Point::new(bounds.left(), bounds.bottom() + px(4.));
-        let current_key = self.current_tab().sort_key;
-        let current_dir = self.current_tab().sort_dir;
-        let entity = cx.entity().downgrade();
-
-        let mut items: Vec<MenuItem> = SortKey::ALL
-            .iter()
-            .map(|&key| {
-                let e = entity.clone();
-                MenuItem::action(key.label(), None, move |_, cx| {
-                    let _ = e.update(cx, |shell, cx| {
-                        let tab = shell.current_tab_mut();
-                        if key == SortKey::Random {
-                            tab.random_seed = tab
-                                .random_seed
-                                .wrapping_mul(6_364_136_223_846_793_005)
-                                .wrapping_add(1);
-                        }
-                        tab.sort_key = key;
-                        shell.settings.gallery.sort_key = key;
-                        shell.persist_settings();
-                        shell.reload_active_tab(cx);
-                    });
-                })
-                .checked(key == current_key)
-            })
-            .collect();
-        items.push(MenuItem::Separator);
-        for dir in [SortDir::Desc, SortDir::Asc] {
-            let e = entity.clone();
-            items.push(
-                MenuItem::action(dir.label(), None, move |_, cx| {
-                    let _ = e.update(cx, |shell, cx| {
-                        shell.current_tab_mut().sort_dir = dir;
-                        shell.settings.gallery.sort_dir = dir;
-                        shell.persist_settings();
-                        shell.reload_active_tab(cx);
-                    });
-                })
-                .checked(dir == current_dir),
-            );
-        }
-        self.open_menu = Some(OpenMenu::new(pos, items).with_width(px(190.)));
+    fn toggle_toolbar_popover(&mut self, which: ToolbarPopover, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.search_popup_open = false;
+        self.open_popover = if self.open_popover == Some(which) {
+            None
+        } else {
+            Some(which)
+        };
         cx.notify();
     }
 
-    fn open_group_menu(&mut self, cx: &mut Context<Self>) {
-        let bounds = self.group_btn_bounds.get();
-        let pos = Point::new(bounds.left(), bounds.bottom() + px(4.));
-        let current = self.current_tab().group_by;
-        let entity = cx.entity().downgrade();
-        let items = GroupMode::ALL
-            .iter()
-            .map(|&mode| {
-                let e = entity.clone();
-                MenuItem::action(mode.label(), None, move |_, cx| {
-                    let _ = e.update(cx, |shell, cx| {
-                        shell.current_tab_mut().group_by = mode;
-                        shell.settings.gallery.group_by = mode;
-                        shell.collapsed_groups.clear();
-                        shell.persist_settings();
-                        shell.reload_active_tab(cx);
-                    });
-                })
-                .checked(mode == current)
-            })
-            .collect();
-        self.open_menu = Some(OpenMenu::new(pos, items).with_width(px(170.)));
-        cx.notify();
-    }
+    fn render_toolbar_popover(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let which = self.open_popover?;
+        let vp = self.viewport.get();
+        let vp_w = f32::from(vp.size.width).max(360.0);
+        let vp_h = f32::from(vp.size.height).max(320.0);
+        let (btn_bounds, card_w, est_h) = match which {
+            ToolbarPopover::Sort => (self.sort_btn_bounds.get(), 308.0_f32, 340.0_f32),
+            ToolbarPopover::Filter => (self.filter_btn_bounds.get(), 348.0_f32, 390.0_f32),
+        };
+        let anchor_right = f32::from(btn_bounds.right());
+        let left = (anchor_right - card_w).clamp(10.0, (vp_w - card_w - 10.0).max(10.0));
+        let top =
+            (f32::from(btn_bounds.bottom()) + 6.0).clamp(10.0, (vp_h - est_h - 10.0).max(10.0));
 
-    fn open_rating_menu(&mut self, cx: &mut Context<Self>) {
-        let bounds = self.rating_btn_bounds.get();
-        let pos = Point::new(bounds.left(), bounds.bottom() + px(4.));
-        let current = self.current_tab().filters.rating;
-        let entity = cx.entity().downgrade();
-        let items = RatingFilter::ALL
-            .iter()
-            .map(|&rating| {
-                let e = entity.clone();
-                let label = if rating == RatingFilter::All {
-                    "All ratings"
-                } else {
-                    rating.label()
+        let tab = self.current_tab();
+        let card: gpui::Div = match which {
+            ToolbarPopover::Sort => {
+                let cur_key = tab.sort_key;
+                let cur_dir = tab.sort_dir;
+                let cur_group = tab.group_by;
+
+                let mut sort_grid = h_flex().flex_wrap().gap(px(4.));
+                for (ix, &key) in SortKey::ALL.iter().enumerate() {
+                    let active = key == cur_key;
+                    sort_grid = sort_grid.child(
+                        h_flex()
+                            .id(("pop-sort-key", ix))
+                            .w(px(136.))
+                            .h(px(28.))
+                            .px(px(8.))
+                            .gap(px(6.))
+                            .items_center()
+                            .rounded(radius::SMALL)
+                            .border(BORDER)
+                            .border_color(if active {
+                                p.selection_border
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .bg(if active { p.selection } else { p.hover })
+                            .text_xs()
+                            .text_color(if active { p.accent } else { p.text })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(if active { p.selection } else { p.pressed }))
+                            .child(
+                                div()
+                                    .w(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(active, |d| {
+                                        d.child(
+                                            Icon::new(IconName::Check)
+                                                .size(icon::XS)
+                                                .text_color(p.accent),
+                                        )
+                                    }),
+                            )
+                            .child(div().truncate().child(key.label()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let tab = this.current_tab_mut();
+                                if key == SortKey::Random {
+                                    tab.random_seed = tab
+                                        .random_seed
+                                        .wrapping_mul(6_364_136_223_846_793_005)
+                                        .wrapping_add(1);
+                                }
+                                tab.sort_key = key;
+                                this.settings.gallery.sort_key = key;
+                                this.persist_settings();
+                                this.reload_active_tab(cx);
+                            })),
+                    );
+                }
+
+                let dir_seg = h_flex()
+                    .p(px(2.))
+                    .gap(px(2.))
+                    .rounded(radius::SMALL)
+                    .bg(p.hover)
+                    .children([SortDir::Desc, SortDir::Asc].into_iter().enumerate().map(
+                        |(ix, dir)| {
+                            let active = dir == cur_dir;
+                            h_flex()
+                                .id(("pop-sort-dir", ix))
+                                .h(px(22.))
+                                .px(px(8.))
+                                .gap(px(3.))
+                                .items_center()
+                                .rounded(px(4.))
+                                .when(active, |d| d.bg(p.accent).text_color(p.accent_text))
+                                .when(!active, |d| {
+                                    d.text_color(p.text_secondary)
+                                        .hover(|s| s.bg(p.pressed).text_color(p.text))
+                                })
+                                .text_xs()
+                                .cursor_pointer()
+                                .child(format!("{} {}", dir.label(), dir.arrow()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.current_tab_mut().sort_dir = dir;
+                                    this.settings.gallery.sort_dir = dir;
+                                    this.persist_settings();
+                                    this.reload_active_tab(cx);
+                                }))
+                        },
+                    ));
+
+                let mut group_grid = h_flex().flex_wrap().gap(px(4.));
+                for (ix, &mode) in GroupMode::ALL.iter().enumerate() {
+                    let active = mode == cur_group;
+                    group_grid = group_grid.child(
+                        h_flex()
+                            .id(("pop-group-mode", ix))
+                            .w(px(136.))
+                            .h(px(28.))
+                            .px(px(8.))
+                            .gap(px(6.))
+                            .items_center()
+                            .rounded(radius::SMALL)
+                            .border(BORDER)
+                            .border_color(if active {
+                                p.selection_border
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .bg(if active { p.selection } else { p.hover })
+                            .text_xs()
+                            .text_color(if active { p.accent } else { p.text })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(if active { p.selection } else { p.pressed }))
+                            .child(
+                                div()
+                                    .w(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(active, |d| {
+                                        d.child(
+                                            Icon::new(IconName::Check)
+                                                .size(icon::XS)
+                                                .text_color(p.accent),
+                                        )
+                                    }),
+                            )
+                            .child(div().truncate().child(mode.label()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.current_tab_mut().group_by = mode;
+                                this.settings.gallery.group_by = mode;
+                                this.collapsed_groups.clear();
+                                this.persist_settings();
+                                this.reload_active_tab(cx);
+                            })),
+                    );
+                }
+
+                v_flex()
+                    .w(px(card_w))
+                    .p(px(14.))
+                    .gap(px(10.))
+                    .rounded(radius::MEDIUM)
+                    .bg(p.card_bg)
+                    .border(BORDER)
+                    .border_color(p.border)
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(p.text_secondary)
+                                    .child("Sort by"),
+                            )
+                            .child(dir_seg),
+                    )
+                    .child(sort_grid)
+                    .child(div().h(px(1.)).bg(p.divider))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.text_secondary)
+                            .child("Group by"),
+                    )
+                    .child(group_grid)
+            }
+            ToolbarPopover::Filter => {
+                let layout_tile = |id: &'static str,
+                                   icon_name: IconName,
+                                   label: &'static str,
+                                   mode: GalleryLayoutMode| {
+                    let active = tab.layout == mode;
+                    v_flex()
+                        .id(id)
+                        .flex_1()
+                        .h(px(62.))
+                        .gap(px(4.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(radius::MEDIUM)
+                        .text_xs()
+                        .cursor_pointer()
+                        .when(active, |d| d.bg(p.accent).text_color(p.accent_text))
+                        .when(!active, |d| {
+                            d.bg(p.hover).text_color(p.text).hover(|s| s.bg(p.pressed))
+                        })
+                        .child(Icon::new(icon_name).size(icon::LG))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_layout_mode(mode.clone(), cx);
+                        }))
                 };
-                MenuItem::action(label, None, move |_, cx| {
-                    let _ = e.update(cx, |shell, cx| {
-                        shell.current_tab_mut().filters.rating = rating;
-                        shell.reload_active_tab(cx);
-                    });
-                })
-                .checked(rating == current)
-            })
-            .collect();
-        self.open_menu = Some(OpenMenu::new(pos, items).with_width(px(170.)));
-        cx.notify();
+
+                let thumb_px = self.settings.gallery.thumbnail_px;
+                let thumb_ratio = ((thumb_px.clamp(100, 360) - 100) as f32) / 260.0;
+                let slider_bounds = self.slider_bounds.clone();
+                let slider_bounds_paint = self.slider_bounds.clone();
+
+                let slider = div()
+                    .id("pop-thumb-slider")
+                    .relative()
+                    .w_full()
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.slider_dragging = true;
+                            let b = slider_bounds.get();
+                            if f32::from(b.size.width) > 1.0 {
+                                let t = ((f32::from(ev.position.x - b.left()))
+                                    / f32::from(b.size.width))
+                                .clamp(0.0, 1.0);
+                                let next = (100.0 + t * 260.0).round() as u32;
+                                this.set_thumbnail_px(next, true, cx);
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .mx(px(8.))
+                            .w_full()
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(p.pressed)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(thumb_ratio))
+                                    .rounded_full()
+                                    .bg(p.accent),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .right(px(16.))
+                            .top(px(4.))
+                            .h(px(16.))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(gpui::relative(thumb_ratio))
+                                    .size(px(16.))
+                                    .rounded_full()
+                                    .bg(p.card_bg)
+                                    .border(BORDER)
+                                    .border_color(p.border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(div().size(px(8.)).rounded_full().bg(p.accent)),
+                            ),
+                    )
+                    .child(
+                        canvas(move |b, _, _| slider_bounds_paint.set(b), |_, _, _, _| {})
+                            .absolute()
+                            .inset_0(),
+                    );
+
+                let filters = tab.filters;
+                let any_filter = filters.is_active();
+
+                let tagged_row =
+                    h_flex()
+                        .gap(px(4.))
+                        .children(TaggedFilter::ALL.iter().enumerate().map(|(ix, &mode)| {
+                            let active = filters.tagged == mode;
+                            h_flex()
+                                .id(("pop-tagged", ix))
+                                .flex_1()
+                                .h(px(26.))
+                                .justify_center()
+                                .items_center()
+                                .rounded(radius::SMALL)
+                                .border(BORDER)
+                                .border_color(if active {
+                                    p.selection_border
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .bg(if active { p.selection } else { p.hover })
+                                .text_xs()
+                                .text_color(if active { p.accent } else { p.text })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(if active { p.selection } else { p.pressed }))
+                                .child(mode.label())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.current_tab_mut().filters.tagged = mode;
+                                    this.reload_active_tab(cx);
+                                }))
+                        }));
+
+                let rating_row =
+                    h_flex()
+                        .gap(px(4.))
+                        .children(RatingFilter::ALL.iter().enumerate().map(|(ix, &rating)| {
+                            let active = filters.rating == rating;
+                            let tip = if rating == RatingFilter::All {
+                                "All ratings"
+                            } else {
+                                rating.label()
+                            };
+                            h_flex()
+                                .id(("pop-rating", ix))
+                                .flex_1()
+                                .h(px(26.))
+                                .justify_center()
+                                .items_center()
+                                .rounded(radius::SMALL)
+                                .border(BORDER)
+                                .border_color(if active {
+                                    p.selection_border
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .bg(if active { p.selection } else { p.hover })
+                                .text_xs()
+                                .text_color(if active { p.accent } else { p.text })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(if active { p.selection } else { p.pressed }))
+                                .tooltip(move |_, cx| seiri_ui::tooltip::label(tip, cx))
+                                .child(rating.short_label())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.current_tab_mut().filters.rating = rating;
+                                    this.reload_active_tab(cx);
+                                }))
+                        }));
+
+                let type_row =
+                    h_flex()
+                        .gap(px(4.))
+                        .children(FileTypeFilter::ALL.iter().enumerate().map(|(ix, &kind)| {
+                            let active = filters.file_type == kind;
+                            h_flex()
+                                .id(("pop-ftype", ix))
+                                .flex_1()
+                                .h(px(26.))
+                                .justify_center()
+                                .items_center()
+                                .rounded(radius::SMALL)
+                                .border(BORDER)
+                                .border_color(if active {
+                                    p.selection_border
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .bg(if active { p.selection } else { p.hover })
+                                .text_xs()
+                                .text_color(if active { p.accent } else { p.text })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(if active { p.selection } else { p.pressed }))
+                                .child(kind.label())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.current_tab_mut().filters.file_type = kind;
+                                    this.reload_active_tab(cx);
+                                }))
+                        }));
+
+                v_flex()
+                    .w(px(card_w))
+                    .p(px(14.))
+                    .gap(px(10.))
+                    .rounded(radius::MEDIUM)
+                    .bg(p.card_bg)
+                    .border(BORDER)
+                    .border_color(p.border)
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.text_secondary)
+                            .child("Layout"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .child(layout_tile(
+                                "pop-layout-grid",
+                                IconName::Grid2x2,
+                                "Grid",
+                                GalleryLayoutMode::Grid,
+                            ))
+                            .child(layout_tile(
+                                "pop-layout-river",
+                                IconName::Rows3,
+                                "River",
+                                GalleryLayoutMode::River,
+                            ))
+                            .child(layout_tile(
+                                "pop-layout-masonry",
+                                IconName::Columns3,
+                                "Masonry",
+                                GalleryLayoutMode::Masonry,
+                            )),
+                    )
+                    .child(div().h(px(1.)).bg(p.divider))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(p.text_secondary)
+                                    .child("Thumbnail Size"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .child(format!("{thumb_px}px")),
+                            ),
+                    )
+                    .child(slider)
+                    .child(div().h(px(1.)).bg(p.divider))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(p.text_secondary)
+                                    .child("Filters"),
+                            )
+                            .when(any_filter, |d| {
+                                d.child(
+                                    div()
+                                        .id("pop-filter-reset")
+                                        .text_xs()
+                                        .text_color(p.accent)
+                                        .cursor_pointer()
+                                        .hover(|s| s.underline())
+                                        .child("Reset")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.current_tab_mut().filters =
+                                                QuickFilters::default();
+                                            this.reload_active_tab(cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        v_flex()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .child("Tagged status"),
+                            )
+                            .child(tagged_row),
+                    )
+                    .child(
+                        v_flex()
+                            .gap(px(4.))
+                            .child(div().text_xs().text_color(p.text_tertiary).child("Rating"))
+                            .child(rating_row),
+                    )
+                    .child(
+                        v_flex()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .child("File type"),
+                            )
+                            .child(type_row),
+                    )
+            }
+        };
+
+        Some(
+            div()
+                .id("toolbar-popover-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_popover = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_popover = None;
+                        cx.notify();
+                    }),
+                )
+                .child(div().absolute().left(px(left)).top(px(top)).child(card))
+                .into_any_element(),
+        )
     }
 
     fn render_titlebar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2265,6 +2748,7 @@ impl SeiriShell {
             }
         }
 
+        let solid = BackdropMode::parse(&self.settings.appearance.backdrop).is_solid();
         v_flex()
             .id("seiri-sidebar")
             .w(width)
@@ -2273,8 +2757,7 @@ impl SeiriShell {
             .px(px(6.))
             .py(px(8.))
             .bg(p.sidebar_bg)
-            .border_r(BORDER)
-            .border_color(p.divider)
+            .when(solid, |d| d.border_r(BORDER).border_color(p.divider))
             .child(
                 div()
                     .relative()
@@ -2303,211 +2786,132 @@ impl SeiriShell {
     fn render_commandbar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.current_tab();
         let toggles = p.toggle_colors(p.text);
-
-        let layout_btn = |id: &'static str,
-                          label: &'static str,
-                          icon_name: IconName,
-                          mode: GalleryLayoutMode| {
-            let active = tab.layout == mode;
-            toggles
-                .button(
-                    id,
-                    label,
-                    active,
-                    true,
-                    Some(Icon::new(icon_name).size(icon::SM).into_any_element()),
-                    cx.listener(move |this, _, _, cx| {
-                        this.set_layout_mode(mode.clone(), cx);
-                    }),
-                )
-                .h(px(28.))
-                .w(px(30.))
-                .tooltip(move |_, cx| seiri_ui::tooltip::label(label, cx))
-        };
-
-        let thumb_px = self.settings.gallery.thumbnail_px;
-        let thumb_ratio = ((thumb_px.clamp(100, 360) - 100) as f32) / 260.0;
-        let slider_bounds = self.slider_bounds.clone();
-        let slider_bounds_paint = self.slider_bounds.clone();
-
-        let slider = h_flex()
-            .flex_shrink_0()
-            .gap(px(4.))
-            .items_center()
-            .child(
-                div()
-                    .id("thumb-size-slider")
-                    .relative()
-                    .w(px(64.))
-                    .h(px(22.))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.slider_dragging = true;
-                            let b = slider_bounds.get();
-                            if f32::from(b.size.width) > 1.0 {
-                                let t = ((f32::from(ev.position.x - b.left()))
-                                    / f32::from(b.size.width))
-                                .clamp(0.0, 1.0);
-                                let next = (100.0 + t * 260.0).round() as u32;
-                                this.set_thumbnail_px(next, true, cx);
-                            }
-                        }),
-                    )
-                    .child(
-                        div().w_full().h(px(4.)).rounded_full().bg(p.hover).child(
-                            div()
-                                .h_full()
-                                .w(gpui::relative(thumb_ratio))
-                                .rounded_full()
-                                .bg(p.accent),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px((thumb_ratio * 52.0).clamp(0.0, 52.0)))
-                            .size(px(12.))
-                            .rounded_full()
-                            .bg(p.accent)
-                            .border(BORDER)
-                            .border_color(p.card_bg),
-                    )
-                    .child(
-                        canvas(move |b, _, _| slider_bounds_paint.set(b), |_, _, _, _| {})
-                            .absolute()
-                            .inset_0(),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(p.text_secondary)
-                    .min_w(px(38.))
-                    .whitespace_nowrap()
-                    .child(format!("{thumb_px}px")),
-            );
-
         let sort_bounds = self.sort_btn_bounds.clone();
-        let group_bounds = self.group_btn_bounds.clone();
-        let rating_bounds = self.rating_btn_bounds.clone();
-
-        let dropdown_btn =
-            |id: &'static str,
-             icon_name: IconName,
-             label: SharedString,
-             bounds_cell: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
-             active: bool,
-             on_click: fn(&mut Self, &mut Context<Self>)| {
-                h_flex()
-                    .id(id)
-                    .relative()
-                    .flex_shrink_0()
-                    .role(Role::Button)
-                    .h(px(28.))
-                    .px(px(6.))
-                    .gap(px(3.))
-                    .rounded(radius::SMALL)
-                    .border(BORDER)
-                    .border_color(if active {
-                        p.selection_border
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .when(active, |d| d.bg(p.selection))
-                    .text_xs()
-                    .text_color(if active { p.accent } else { p.text })
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(p.hover))
-                    .active(|s| s.bg(p.pressed))
-                    .child(Icon::new(icon_name).size(icon::SM))
-                    .child(label)
-                    .child(
-                        Icon::new(IconName::ChevronDown)
-                            .size(icon::XS)
-                            .text_color(p.text_secondary),
-                    )
-                    .child(
-                        canvas(move |b, _, _| bounds_cell.set(b), |_, _, _, _| {})
-                            .absolute()
-                            .inset_0(),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
-            };
-
-        let quick_toggle =
-            |id: &'static str,
-             label: &'static str,
-             icon_name: IconName,
-             on: bool,
-             on_click: fn(&mut Self, &mut Context<Self>)| {
-                toggles
-                    .button(
-                        id,
-                        label,
-                        on,
-                        true,
-                        Some(Icon::new(icon_name).size(icon::XS).into_any_element()),
-                        cx.listener(move |this, _, _, cx| on_click(this, cx)),
-                    )
-                    .flex_shrink_0()
-                    .h(px(28.))
-                    .px(px(6.))
-                    .gap(px(3.))
-                    .text_xs()
-                    .whitespace_nowrap()
-                    .child(
-                        div()
-                            .text_color(if on { p.accent } else { p.text })
-                            .child(label),
-                    )
-            };
-
-        let sep = || {
-            div()
-                .flex_shrink_0()
-                .w(px(1.))
-                .h(px(20.))
-                .mx(px(1.))
-                .bg(p.divider)
-        };
-
+        let filter_bounds = self.filter_btn_bounds.clone();
         let search_bounds = self.search_bounds.clone();
         let query_bad = !self.query_validation.valid;
         let query_warn = self.query_validation.warnings.join(" · ");
         let similar_chip = tab.similar_to.clone();
+        let sort_active = self.open_popover == Some(ToolbarPopover::Sort);
+        let filter_open = self.open_popover == Some(ToolbarPopover::Filter);
+        let filter_dot = tab.filters.is_active();
+
+        let popover_open = self.open_popover.is_some();
+        let popover_btn = |id: &'static str,
+                           label: &'static str,
+                           icon_name: IconName,
+                           active: bool,
+                           bounds_cell: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+                           which: ToolbarPopover| {
+            h_flex()
+                .id(id)
+                .relative()
+                .role(Role::Button)
+                .aria_label(label)
+                .flex_shrink_0()
+                .size(px(32.))
+                .justify_center()
+                .items_center()
+                .rounded(radius::SMALL)
+                .border(BORDER)
+                .border_color(if active {
+                    p.selection_border
+                } else {
+                    gpui::transparent_black()
+                })
+                .when(active, |d| d.bg(p.selection))
+                .text_color(if active { p.accent } else { p.text_secondary })
+                .cursor_pointer()
+                .hover(|s| s.bg(p.hover).text_color(p.text))
+                .active(|s| s.bg(p.pressed))
+                .when(!popover_open, |d| {
+                    d.tooltip(move |_, cx| seiri_ui::tooltip::label(label, cx))
+                })
+                .child(Icon::new(icon_name).size(icon::MD))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_toolbar_popover(which, cx);
+                }))
+                .child(
+                    canvas(move |b, _, _| bounds_cell.set(b), |_, _, _, _| {})
+                        .absolute()
+                        .inset_0(),
+                )
+        };
+
+        let sort_btn = popover_btn(
+            "cb-sort",
+            "Sort & group",
+            IconName::ArrowUpDown,
+            sort_active,
+            sort_bounds,
+            ToolbarPopover::Sort,
+        );
+
+        let filter_btn = popover_btn(
+            "cb-filter",
+            "Layout & filters",
+            IconName::ListFilter,
+            filter_open || filter_dot,
+            filter_bounds,
+            ToolbarPopover::Filter,
+        )
+        .when(filter_dot, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(5.))
+                    .right(px(5.))
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(p.accent),
+            )
+        });
+
+        let preview_btn = toggles
+            .button(
+                "cb-preview-toggle",
+                "Toggle Inspector (Ctrl+P)",
+                self.preview_open,
+                true,
+                Some(
+                    Icon::new(IconName::PanelRight)
+                        .size(icon::MD)
+                        .into_any_element(),
+                ),
+                cx.listener(|this, _, _, cx| {
+                    this.preview_open = !this.preview_open;
+                    cx.notify();
+                }),
+            )
+            .flex_shrink_0()
+            .size(px(32.))
+            .tooltip(|_, cx| seiri_ui::tooltip::label("Toggle Inspector (Ctrl+P)", cx));
 
         v_flex()
             .flex_shrink_0()
             .child(
                 h_flex()
                     .id("seiri-commandbar")
-                    .min_h(px(44.))
+                    .h(px(50.))
                     .flex_shrink_0()
-                    .px(px(8.))
-                    .py(px(6.))
-                    .gap(px(4.))
-                    .flex_wrap()
+                    .px(px(12.))
+                    .gap(px(8.))
+                    .items_center()
                     .bg(p.commandbar_bg)
                     .border_b(BORDER)
                     .border_color(p.divider)
                     .child(
                         div()
                             .relative()
-                            .flex_1()
-                            .min_w(px(136.))
-                            .max_w(px(220.))
+                            .w(gpui::relative(0.50))
+                            .min_w(px(200.))
+                            .max_w(px(640.))
                             .rounded(radius::SMALL)
                             .when(query_bad, |d| d.border(BORDER).border_color(p.danger))
                             .child(
                                 Input::new(&self.search_input, input_context_menu)
-                                    .filled(px(28.), p.hover)
-                                    .prefix(Icon::new(IconName::Search).size(icon::XS).text_color(
+                                    .filled(px(32.), p.hover)
+                                    .prefix(Icon::new(IconName::Search).size(icon::SM).text_color(
                                         if query_bad {
                                             p.danger
                                         } else {
@@ -2522,151 +2926,15 @@ impl SeiriShell {
                                     .inset_0(),
                             ),
                     )
-                    .child(sep())
+                    .child(div().flex_1())
                     .child(
                         h_flex()
                             .flex_shrink_0()
-                            .gap(px(2.))
-                            .child(layout_btn(
-                                "view-grid",
-                                "Grid view",
-                                IconName::Grid2x2,
-                                GalleryLayoutMode::Grid,
-                            ))
-                            .child(layout_btn(
-                                "view-river",
-                                "River view",
-                                IconName::Rows3,
-                                GalleryLayoutMode::River,
-                            ))
-                            .child(layout_btn(
-                                "view-masonry",
-                                "Masonry view",
-                                IconName::Columns3,
-                                GalleryLayoutMode::Masonry,
-                            )),
-                    )
-                    .child(slider)
-                    .child(sep())
-                    .child(
-                        dropdown_btn(
-                            "cb-sort",
-                            IconName::ArrowUpDown,
-                            format!("{} {}", tab.sort_key.label(), tab.sort_dir.arrow()).into(),
-                            sort_bounds,
-                            tab.sort_key != SortKey::DateTaken || tab.sort_dir != SortDir::Desc,
-                            Self::open_sort_menu,
-                        )
-                        .tooltip(|_, cx| seiri_ui::tooltip::label("Sort items & direction", cx)),
-                    )
-                    .child(
-                        dropdown_btn(
-                            "cb-group",
-                            IconName::Layers,
-                            if tab.group_by == GroupMode::None {
-                                "Group".into()
-                            } else {
-                                tab.group_by.label().into()
-                            },
-                            group_bounds,
-                            tab.group_by != GroupMode::None,
-                            Self::open_group_menu,
-                        )
-                        .tooltip(|_, cx| seiri_ui::tooltip::label("Group items", cx)),
-                    )
-                    .child(sep())
-                    .child(quick_toggle(
-                        "qf-fav",
-                        "Favorites",
-                        IconName::Heart,
-                        tab.filters.favorites_only,
-                        |this, cx| {
-                            this.current_tab_mut().filters.favorites_only =
-                                !this.current_tab().filters.favorites_only;
-                            this.reload_active_tab(cx);
-                        },
-                    ))
-                    .child(quick_toggle(
-                        "qf-videos",
-                        "Videos",
-                        IconName::Video,
-                        tab.filters.videos_only,
-                        |this, cx| {
-                            this.current_tab_mut().filters.videos_only =
-                                !this.current_tab().filters.videos_only;
-                            this.reload_active_tab(cx);
-                        },
-                    ))
-                    .child(quick_toggle(
-                        "qf-untagged",
-                        "Untagged",
-                        IconName::Tag,
-                        tab.filters.untagged_only,
-                        |this, cx| {
-                            this.current_tab_mut().filters.untagged_only =
-                                !this.current_tab().filters.untagged_only;
-                            this.reload_active_tab(cx);
-                        },
-                    ))
-                    .child(
-                        dropdown_btn(
-                            "qf-rating",
-                            IconName::ShieldCheck,
-                            tab.filters.rating.label().into(),
-                            rating_bounds,
-                            tab.filters.rating != RatingFilter::All,
-                            Self::open_rating_menu,
-                        )
-                        .tooltip(|_, cx| seiri_ui::tooltip::label("Filter by Danbooru rating", cx)),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        toggles
-                            .button(
-                                "cb-shortcuts-btn",
-                                "Keyboard shortcuts",
-                                self.shortcuts_open,
-                                true,
-                                Some(
-                                    Icon::new(IconName::Keyboard)
-                                        .size(icon::SM)
-                                        .into_any_element(),
-                                ),
-                                cx.listener(|this, _, _, cx| {
-                                    this.shortcuts_open = !this.shortcuts_open;
-                                    cx.notify();
-                                }),
-                            )
-                            .flex_shrink_0()
-                            .h(px(28.))
-                            .w(px(32.))
-                            .tooltip(|_, cx| {
-                                seiri_ui::tooltip::label("Keyboard shortcuts (F1 / ?)", cx)
-                            }),
-                    )
-                    .child(
-                        toggles
-                            .button(
-                                "cb-preview-toggle",
-                                "Preview Pane",
-                                self.preview_open,
-                                true,
-                                Some(
-                                    Icon::new(IconName::PanelRight)
-                                        .size(icon::SM)
-                                        .into_any_element(),
-                                ),
-                                cx.listener(|this, _, _, cx| {
-                                    this.preview_open = !this.preview_open;
-                                    cx.notify();
-                                }),
-                            )
-                            .flex_shrink_0()
-                            .h(px(28.))
-                            .w(px(32.))
-                            .tooltip(|_, cx| {
-                                seiri_ui::tooltip::label("Toggle Preview Pane (Ctrl+P)", cx)
-                            }),
+                            .gap(px(4.))
+                            .items_center()
+                            .child(sort_btn)
+                            .child(filter_btn)
+                            .child(preview_btn),
                     ),
             )
             .when(query_bad || similar_chip.is_some(), |d| {
@@ -3509,37 +3777,18 @@ impl SeiriShell {
     }
 
     fn render_statusbar(&self, p: &Palette) -> impl IntoElement {
-        let tab = self.current_tab();
-        let selected_count = tab.selected_ids.len();
-        let layout_label = match tab.layout {
-            GalleryLayoutMode::Grid => "Grid",
-            GalleryLayoutMode::River => "River",
-            GalleryLayoutMode::Masonry => "Masonry",
-        };
-        let backdrop = BackdropMode::parse(&self.settings.appearance.backdrop);
-        let active_watch = self.watchers.active_count();
-        let watcher_text = if self.scanning {
-            "Scanning…".to_string()
-        } else if active_watch > 0 {
-            format!("Watching {active_watch} folder(s)")
+        let total = self.snapshot.total_matching;
+        let selected_count = self.current_tab().selected_ids.len();
+        let count_text = if selected_count > 0 {
+            format!(
+                "{} of {} selected",
+                format_count(selected_count),
+                format_count(total)
+            )
+        } else if total == 1 {
+            "1 item".to_string()
         } else {
-            "Idle".to_string()
-        };
-
-        let bridge_badge = if self.bridge_ui.running {
-            let port = self.bridge_ui.actual_port;
-            if self.bridge_ui.pending_jobs > 0 {
-                Some(format!(
-                    "Bridge :{port} · {} job(s)",
-                    self.bridge_ui.pending_jobs
-                ))
-            } else {
-                Some(format!("Bridge :{port}"))
-            }
-        } else if self.settings.bridge.enabled {
-            Some("Bridge: Starting…".to_string())
-        } else {
-            None
+            format!("{} items", format_count(total))
         };
 
         h_flex()
@@ -3547,45 +3796,24 @@ impl SeiriShell {
             .h(px(32.))
             .flex_shrink_0()
             .px(px(12.))
+            .items_center()
             .justify_between()
             .bg(p.bar_bg)
             .border_t(BORDER)
             .border_color(p.divider)
             .text_xs()
             .text_color(p.text_secondary)
-            .child(
-                h_flex()
-                    .gap(px(12.))
-                    .child(format!("{} items", self.snapshot.total_matching))
-                    .when(selected_count > 0, |d| {
-                        d.child(
-                            div()
-                                .text_color(p.text)
-                                .child(format!("{selected_count} selected")),
-                        )
-                    })
-                    .child(watcher_text)
-                    .when_some(bridge_badge, |d, badge| {
-                        d.child(div().text_color(p.accent).child(badge))
-                    })
-                    .when_some(self.status_notice.clone(), |d, msg| {
-                        d.child(div().text_color(p.accent).child(msg))
-                    }),
-            )
-            .child(
-                h_flex()
-                    .gap(px(12.))
-                    .child(format!(
-                        "{layout_label} · {}px",
-                        self.settings.gallery.thumbnail_px
-                    ))
-                    .child(format!(
-                        "{} · {}",
-                        self.settings.appearance.theme,
-                        backdrop.display_name()
-                    ))
-                    .child(format!("v{}", seiri_core::VERSION)),
-            )
+            .child(div().child(count_text))
+            .when(self.scanning, |d| {
+                d.child(
+                    h_flex()
+                        .gap(px(5.))
+                        .items_center()
+                        .text_color(p.text_tertiary)
+                        .child(Icon::new(IconName::RefreshCw).size(icon::XS))
+                        .child("Scanning…"),
+                )
+            })
     }
 
     fn render_delete_confirm(
@@ -3709,13 +3937,18 @@ fn folder_display_name(folder: &FolderRecord) -> String {
                 .map(|n| n.to_string_lossy().into_owned())
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or_else(|| folder.root_path.clone())
+        .unwrap_or_else(|| seiri_core::strip_verbatim_str(&folder.root_path))
 }
 
 impl Render for SeiriShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_video_overlay(window, cx);
         let p = *cx.global::<Palette>();
+        let frame_key = (p.dark, window.appearance());
+        if self.applied_frame_dark != Some(frame_key) {
+            self.applied_frame_dark = Some(frame_key);
+            sync_dwm_frame(window, p.dark);
+        }
         let viewport_cell = self.viewport.clone();
         let section = self.current_tab().section.clone();
 
@@ -3727,6 +3960,7 @@ impl Render for SeiriShell {
         };
 
         let show_commandbar = section.is_gallery();
+        let show_statusbar = section.is_gallery() || self.scanning;
 
         v_flex()
             .id("seiri-shell")
@@ -3796,6 +4030,7 @@ impl Render for SeiriShell {
                 this.shortcuts_open = !this.shortcuts_open;
                 if this.shortcuts_open {
                     this.open_menu = None;
+                    this.open_popover = None;
                     this.search_popup_open = false;
                 }
                 cx.notify();
@@ -3806,6 +4041,7 @@ impl Render for SeiriShell {
                     cx.notify();
                 } else if this.confirm_delete.take().is_some()
                     || this.open_menu.take().is_some()
+                    || this.open_popover.take().is_some()
                     || this.search_popup_open
                 {
                     this.search_popup_open = false;
@@ -3925,18 +4161,26 @@ impl Render for SeiriShell {
                             .flex_1()
                             .min_w_0()
                             .h_full()
+                            .mr(px(8.))
+                            .mb(px(8.))
+                            .when(self.sidebar_collapsed, |d| d.ml(px(8.)))
+                            .rounded(radius::MEDIUM)
+                            .border(BORDER)
+                            .border_color(p.border)
                             .bg(p.content_bg)
+                            .overflow_hidden()
                             .when(show_commandbar, |d| d.child(self.render_commandbar(&p, cx)))
-                            .child(main_content),
+                            .child(main_content)
+                            .when(show_statusbar, |d| d.child(self.render_statusbar(&p))),
                     ),
             )
-            .child(self.render_statusbar(&p))
             .child(
                 canvas(move |b, _, _| viewport_cell.set(b), |_, _, _, _| {})
                     .absolute()
                     .inset_0(),
             )
             .when_some(self.render_search_popup(&p, cx), |d, popup| d.child(popup))
+            .when_some(self.render_toolbar_popover(&p, cx), |d, pop| d.child(pop))
             .when_some(lightbox::render_lightbox(self, &p, window, cx), |d, lb| {
                 d.child(lb)
             })

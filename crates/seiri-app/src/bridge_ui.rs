@@ -371,7 +371,6 @@ impl SeiriShell {
                         let snap = read_poll_snapshot();
                         shell.bridge_ui.devices = snap.devices;
                         shell.bridge_ui.jobs = snap.jobs;
-                        shell.status_notice = Some(format!("Bridge listening on :{port}"));
                     }
                     Err(err) => {
                         shell.bridge_ui.running = false;
@@ -437,9 +436,10 @@ impl SeiriShell {
             let picked = cx.background_spawn(async { pick_folder() }).await;
             if let Some(dir) = picked {
                 let _ = this.update(cx, |shell, cx| {
-                    shell.settings.bridge.backup_root = dir.display().to_string();
+                    let clean = seiri_core::display_path(&dir);
+                    shell.settings.bridge.backup_root = clean.clone();
                     shell.persist_settings();
-                    shell.status_notice = Some(format!("Bridge backup folder: {}", dir.display()));
+                    shell.status_notice = Some(format!("Bridge backup folder: {clean}"));
                     cx.notify();
                 });
             }
@@ -642,7 +642,7 @@ pub(crate) fn render_bridge_settings_card(
         .p(px(16.))
         .gap(px(12.))
         .rounded(radius::LARGE)
-        .bg(p.bar_bg)
+        .bg(p.card_bg)
         .border(BORDER)
         .border_color(p.border)
         .child(
@@ -750,16 +750,16 @@ pub(crate) fn render_bridge_settings_card(
                     p,
                     cx.listener(|this, _, _, cx| this.pick_bridge_backup_folder(cx)),
                 ))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_tertiary)
-                        .child(if backup_root.trim().is_empty() {
-                            "Backup folder not set".to_string()
-                        } else {
-                            backup_root
-                        }),
-                ),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child(if backup_root.trim().is_empty() {
+                                "Backup folder not set".to_string()
+                            } else {
+                                seiri_core::strip_verbatim_str(&backup_root)
+                            }),
+                    ),
         )
         .child(
             div()

@@ -30,7 +30,7 @@ impl NavSection {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| root.clone()),
+                .unwrap_or_else(|| seiri_core::strip_verbatim_str(root)),
             Self::Tags => "Tags".to_string(),
             Self::TaggingQueue => "Tagging Queue".to_string(),
             Self::Settings => "Settings".to_string(),
@@ -66,11 +66,22 @@ impl RatingFilter {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::All => "Rating",
+            Self::All => "All",
             Self::General => "General",
             Self::Sensitive => "Sensitive",
             Self::Questionable => "Questionable",
             Self::Explicit => "Explicit",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::General => "G",
+            Self::Sensitive => "S",
+            Self::Questionable => "Q",
+            Self::Explicit => "E",
         }
     }
 
@@ -86,13 +97,67 @@ impl RatingFilter {
     }
 }
 
-/// Toggleable quick filters in the command bar.
+/// Tag presence filter in the Filter popover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaggedFilter {
+    #[default]
+    All,
+    Tagged,
+    Untagged,
+}
+
+impl TaggedFilter {
+    pub const ALL: &[Self] = &[Self::All, Self::Tagged, Self::Untagged];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Tagged => "Tagged",
+            Self::Untagged => "Untagged",
+        }
+    }
+}
+
+/// Media type filter in the Filter popover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileTypeFilter {
+    #[default]
+    All,
+    Images,
+    Videos,
+    Animated,
+}
+
+impl FileTypeFilter {
+    pub const ALL: &[Self] = &[Self::All, Self::Images, Self::Videos, Self::Animated];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Images => "Images",
+            Self::Videos => "Videos",
+            Self::Animated => "Animated",
+        }
+    }
+}
+
+/// Filters controlled via the Filter icon popover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct QuickFilters {
-    pub favorites_only: bool,
-    pub videos_only: bool,
-    pub untagged_only: bool,
+    pub tagged: TaggedFilter,
     pub rating: RatingFilter,
+    pub file_type: FileTypeFilter,
+}
+
+impl QuickFilters {
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        !matches!(self.tagged, TaggedFilter::All)
+            || !matches!(self.rating, RatingFilter::All)
+            || !matches!(self.file_type, FileTypeFilter::All)
+    }
 }
 
 /// State owned by a single browser-style tab.
@@ -154,14 +219,19 @@ pub fn build_query_expr(
     search_text: &str,
 ) -> QueryExpr {
     let mut clauses = Vec::new();
-    if matches!(section, NavSection::Favorites) || filters.favorites_only {
+    if matches!(section, NavSection::Favorites) {
         clauses.push(QueryExpr::Favorite(true));
     }
-    if filters.videos_only {
-        clauses.push(QueryExpr::Kind(MediaKind::Video));
+    match filters.file_type {
+        FileTypeFilter::All => {}
+        FileTypeFilter::Images => clauses.push(QueryExpr::Kind(MediaKind::Image)),
+        FileTypeFilter::Videos => clauses.push(QueryExpr::Kind(MediaKind::Video)),
+        FileTypeFilter::Animated => clauses.push(QueryExpr::Animated),
     }
-    if filters.untagged_only {
-        clauses.push(QueryExpr::Untagged);
+    match filters.tagged {
+        TaggedFilter::All => {}
+        TaggedFilter::Tagged => clauses.push(QueryExpr::Not(Box::new(QueryExpr::Untagged))),
+        TaggedFilter::Untagged => clauses.push(QueryExpr::Untagged),
     }
     if let Some(rating) = filters.rating.to_rating() {
         clauses.push(QueryExpr::Rating(rating));
@@ -385,6 +455,20 @@ pub fn sort_and_group_items_with_seed(
     groups
 }
 
+/// Format an integer count with thousands commas (e.g. `14768` -> `"14,768"`).
+#[must_use]
+pub fn format_count(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
 /// Format byte size into a compact human-readable string.
 #[must_use]
 pub fn format_bytes(bytes: i64) -> String {
@@ -407,16 +491,44 @@ mod tests {
     #[test]
     fn query_builder_combines_favorites_quick_filters_and_text() {
         let filters = QuickFilters {
-            favorites_only: false,
-            videos_only: true,
-            untagged_only: true,
+            tagged: TaggedFilter::Untagged,
             rating: RatingFilter::General,
+            file_type: FileTypeFilter::Videos,
         };
+        assert!(filters.is_active());
+        assert!(!QuickFilters::default().is_active());
         let expr = build_query_expr(&NavSection::Favorites, &filters, "1girl");
         let QueryExpr::And(parts) = expr else {
             panic!("expected combined And query");
         };
         assert_eq!(parts.len(), 5);
+
+        let tagged_expr = build_query_expr(
+            &NavSection::AllMedia,
+            &QuickFilters {
+                tagged: TaggedFilter::Tagged,
+                rating: RatingFilter::All,
+                file_type: FileTypeFilter::Animated,
+            },
+            "",
+        );
+        assert_eq!(
+            tagged_expr,
+            QueryExpr::And(vec![
+                QueryExpr::Animated,
+                QueryExpr::Not(Box::new(QueryExpr::Untagged)),
+            ])
+        );
+    }
+
+    #[test]
+    fn format_count_adds_commas() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(7), "7");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1000), "1,000");
+        assert_eq!(format_count(14768), "14,768");
+        assert_eq!(format_count(1_234_567), "1,234,567");
     }
 
     #[test]

@@ -412,6 +412,10 @@ fn write_expr(
             params.push(Value::Text(kind.as_str().to_string()));
             Ok(())
         }
+        QueryExpr::Animated => {
+            sql.push_str("(media.kind = 'image' AND LOWER(media.ext) IN ('gif', 'webp'))");
+            Ok(())
+        }
         QueryExpr::Favorite(favorite) => {
             sql.push_str("media.is_favorite = ?");
             params.push(Value::Integer(i64::from(*favorite)));

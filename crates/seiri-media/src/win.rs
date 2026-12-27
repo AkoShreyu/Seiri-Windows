@@ -25,8 +25,8 @@ use windows::Win32::Storage::FileSystem::{
     FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
-    CoCreateInstance, CoInitializeEx,
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_HDROP;
@@ -36,11 +36,12 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::{
     FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
     FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IShellItem, IShellItemImageFactory,
-    SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT,
-    SIIGBF_THUMBNAILONLY, ShellExecuteW,
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_HMONITOR, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC,
+    SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHELLEXECUTEINFOW_0, SIIGBF,
+    SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::{Interface, PCWSTR};
 
 use crate::error::MediaError;
 use crate::ops::ClipboardPayload;
@@ -398,29 +399,126 @@ pub fn reveal_in_explorer(path: &Path) -> Result<(), MediaError> {
     crate::ops::run_launch(&launch)
 }
 
-pub fn open_with_default(path: &Path) -> Result<(), MediaError> {
-    let wide = wide_path(path);
-    // SAFETY: `wide` is NUL-terminated. ShellExecuteW does not take ownership of it.
-    // A return value of 32 or less is an error code, not a window handle.
-    let code = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(wide.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    let raw = code.0 as isize;
-    if raw > 32 {
-        Ok(())
-    } else {
-        Err(MediaError::message(format!(
-            "ShellExecuteW returned {raw} for {}",
-            path.display()
-        )))
+/// Normalize a path so Win32 shell handlers (such as Windows Photos) receive a
+/// clean non-verbatim path (`\\?\` stripped, `\\?\UNC\` -> `\\`), enabling Prev/Next
+/// folder enumeration.
+#[must_use]
+pub fn openable_path(path: &Path) -> PathBuf {
+    let clean = seiri_core::strip_verbatim_path(path);
+    let has_trailing_dot_or_space = clean.components().any(|c| {
+        matches!(c, std::path::Component::Normal(name) if {
+            let s = name.to_string_lossy();
+            s != "." && s != ".." && (s.ends_with('.') || s.ends_with(' '))
+        })
+    });
+    if !has_trailing_dot_or_space {
+        return clean;
     }
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+    let verbatim = if clean.to_string_lossy().starts_with(r"\\") {
+        format!(
+            r"\\?\UNC\{}",
+            clean.to_string_lossy().trim_start_matches(r"\\")
+        )
+    } else {
+        format!(r"\\?\{}", clean.display())
+    };
+    let verbatim_w: Vec<u16> = verbatim.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; verbatim_w.len().max(260)];
+    // SAFETY: `verbatim_w` is NUL-terminated UTF-16 and `buf` is a writable UTF-16 slice.
+    let len = unsafe { GetShortPathNameW(PCWSTR(verbatim_w.as_ptr()), Some(&mut buf)) } as usize;
+    if len > 0 && len < buf.len() {
+        let short = String::from_utf16_lossy(&buf[..len]);
+        return PathBuf::from(seiri_core::strip_verbatim_str(&short));
+    }
+    clean
+}
+
+fn launch_monitor() -> (u32, SHELLEXECUTEINFOW_0) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut pt = POINT::default();
+    // SAFETY: plain pointer/monitor query.
+    let mon = unsafe {
+        if GetCursorPos(&mut pt).is_err() {
+            return (0, SHELLEXECUTEINFOW_0::default());
+        }
+        MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+    };
+    if mon.is_invalid() {
+        return (0, SHELLEXECUTEINFOW_0::default());
+    }
+    (
+        SEE_MASK_HMONITOR,
+        SHELLEXECUTEINFOW_0 {
+            hMonitor: HANDLE(mon.0),
+        },
+    )
+}
+
+pub fn open_with_default(path: &Path) -> Result<(), MediaError> {
+    let clean = openable_path(path);
+    if clean.exists() {
+        if crate::win_open::opens_in_photos(&clean) {
+            if crate::win_open::invoke_default_sorted(&clean, "System.ItemNameDisplay", true)
+                .is_ok()
+            {
+                return Ok(());
+            }
+            if crate::win_open::launch_with_neighbours_helper(
+                &clean,
+                "System.ItemNameDisplay",
+                true,
+            )
+            .is_ok()
+            {
+                return Ok(());
+            }
+        } else if crate::win_open::opens_in_packaged_app(&clean)
+            && crate::win_open::launch_with_neighbours_helper(
+                &clean,
+                "System.ItemNameDisplay",
+                true,
+            )
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    let file_w = wide_path(&clean);
+    let dir_w = clean
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(wide_path);
+    let (mon_mask, monitor) = launch_monitor();
+    // SAFETY: STA COM + `ShellExecuteExW` with NUL-terminated UTF-16 buffers (`file_w`,
+    // `dir_w`) kept alive across the call. `SEE_MASK_INVOKEIDLIST` with a non-verbatim
+    // path and parent `lpDirectory` lets Windows Photos enumerate sibling folder items
+    // for Prev/Next navigation.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: mon_mask | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_INVOKEIDLIST,
+            lpVerb: PCWSTR::null(),
+            lpFile: PCWSTR(file_w.as_ptr()),
+            lpParameters: PCWSTR::null(),
+            lpDirectory: dir_w
+                .as_ref()
+                .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            nShow: SW_SHOWNORMAL.0,
+            Anonymous: monitor,
+            ..Default::default()
+        };
+        ShellExecuteExW(&mut info).map_err(|err| {
+            MediaError::message(format!(
+                "ShellExecuteExW failed for {}: {err}",
+                clean.display()
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 pub fn set_clipboard(payload: &ClipboardPayload) -> Result<(), MediaError> {
@@ -732,7 +830,7 @@ pub fn extract_video_keyframes_mf(
     Ok(frames)
 }
 
-fn wide_path(path: &Path) -> Vec<u16> {
+pub(crate) fn wide_path(path: &Path) -> Vec<u16> {
     path.as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
@@ -796,7 +894,15 @@ mod tests {
         }
         let missing = dir.join("no-such-seiri-file.txt");
         let err = open_with_default(&missing).unwrap_err();
-        assert!(err.to_string().contains("ShellExecuteW"), "{err}");
+        assert!(err.to_string().contains("ShellExecuteExW"), "{err}");
+        assert_eq!(
+            openable_path(Path::new(r"\\?\C:\Photos\img.png")),
+            PathBuf::from(r"C:\Photos\img.png")
+        );
+        assert_eq!(
+            openable_path(Path::new(r"\\?\UNC\server\share\img.png")),
+            PathBuf::from(r"\\server\share\img.png")
+        );
         lower_thread_priority();
         let _ = std::fs::remove_dir_all(dir);
     }

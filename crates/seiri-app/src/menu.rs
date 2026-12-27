@@ -54,14 +54,6 @@ impl MenuItem {
     }
 
     #[must_use]
-    pub fn checked(mut self, checked: bool) -> Self {
-        if let Self::Action { checked: slot, .. } = &mut self {
-            *slot = checked;
-        }
-        self
-    }
-
-    #[must_use]
     pub fn danger(mut self) -> Self {
         if let Self::Action { danger: slot, .. } = &mut self {
             *slot = true;

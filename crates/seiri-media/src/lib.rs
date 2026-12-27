@@ -24,6 +24,8 @@ mod watch;
 
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+mod win_open;
 
 pub use classify::classify_ext;
 pub use color::color_bucket_rgba;
@@ -53,3 +55,5 @@ pub use watch::{DEFAULT_DEBOUNCE, LibraryWatcher};
 
 #[cfg(windows)]
 pub use ops::WindowsClipboard;
+#[cfg(windows)]
+pub use win_open::{OPEN_WITH_FOLDER_ARG, helper_main as open_with_folder_helper_main};

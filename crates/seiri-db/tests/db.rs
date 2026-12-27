@@ -325,6 +325,10 @@ fn query_compiler_covers_and_or_not_alias_implication_and_confidence() {
         .unwrap();
     db.set_rating(bare, Some("explicit")).unwrap();
 
+    let mut anim_row = sample("loop.gif", MediaKind::Image);
+    anim_row.ext = "gif".to_string();
+    let anim = db.upsert_media(&anim_row).unwrap();
+
     let ids = |expr: QueryExpr| -> Vec<i64> {
         let mut found: Vec<_> = db
             .search(&expr, 50, 0)
@@ -346,7 +350,12 @@ fn query_compiler_covers_and_or_not_alias_implication_and_confidence() {
     );
     assert_eq!(ids(parse_query("shirt -black_shirt")), Vec::<i64>::new());
     assert_eq!(ids(parse_query("is:fav")), vec![with_alias]);
-    assert_eq!(ids(parse_query("is:untagged")), vec![bare]);
+    assert_eq!(ids(parse_query("is:untagged")), vec![bare, anim]);
+    assert_eq!(
+        ids(QueryExpr::Not(Box::new(QueryExpr::Untagged))),
+        vec![with_alias, implied, confident]
+    );
+    assert_eq!(ids(parse_query("type:animated")), vec![anim]);
     assert_eq!(ids(parse_query("type:video")), vec![confident]);
     assert_eq!(ids(parse_query("rating:explicit")), vec![bare]);
     assert_eq!(ids(parse_query("color:blue")), vec![confident]);

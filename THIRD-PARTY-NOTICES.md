@@ -8,7 +8,7 @@ Seiri for Windows incorporates or adapts code, UI patterns, fonts, and icons fro
 - **Source:** https://github.com/gelenmedya/rustyfiles (commit `977e45b`)
 - **Copyright:** Copyright (c) 2026 Özer Güzel
 - **License:** MIT License
-- **Usage:** Reference architecture and adapted UI primitives in `crates/seiri-ui` (`tokens`, `title_bar`, `input`, `scrollbar`, `selection`, `dialog`, `glass`, `motion`, `tooltip`, `icons`, `root`, `look`, `theme`), theme palette/token definitions, justified River row virtualization math (`folder_view/photos.rs` — the 4 px `uniform_list` slice and row-breaking rule reimplemented in `seiri-core`), natural-sort rank weights (`crates/rf-core/src/sort.rs`, reimplemented in `seiri-core`), and Windows thumbnail/WIC/overlay video patterns (`rf-win`, `preview_host.rs`).
+- **Usage:** Reference architecture and adapted UI primitives in `crates/seiri-ui` (`tokens`, `title_bar`, `input`, `scrollbar`, `selection`, `dialog`, `glass`, `motion`, `tooltip`, `icons`, `root`, `look`, `theme`), theme palette/token definitions, justified River row virtualization math (`folder_view/photos.rs` — the 4 px `uniform_list` slice and row-breaking rule reimplemented in `seiri-core`), natural-sort rank weights (`crates/rf-core/src/sort.rs`, reimplemented in `seiri-core`), and Windows thumbnail/WIC/overlay video and packaged-app folder navigation (`ctxmenu.rs`, `neighbours.rs`) patterns (`rf-win`, `preview_host.rs`).
 
 ## rf-gpui / GPUI
 - **Source:** https://github.com/gelenmedya/rf-gpui (pinned rev `daa1368912dd9d7d5db97aeeb258a6f3fcca5f16`), forked from Zed Industries' GPUI

@@ -24,6 +24,7 @@ pub enum QueryExpr {
     },
     Rating(Rating),
     Kind(MediaKind),
+    Animated,
     Favorite(bool),
     FolderPrefix(String),
     ColorBucket(String),
@@ -336,9 +337,12 @@ fn atom_expr(raw: &str) -> QueryExpr {
     let (prefix, value) = split_prefix(raw);
     let normalized = normalize_tag_name(&value);
     match prefix.as_deref() {
-        Some("type") => match MediaKind::parse(&normalized) {
-            Some(kind) => QueryExpr::Kind(kind),
-            None => tag_expr(&normalize_tag_name(raw), None),
+        Some("type") => match normalized.as_str() {
+            "animated" | "anim" => QueryExpr::Animated,
+            _ => match MediaKind::parse(&normalized) {
+                Some(kind) => QueryExpr::Kind(kind),
+                None => tag_expr(&normalize_tag_name(raw), None),
+            },
         },
         Some("rating") => match Rating::parse(&normalized) {
             Some(rating) => QueryExpr::Rating(rating),
@@ -349,6 +353,7 @@ fn atom_expr(raw: &str) -> QueryExpr {
             "fav" | "favorite" | "favourite" => QueryExpr::Favorite(true),
             "unfav" | "unfavorite" => QueryExpr::Favorite(false),
             "untagged" => QueryExpr::Untagged,
+            "animated" | "anim" => QueryExpr::Animated,
             _ => tag_expr(&normalize_tag_name(raw), None),
         },
         Some("folder") | Some("path") => {
@@ -443,6 +448,7 @@ fn write_expr(out: &mut String, expr: &QueryExpr) {
             | QueryExpr::TagWildcard { .. }
             | QueryExpr::Rating(_)
             | QueryExpr::Kind(_)
+            | QueryExpr::Animated
             | QueryExpr::Untagged
             | QueryExpr::Favorite(true) => {
                 out.push('-');
@@ -479,6 +485,7 @@ fn write_expr(out: &mut String, expr: &QueryExpr) {
             out.push_str("type:");
             out.push_str(kind.as_str());
         }
+        QueryExpr::Animated => out.push_str("type:animated"),
         QueryExpr::Favorite(true) => out.push_str("is:fav"),
         QueryExpr::Favorite(false) => out.push_str("-is:fav"),
         QueryExpr::FolderPrefix(prefix) => write_named(out, "folder", prefix),

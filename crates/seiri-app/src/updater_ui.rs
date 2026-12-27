@@ -131,7 +131,7 @@ impl SeiriShell {
         if !seiri_app::is_install_dir_writable(&install_dir) {
             self.update_state.error = Some(format!(
                 "Install folder '{}' is read-only. Download the update manually from GitHub Releases.",
-                install_dir.display()
+                seiri_core::display_path(&install_dir)
             ));
             cx.notify();
             return;
@@ -254,7 +254,7 @@ impl SeiriShell {
         if !seiri_app::is_install_dir_writable(&install_dir) {
             self.update_state.error = Some(format!(
                 "Install folder '{}' is not writable. Please install manually from Releases.",
-                install_dir.display()
+                seiri_core::display_path(&install_dir)
             ));
             cx.notify();
             return;

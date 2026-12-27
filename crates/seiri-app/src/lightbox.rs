@@ -414,7 +414,7 @@ pub(crate) fn render_lightbox(
                 .px(px(16.))
                 .gap(px(10.))
                 .items_center()
-                .bg(p.titlebar_bg)
+                .bg(p.card_bg.opacity(0.92))
                 .border_b(BORDER)
                 .border_color(p.divider)
                 .child(
@@ -530,7 +530,7 @@ pub(crate) fn render_lightbox(
                             .min_h_0()
                             .p(px(12.))
                             .gap(space::SM)
-                            .bg(p.sidebar_bg)
+                            .bg(p.card_bg.opacity(0.92))
                             .border_l(BORDER)
                             .border_color(p.divider)
                             .overflow_y_scroll()

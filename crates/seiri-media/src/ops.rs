@@ -198,7 +198,7 @@ pub fn reveal_launch(path: &Path) -> Launch {
     {
         Launch {
             program: "explorer".to_string(),
-            args: vec![format!("/select,{}", path.display())],
+            args: vec![format!("/select,{}", seiri_core::display_path(path))],
         }
     }
     #[cfg(not(windows))]
@@ -222,7 +222,7 @@ pub fn open_launch(path: &Path) -> Launch {
                 "/c".to_string(),
                 "start".to_string(),
                 String::new(),
-                path.display().to_string(),
+                seiri_core::display_path(path),
             ],
         }
     }

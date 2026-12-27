@@ -64,7 +64,6 @@ pub(crate) fn render_preview_pane(
         .w(px(width))
         .flex_shrink_0()
         .h_full()
-        .bg(p.sidebar_bg)
         .child(
             // Drag handle for live resizing (`M5-T01`: smoothly reflows River/Masonry).
             div()
@@ -303,7 +302,7 @@ fn render_single_inspector(
                                 div()
                                     .text_xs()
                                     .text_color(p.text_tertiary)
-                                    .child(path.display().to_string()),
+                                    .child(seiri_core::display_path(path)),
                             )
                         }),
                 ),

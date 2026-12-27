@@ -155,20 +155,20 @@ impl Palette {
         let accent_hsla = hex(accent);
         // Keep the signature #192933 base and subtly bias toward the active Windows accent.
         let commandbar = if accent == 0x60CDFF {
-            hexa(0x192933, 0.94)
+            hexa(0x192933, 0.78)
         } else {
-            wash(hexa(0x141D24, 0.94), accent_hsla, 0.14)
+            wash(hexa(0x141D24, 0.78), accent_hsla, 0.14)
         };
         Self {
             dark: true,
             black: false,
-            window_bg: hexa(0x101418, 0.72),
-            titlebar_bg: hexa(0x101418, 0.88),
-            sidebar_bg: hexa(0x0E1518, 0.90),
+            window_bg: hexa(0x101418, 0.36),
+            titlebar_bg: hexa(0x101418, 0.0),
+            sidebar_bg: hexa(0x0E1518, 0.0),
             commandbar_bg: commandbar,
-            content_bg: hexa(0x14181D, 0.82),
+            content_bg: hexa(0x14181D, 0.52),
             card_bg: hex(0x1C2229),
-            bar_bg: hexa(0x101418, 0.92),
+            bar_bg: hexa(0x101418, 0.0),
             tile_bg: hexa(0xFFFFFF, 0.055),
             tile_hover: hexa(0xFFFFFF, 0.095),
             border: hexa(0xFFFFFF, 0.09),
@@ -182,7 +182,7 @@ impl Palette {
             pressed: hexa(0xFFFFFF, 0.11),
             selection: hexa(accent, 0.16),
             selection_border: hexa(accent, 0.58),
-            tab_active: hex(0x1B222A),
+            tab_active: hexa(0x1B222A, 0.72),
             danger: hex(0xFF7B89),
         }
     }
@@ -197,13 +197,13 @@ impl Palette {
         Self {
             dark: false,
             black: false,
-            window_bg: hexa(0xF3F3F3, 0.55),
-            titlebar_bg: hexa(0xEAECEF, 0.84),
-            sidebar_bg: hexa(0xF7F8FA, 0.86),
-            commandbar_bg: wash(hexa(0xF4F6F9, 0.92), accent_hsla, 0.08),
-            content_bg: hexa(0xFFFFFF, 0.78),
+            window_bg: hexa(0xF3F3F3, 0.30),
+            titlebar_bg: hexa(0xEBEBEB, 0.0),
+            sidebar_bg: hexa(0xFFFFFF, 0.0),
+            commandbar_bg: wash(hexa(0xF4F6F9, 0.76), accent_hsla, 0.08),
+            content_bg: hexa(0xFFFFFF, 0.56),
             card_bg: popup_colours::LIGHT,
-            bar_bg: hexa(0xF4F6F9, 0.92),
+            bar_bg: hexa(0xF9F9F9, 0.0),
             tile_bg: hexa(0xFFFFFF, 0.78),
             tile_hover: hexa(0xF9FAFC, 0.92),
             border: hexa(0x000000, 0.08),
@@ -250,7 +250,9 @@ impl Palette {
         }
     }
 
-    /// Apply backdrop opacity rules (solid backdrop makes window surfaces opaque).
+    /// Apply backdrop opacity rules (solid backdrop makes window surfaces opaque;
+    /// material backdrops keep the outer frame, titlebar, sidebar, and footer translucent
+    /// so Windows DWM Mica / Mica Alt / Acrylic shine through cleanly).
     #[must_use]
     pub fn with_backdrop(mut self, backdrop: BackdropMode) -> Self {
         if backdrop.is_solid() || self.black {
@@ -261,6 +263,19 @@ impl Palette {
             self.content_bg.a = 1.0;
             self.bar_bg.a = 1.0;
             self.tab_active.a = 1.0;
+        } else {
+            let max_win_alpha = match backdrop {
+                BackdropMode::Mica => 0.42,
+                BackdropMode::MicaAlt => 0.38,
+                BackdropMode::Acrylic => 0.32,
+                BackdropMode::Solid => 1.0,
+            };
+            self.window_bg.a = self.window_bg.a.min(max_win_alpha);
+            self.titlebar_bg.a = 0.0;
+            self.sidebar_bg.a = 0.0;
+            self.commandbar_bg.a = self.commandbar_bg.a.min(0.80);
+            self.content_bg.a = self.content_bg.a.min(0.56);
+            self.bar_bg.a = 0.0;
         }
         self
     }
@@ -415,8 +430,26 @@ mod tests {
     fn seiri_dark_keeps_signature_shell_colors() {
         let p = Palette::seiri_dark();
         assert!(p.dark);
-        assert_eq!(p.titlebar_bg, hexa(0x101418, 0.88));
-        assert_eq!(p.sidebar_bg, hexa(0x0E1518, 0.90));
+        assert_eq!(p.titlebar_bg, hexa(0x101418, 0.0));
+        assert_eq!(p.sidebar_bg, hexa(0x0E1518, 0.0));
+        assert!(p.window_bg.a < 0.5);
+        assert!(p.content_bg.a < 0.7);
+    }
+
+    #[test]
+    fn material_backdrops_keep_chrome_translucent_and_inset() {
+        for mode in [
+            BackdropMode::Mica,
+            BackdropMode::MicaAlt,
+            BackdropMode::Acrylic,
+        ] {
+            let p = Palette::seiri_dark().with_backdrop(mode);
+            assert_eq!(p.titlebar_bg.a, 0.0);
+            assert_eq!(p.sidebar_bg.a, 0.0);
+            assert_eq!(p.bar_bg.a, 0.0);
+            assert!(p.window_bg.a > 0.0 && p.window_bg.a < 0.5);
+            assert!(p.content_bg.a > 0.0 && p.content_bg.a < 0.7);
+        }
     }
 
     #[test]

@@ -12,7 +12,10 @@ pub use layout::{
     GridLayout, LayoutRect, MasonryLayout, RIVER_GAP_PX, RIVER_UNIT_PX, RiverLayout, RiverRow,
     layout_grid, layout_masonry, layout_river, stored_aspect_ratio,
 };
-pub use media::{MediaItem, MediaKind, MediaUpsert, Rating};
+pub use media::{
+    MediaItem, MediaKind, MediaUpsert, Rating, display_path, strip_verbatim_path,
+    strip_verbatim_str,
+};
 pub use query::{QueryExpr, parse_query, pretty_query};
 pub use settings::{
     AppearanceSettings, BridgeSettings, CacheSettings, CustomModelSetting, ExecutionProvider,

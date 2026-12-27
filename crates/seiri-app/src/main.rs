@@ -35,6 +35,13 @@ mod video_host;
 mod win_dialogs;
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == seiri_media::OPEN_WITH_FOLDER_ARG)
+    {
+        std::process::exit(seiri_media::open_with_folder_helper_main());
+    }
     let guard = seiri_app::init_logging();
     seiri_app::sweep_stale_update_backups();
     let code = dispatch();
