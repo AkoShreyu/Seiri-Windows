@@ -1,0 +1,48 @@
+//! Local AI tagging infrastructure (`M6-T01`–`M6-T03`):
+//! - [`catalog`]: Legacy `ModelCatalog` (WD EVA02-Large v3, WD SwinV2 v3, PixAI v0.9/v1.0, CLIP ViT-B/32) + custom ONNX models.
+//! - [`download`]: Resumable HuggingFace model downloader with byte progress, cancellation & SHA-256 verification.
+//! - [`labels`]: CSV / `config.json` Danbooru tag vocabulary parsers and multi-model Union-Max tag merging.
+//! - [`danbooru`]: Danbooru active alias & implication graph sync into `seiri-db`.
+
+pub mod catalog;
+pub mod danbooru;
+pub mod download;
+pub mod labels;
+
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, thiserror::Error)]
+pub enum TaggerError {
+    #[error("HTTP error: {0}")]
+    Http(String),
+    #[error("checksum mismatch for {file}: expected {expected}, got {actual}")]
+    ChecksumMismatch {
+        file: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("invalid model specification: {0}")]
+    InvalidModel(String),
+    #[error("invalid tag vocabulary: {0}")]
+    InvalidLabels(String),
+    #[error("download cancelled")]
+    Cancelled,
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("database error: {0}")]
+    Db(#[from] seiri_db::DbError),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Directory containing downloaded ONNX model subdirectories under `data_dir`.
+#[must_use]
+pub fn models_directory(data_dir: &Path) -> PathBuf {
+    data_dir.join("models")
+}
+
+/// Subdirectory holding one model (`data_dir/models/<model_id>`).
+#[must_use]
+pub fn model_directory(models_dir: &Path, model_id: &str) -> PathBuf {
+    models_dir.join(model_id)
+}

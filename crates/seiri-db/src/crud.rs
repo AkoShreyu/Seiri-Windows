@@ -543,6 +543,69 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// Batch-upsert Danbooru `tag_aliases` and `tag_implications` in one immediate transaction (`M6-T01`).
+    pub fn upsert_danbooru_graph(
+        &self,
+        aliases: &[(String, String)],
+        implications: &[(String, String)],
+    ) -> Result<(usize, usize), DbError> {
+        self.in_transaction(|db| {
+            let mut alias_stmt = db.conn.prepare(
+                "INSERT INTO tag_aliases (alias_name, canonical_name) VALUES (?1, ?2)
+                 ON CONFLICT(alias_name) DO UPDATE SET canonical_name = excluded.canonical_name",
+            )?;
+            let mut alias_count = 0usize;
+            for (alias, canonical) in aliases {
+                let a = normalize_tag_name(alias);
+                let c = normalize_tag_name(canonical);
+                if a.is_empty() || c.is_empty() || a == c {
+                    continue;
+                }
+                alias_stmt.execute(params![a, c])?;
+                alias_count += 1;
+            }
+            drop(alias_stmt);
+
+            let mut impl_stmt = db.conn.prepare(
+                "INSERT OR IGNORE INTO tag_implications (antecedent, consequent) VALUES (?1, ?2)",
+            )?;
+            let mut impl_count = 0usize;
+            for (ant, cons) in implications {
+                let a = normalize_tag_name(ant);
+                let c = normalize_tag_name(cons);
+                if a.is_empty() || c.is_empty() || a == c {
+                    continue;
+                }
+                impl_stmt.execute(params![a, c])?;
+                impl_count += 1;
+            }
+            Ok((alias_count, impl_count))
+        })
+    }
+
+    /// Aggregate count of stored `tag_aliases` and `tag_implications` rows.
+    pub fn danbooru_graph_counts(&self) -> Result<(usize, usize), DbError> {
+        let aliases: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM tag_aliases", [], |r| r.get(0))?;
+        let impls: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM tag_implications", [], |r| r.get(0))?;
+        Ok((
+            usize::try_from(aliases.max(0)).unwrap_or(0),
+            usize::try_from(impls.max(0)).unwrap_or(0),
+        ))
+    }
+
+    /// Record or clear `tag_error` on a media item after a worker attempt (`M6-T03`).
+    pub fn set_tag_error(&self, media_id: i64, error: Option<&str>) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE media SET tag_error = ?1 WHERE id = ?2",
+            params![error, media_id],
+        )?;
+        Ok(())
+    }
+
     pub fn upsert_embedding(
         &self,
         media_id: i64,

@@ -133,8 +133,84 @@ impl Default for CacheSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExecutionProvider {
+    #[default]
+    Auto,
+    DirectMl,
+    Cpu,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomModelSetting {
+    pub id: String,
+    pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    pub preprocess: String,
+    pub size_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub onnx_rel: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub labels_rel: Option<String>,
+}
+
+impl Default for CustomModelSetting {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            display_name: String::new(),
+            repo: None,
+            preprocess: "WdV3".to_string(),
+            size_bytes: 0,
+            onnx_rel: None,
+            labels_rel: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaggerSettings {
+    pub execution_provider: ExecutionProvider,
+    pub enabled_model_ids: Vec<String>,
+    pub custom_models: Vec<CustomModelSetting>,
+    pub general_threshold: f32,
+    pub character_threshold: f32,
+    pub copyright_threshold: f32,
+    pub artist_threshold: f32,
+    pub meta_threshold: f32,
+    pub max_tags: u32,
+    pub overwrite_existing: bool,
+    pub write_sidecar: bool,
+    pub video_keyframes: u32,
+    pub use_danbooru_aliases: bool,
+}
+
+impl Default for TaggerSettings {
+    fn default() -> Self {
+        Self {
+            execution_provider: ExecutionProvider::Auto,
+            enabled_model_ids: vec!["wd-swinv2-tagger-v3".to_string()],
+            custom_models: Vec::new(),
+            general_threshold: 0.35,
+            character_threshold: 0.85,
+            copyright_threshold: 0.35,
+            artist_threshold: 0.35,
+            meta_threshold: 0.35,
+            max_tags: 128,
+            overwrite_existing: false,
+            write_sidecar: false,
+            video_keyframes: 3,
+            use_danbooru_aliases: true,
+        }
+    }
+}
+
 /// On-disk settings document.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub library: LibrarySettings,
@@ -142,6 +218,7 @@ pub struct Settings {
     pub gallery: GallerySettings,
     pub cache: CacheSettings,
     pub updates: UpdateSettings,
+    pub tagger: TaggerSettings,
 }
 
 /// TOML parse or write failure.

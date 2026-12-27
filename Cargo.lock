@@ -4305,6 +4305,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "seiri-tagger"
+version = "0.1.0-alpha.5"
+dependencies = [
+ "hex",
+ "seiri-core",
+ "seiri-db",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "ureq",
+]
+
+[[package]]
 name = "seiri-ui"
 version = "0.1.0-alpha.5"
 dependencies = [

@@ -1,0 +1,511 @@
+//! Danbooru CSV (`selected_tags.csv`) & HuggingFace `config.json` parsers plus
+//! multi-model Union-Max tag merging (`M6-T01`, `M6-T03`).
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+use seiri_core::{TagCategory, normalize_tag_name};
+use seiri_db::ScoredTag;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::TaggerError;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelTag {
+    pub index: usize,
+    pub tag_id: i64,
+    pub name: String,
+    pub category: TagCategory,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TagThresholdConfig {
+    pub general: f32,
+    pub character: f32,
+    pub copyright: f32,
+    pub artist: f32,
+    pub meta: f32,
+    pub max_tags: usize,
+}
+
+impl Default for TagThresholdConfig {
+    fn default() -> Self {
+        Self {
+            general: 0.35,
+            character: 0.85,
+            copyright: 0.35,
+            artist: 0.35,
+            meta: 0.35,
+            max_tags: 128,
+        }
+    }
+}
+
+impl TagThresholdConfig {
+    #[must_use]
+    pub fn threshold_for(self, category: TagCategory) -> f32 {
+        match category {
+            TagCategory::General => self.general,
+            TagCategory::Character => self.character,
+            TagCategory::Copyright => self.copyright,
+            TagCategory::Artist => self.artist,
+            TagCategory::Meta => self.meta,
+            TagCategory::Rating => 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RatingScore {
+    pub name: String,
+    pub score: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TagResult {
+    pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating: Option<RatingScore>,
+    pub tags: Vec<ModelScoredTag>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelScoredTag {
+    pub name: String,
+    pub category: TagCategory,
+    pub score: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+}
+
+impl From<&ModelScoredTag> for ScoredTag {
+    fn from(value: &ModelScoredTag) -> Self {
+        Self {
+            name: value.name.clone(),
+            category: value.category,
+            confidence: Some(value.score),
+            model_id: value.model_id.clone(),
+        }
+    }
+}
+
+/// Map Danbooru numeric CSV category code (`0,1,3,4,5,9`) to [`TagCategory`].
+#[must_use]
+pub fn danbooru_code_to_category(code: i64) -> TagCategory {
+    match code {
+        1 => TagCategory::Artist,
+        3 => TagCategory::Copyright,
+        4 => TagCategory::Character,
+        5 => TagCategory::Meta,
+        9 => TagCategory::Rating,
+        _ => TagCategory::General,
+    }
+}
+
+/// Load a model's vocabulary from either `selected_tags.csv` or `config.json`.
+///
+/// # Errors
+///
+/// Returns [`TaggerError`] if the file cannot be read or fails validation.
+pub fn load_model_tags(path: &Path) -> Result<Vec<ModelTag>, TaggerError> {
+    parse_labels_file(path)
+}
+
+pub(crate) fn parse_labels_file(path: &Path) -> Result<Vec<ModelTag>, TaggerError> {
+    let text = fs::read_to_string(path)?;
+    let is_json = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if is_json {
+        parse_config_json_tags(&text)
+    } else {
+        parse_selected_tags_csv(&text)
+    }
+}
+
+/// Parse WD v3 / PixAI v0.9 `selected_tags.csv` (matching Legacy `TagCsvParser.cs`).
+///
+/// # Errors
+///
+/// Returns [`TaggerError::InvalidLabels`] when the header lacks a `name` column.
+pub fn parse_selected_tags_csv(csv: &str) -> Result<Vec<ModelTag>, TaggerError> {
+    let normalized = csv.strip_prefix('\u{feff}').unwrap_or(csv);
+    let mut lines = normalized.lines();
+    let Some(header) = lines.next() else {
+        return Ok(Vec::new());
+    };
+    let cols = split_csv_line(header);
+    let col_idx = |wanted: &str| cols.iter().position(|c| c.eq_ignore_ascii_case(wanted));
+    let name_idx = col_idx("name").ok_or_else(|| {
+        TaggerError::InvalidLabels("selected_tags.csv is missing a name column".to_string())
+    })?;
+    let cat_idx = col_idx("category");
+    let count_idx = col_idx("count");
+    let tag_id_idx = col_idx("tag_id");
+
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parts = split_csv_line(line);
+        let raw_name = parts.get(name_idx).map(String::as_str).unwrap_or("");
+        if raw_name.trim().is_empty() {
+            index += 1;
+            continue;
+        }
+        let category = cat_idx
+            .and_then(|i| parts.get(i))
+            .and_then(|s| s.parse::<i64>().ok())
+            .map_or(TagCategory::General, danbooru_code_to_category);
+        let tag_id = tag_id_idx
+            .and_then(|i| parts.get(i))
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(index as i64);
+        let count = count_idx
+            .and_then(|i| parts.get(i))
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        out.push(ModelTag {
+            index,
+            tag_id,
+            name: normalize_tag_name(raw_name),
+            category,
+            count,
+        });
+        index += 1;
+    }
+    Ok(out)
+}
+
+/// Parse PixAI v1.0 HuggingFace `config.json` (`tags` + `tags_split`, matching `TagConfigParser.cs`).
+///
+/// # Errors
+///
+/// Returns [`TaggerError::InvalidLabels`] on missing/mismatched `tags` or `tags_split`.
+pub fn parse_config_json_tags(json: &str) -> Result<Vec<ModelTag>, TaggerError> {
+    if json.trim().is_empty() {
+        return Err(TaggerError::InvalidLabels(
+            "config.json is empty".to_string(),
+        ));
+    }
+    let root: Value = serde_json::from_str(json)?;
+    let raw_tags = root
+        .get("tags")
+        .and_then(Value::as_array)
+        .ok_or_else(|| TaggerError::InvalidLabels("config.json is missing tags".to_string()))?;
+    let splits = root
+        .get("tags_split")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            TaggerError::InvalidLabels("config.json is missing tags_split".to_string())
+        })?;
+    if raw_tags.is_empty() {
+        return Err(TaggerError::InvalidLabels(
+            "config.json has no tags".to_string(),
+        ));
+    }
+
+    let mut parsed_splits = Vec::with_capacity(splits.len());
+    let mut total = 0usize;
+    for pair in splits {
+        let arr = pair
+            .as_array()
+            .ok_or_else(|| TaggerError::InvalidLabels("malformed tags_split entry".to_string()))?;
+        if arr.len() < 2 {
+            return Err(TaggerError::InvalidLabels(
+                "tags_split entry must have [category, count]".to_string(),
+            ));
+        }
+        let cat_name = arr[0].as_str().unwrap_or("");
+        let count_i64 = arr[1].as_i64().ok_or_else(|| {
+            TaggerError::InvalidLabels("tags_split count is not an integer".to_string())
+        })?;
+        if count_i64 < 0 {
+            return Err(TaggerError::InvalidLabels(format!(
+                "negative tags_split count for '{cat_name}'"
+            )));
+        }
+        let count = usize::try_from(count_i64).unwrap_or(0);
+        total += count;
+        parsed_splits.push((map_config_category(cat_name), count));
+    }
+    if total != raw_tags.len() {
+        return Err(TaggerError::InvalidLabels(format!(
+            "tags_split sum ({total}) does not match tags length ({})",
+            raw_tags.len()
+        )));
+    }
+
+    let mut out = Vec::with_capacity(raw_tags.len());
+    let mut idx = 0usize;
+    for (category, count) in parsed_splits {
+        for _ in 0..count {
+            let raw = raw_tags[idx].as_str().unwrap_or("");
+            let name = if category == TagCategory::Rating {
+                normalize_rating_name(raw)
+            } else {
+                normalize_tag_name(raw)
+            };
+            out.push(ModelTag {
+                index: idx,
+                tag_id: idx as i64,
+                name,
+                category,
+                count: 0,
+            });
+            idx += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn map_config_category(raw: &str) -> TagCategory {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "character" => TagCategory::Character,
+        "copyright" => TagCategory::Copyright,
+        "artist" => TagCategory::Artist,
+        "meta" => TagCategory::Meta,
+        "rating" => TagCategory::Rating,
+        _ => TagCategory::General,
+    }
+}
+
+fn normalize_rating_name(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "rating:g" | "general" => "general".to_string(),
+        "rating:s" | "sensitive" => "sensitive".to_string(),
+        "rating:q" | "questionable" => "questionable".to_string(),
+        "rating:e" | "explicit" => "explicit".to_string(),
+        other => normalize_tag_name(other.strip_prefix("rating:").unwrap_or(other)),
+    }
+}
+
+/// Convert raw model logits/probabilities into scored tags filtered by category thresholds.
+#[must_use]
+pub fn scores_to_tag_result(
+    model_id: &str,
+    scores: &[f32],
+    vocabulary: &[ModelTag],
+    thresholds: TagThresholdConfig,
+) -> TagResult {
+    let mut rating: Option<RatingScore> = None;
+    let mut kept = Vec::new();
+    for tag in vocabulary {
+        let Some(&score) = scores.get(tag.index) else {
+            continue;
+        };
+        if tag.category == TagCategory::Rating {
+            if rating.as_ref().is_none_or(|r| score > r.score) {
+                rating = Some(RatingScore {
+                    name: normalize_rating_name(&tag.name),
+                    score,
+                    model_id: Some(model_id.to_string()),
+                });
+            }
+            continue;
+        }
+        let thresh = thresholds.threshold_for(tag.category);
+        if score < thresh || tag.name.is_empty() {
+            continue;
+        }
+        kept.push(ModelScoredTag {
+            name: tag.name.clone(),
+            category: tag.category,
+            score,
+            model_id: Some(model_id.to_string()),
+        });
+    }
+    cap_tag_result(
+        TagResult {
+            model_id: model_id.to_string(),
+            rating,
+            tags: kept,
+        },
+        thresholds.max_tags,
+    )
+}
+
+/// Combine multiple model outputs (or multi-frame video samples) using **Union-Max** (`M6-T03`).
+#[must_use]
+pub fn union_max_tag_results(results: &[TagResult], max_tags: usize) -> TagResult {
+    if results.is_empty() {
+        return TagResult {
+            model_id: "merge".to_string(),
+            rating: None,
+            tags: Vec::new(),
+        };
+    }
+    if results.len() == 1 {
+        return cap_tag_result(results[0].clone(), max_tags);
+    }
+
+    let mut best_rating: Option<RatingScore> = None;
+    let mut by_name: HashMap<String, ModelScoredTag> = HashMap::new();
+    let mut model_ids = Vec::with_capacity(results.len());
+
+    for res in results {
+        if !res.model_id.is_empty() && !model_ids.contains(&res.model_id) {
+            model_ids.push(res.model_id.clone());
+        }
+        if let Some(ref r) = res.rating
+            && best_rating.as_ref().is_none_or(|cur| r.score > cur.score)
+        {
+            best_rating = Some(r.clone());
+        }
+        for tag in &res.tags {
+            if tag.category == TagCategory::Rating {
+                continue;
+            }
+            let key = tag.name.to_ascii_lowercase();
+            match by_name.get_mut(&key) {
+                Some(existing) => {
+                    if tag.score > existing.score {
+                        *existing = tag.clone();
+                    }
+                }
+                None => {
+                    by_name.insert(key, tag.clone());
+                }
+            }
+        }
+    }
+
+    cap_tag_result(
+        TagResult {
+            model_id: model_ids.join("+"),
+            rating: best_rating,
+            tags: by_name.into_values().collect(),
+        },
+        max_tags,
+    )
+}
+
+/// Sort tags descending by score (breaking ties deterministically by name) and clamp to `[1, 128]`.
+#[must_use]
+pub fn cap_tag_result(mut result: TagResult, max_tags: usize) -> TagResult {
+    let cap = max_tags.clamp(1, 128);
+    result.tags.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    result.tags.truncate(cap);
+    result
+}
+
+pub(crate) fn split_csv_line(line: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if in_quotes => {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            }
+            '"' if cur.trim().is_empty() => {
+                cur.clear();
+                in_quotes = true;
+            }
+            ',' if !in_quotes => {
+                parts.push(cur.trim().to_string());
+                cur.clear();
+            }
+            other => cur.push(other),
+        }
+    }
+    parts.push(cur.trim().to_string());
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_and_config_parsers_map_categories_and_ratings() {
+        let csv = "tag_id,name,category,count\n\
+                   999,rating:sensitive,9,10\n\
+                   100,hatsune_miku,4,500\n\
+                   200,1girl,0,1000\n\
+                   300,vocaloid,3,800\n";
+        let parsed = parse_selected_tags_csv(csv).unwrap();
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].category, TagCategory::Rating);
+        assert_eq!(parsed[1].name, "hatsune miku");
+        assert_eq!(parsed[1].category, TagCategory::Character);
+        assert_eq!(parsed[3].category, TagCategory::Copyright);
+
+        let cfg = r#"{
+          "tags": ["rating:e", "rem_(re:zero)", "blue_hair", "crying_artist", "highres"],
+          "tags_split": [["rating", 1], ["character", 1], ["general", 1], ["artist", 1], ["meta", 1]]
+        }"#;
+        let cfg_tags = parse_config_json_tags(cfg).unwrap();
+        assert_eq!(cfg_tags[0].name, "explicit");
+        assert_eq!(cfg_tags[0].category, TagCategory::Rating);
+        assert_eq!(cfg_tags[1].category, TagCategory::Character);
+        assert_eq!(cfg_tags[2].name, "blue hair");
+        assert_eq!(cfg_tags[3].category, TagCategory::Artist);
+        assert_eq!(cfg_tags[4].category, TagCategory::Meta);
+    }
+
+    #[test]
+    fn union_max_keeps_highest_score_and_preserves_top_rating() {
+        let r1 = TagResult {
+            model_id: "m1".to_string(),
+            rating: Some(RatingScore {
+                name: "general".to_string(),
+                score: 0.70,
+                model_id: Some("m1".to_string()),
+            }),
+            tags: vec![
+                ModelScoredTag {
+                    name: "1girl".to_string(),
+                    category: TagCategory::General,
+                    score: 0.61,
+                    model_id: Some("m1".to_string()),
+                },
+                ModelScoredTag {
+                    name: "smile".to_string(),
+                    category: TagCategory::General,
+                    score: 0.80,
+                    model_id: Some("m1".to_string()),
+                },
+            ],
+        };
+        let r2 = TagResult {
+            model_id: "m2".to_string(),
+            rating: Some(RatingScore {
+                name: "sensitive".to_string(),
+                score: 0.91,
+                model_id: Some("m2".to_string()),
+            }),
+            tags: vec![ModelScoredTag {
+                name: "1girl".to_string(),
+                category: TagCategory::General,
+                score: 0.93,
+                model_id: Some("m2".to_string()),
+            }],
+        };
+        let merged = union_max_tag_results(&[r1, r2], 128);
+        assert_eq!(merged.rating.unwrap().name, "sensitive");
+        let girl = merged.tags.iter().find(|t| t.name == "1girl").unwrap();
+        assert!((girl.score - 0.93).abs() < 1e-6);
+        assert_eq!(girl.model_id.as_deref(), Some("m2"));
+    }
+}
