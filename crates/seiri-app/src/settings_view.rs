@@ -144,18 +144,38 @@ pub fn render_settings(
                 p,
                 cx.listener(|this, _, _, cx| this.add_folder_via_picker(cx)),
             ))
-            .child(action_chip(
-                "settings-rescan-all",
-                if shell.scanning {
-                    "Scanning…"
-                } else {
-                    "Rescan All"
-                },
-                IconName::RefreshCw,
-                false,
-                p,
-                cx.listener(|this, _, _, cx| this.trigger_rescan(None, cx)),
-            )),
+            .child(
+                h_flex()
+                    .id("settings-rescan-all")
+                    .role(Role::Button)
+                    .h(px(30.))
+                    .px(px(10.))
+                    .gap(px(6.))
+                    .rounded(radius::SMALL)
+                    .bg(p.hover)
+                    .border(BORDER)
+                    .border_color(p.border)
+                    .text_xs()
+                    .text_color(p.text)
+                    .when(
+                        shell.scanning || shell.settings.library.roots.is_empty(),
+                        |d| d.opacity(0.45),
+                    )
+                    .when(
+                        !shell.scanning && !shell.settings.library.roots.is_empty(),
+                        |d| {
+                            d.cursor_pointer().hover(|s| s.bg(p.pressed)).on_click(
+                                cx.listener(|this, _, _, cx| this.trigger_rescan(None, cx)),
+                            )
+                        },
+                    )
+                    .child(Icon::new(IconName::RefreshCw).size(icon::XS))
+                    .child(if shell.scanning {
+                        "Scanning…"
+                    } else {
+                        "Rescan All"
+                    }),
+            ),
     );
     content = content.child(folders_card);
 
@@ -416,11 +436,23 @@ pub fn render_settings(
     )
     .child(
         h_flex()
-            .gap(px(16.))
+            .gap(px(10.))
             .flex_wrap()
+            .items_center()
             .child(div().text_sm().text_color(p.text).child(format!("Seiri for Windows v{}", seiri_core::VERSION)))
             .child(div().text_xs().text_color(p.text_secondary).child(format!("Renderer: D3D11 · {}", shell.gpu_adapter)))
-            .child(div().text_xs().text_color(p.text_secondary).child("SQLite Schema: v6")),
+            .child(div().text_xs().text_color(p.text_secondary).child("SQLite Schema: v6"))
+            .child(action_chip(
+                "settings-shortcuts-btn",
+                "Keyboard Shortcuts (F1)",
+                IconName::Keyboard,
+                false,
+                p,
+                cx.listener(|this, _, _, cx| {
+                    this.shortcuts_open = true;
+                    cx.notify();
+                }),
+            )),
     )
     .child(
         div()

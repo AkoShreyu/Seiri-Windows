@@ -73,6 +73,7 @@ gpui::actions!(
         RecycleSelected,
         PermanentDeleteSelected,
         DismissOverlay,
+        ToggleShortcuts,
         SelectAll,
         NavLeft,
         NavRight,
@@ -102,6 +103,10 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("delete", RecycleSelected, ctx),
         KeyBinding::new("shift-delete", PermanentDeleteSelected, ctx),
         KeyBinding::new("escape", DismissOverlay, ctx),
+        KeyBinding::new("f1", ToggleShortcuts, ctx),
+        KeyBinding::new("ctrl-/", ToggleShortcuts, ctx),
+        KeyBinding::new("?", ToggleShortcuts, gallery),
+        KeyBinding::new("?", ToggleShortcuts, Some("SeiriLightbox")),
         KeyBinding::new("ctrl-a", SelectAll, gallery),
         KeyBinding::new("space", OpenLightboxAction, gallery),
         KeyBinding::new("enter", OpenLightboxAction, gallery),
@@ -177,6 +182,7 @@ pub struct SeiriShell {
 
     pub(crate) open_menu: Option<OpenMenu>,
     pub(crate) confirm_delete: Option<ConfirmPermanentDelete>,
+    pub(crate) shortcuts_open: bool,
     pub(crate) preview_sidecar: Option<(i64, PathBuf, Vec<SidecarTag>)>,
     pub(crate) preview_inspector: Option<(i64, InspectorData)>,
     pub(crate) preview_image: Option<(i64, Arc<RenderImage>)>,
@@ -378,6 +384,7 @@ impl SeiriShell {
             preview_scroll: ScrollHandle::new(),
             open_menu: None,
             confirm_delete: None,
+            shortcuts_open: false,
             preview_sidecar: None,
             preview_inspector: None,
             preview_image: None,
@@ -1124,7 +1131,8 @@ impl SeiriShell {
     }
 
     fn sync_video_overlay(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let occluded = self.open_menu.is_some() || self.confirm_delete.is_some();
+        let occluded =
+            self.open_menu.is_some() || self.confirm_delete.is_some() || self.shortcuts_open;
         let owner = video_host::owner_hwnd(window).unwrap_or(0);
         if occluded || owner == 0 {
             video_host::hide_immediate();
@@ -2030,11 +2038,13 @@ impl SeiriShell {
                             h_flex()
                                 .id(("tab-close", tab.id))
                                 .role(Role::Button)
+                                .aria_label("Close tab")
                                 .size(px(18.))
                                 .justify_center()
                                 .rounded(radius::SMALL)
                                 .text_color(p.text_tertiary)
                                 .hover(move |s| s.bg(hover_bg).text_color(p.text))
+                                .tooltip(|_, cx| seiri_ui::tooltip::label("Close tab (Ctrl+W)", cx))
                                 .child(Icon::new(IconName::X).size(icon::XS))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -2538,26 +2548,32 @@ impl SeiriShell {
                     )
                     .child(slider)
                     .child(sep())
-                    .child(dropdown_btn(
-                        "cb-sort",
-                        IconName::ArrowUpDown,
-                        format!("{} {}", tab.sort_key.label(), tab.sort_dir.arrow()).into(),
-                        sort_bounds,
-                        tab.sort_key != SortKey::DateTaken || tab.sort_dir != SortDir::Desc,
-                        Self::open_sort_menu,
-                    ))
-                    .child(dropdown_btn(
-                        "cb-group",
-                        IconName::Layers,
-                        if tab.group_by == GroupMode::None {
-                            "Group".into()
-                        } else {
-                            tab.group_by.label().into()
-                        },
-                        group_bounds,
-                        tab.group_by != GroupMode::None,
-                        Self::open_group_menu,
-                    ))
+                    .child(
+                        dropdown_btn(
+                            "cb-sort",
+                            IconName::ArrowUpDown,
+                            format!("{} {}", tab.sort_key.label(), tab.sort_dir.arrow()).into(),
+                            sort_bounds,
+                            tab.sort_key != SortKey::DateTaken || tab.sort_dir != SortDir::Desc,
+                            Self::open_sort_menu,
+                        )
+                        .tooltip(|_, cx| seiri_ui::tooltip::label("Sort items & direction", cx)),
+                    )
+                    .child(
+                        dropdown_btn(
+                            "cb-group",
+                            IconName::Layers,
+                            if tab.group_by == GroupMode::None {
+                                "Group".into()
+                            } else {
+                                tab.group_by.label().into()
+                            },
+                            group_bounds,
+                            tab.group_by != GroupMode::None,
+                            Self::open_group_menu,
+                        )
+                        .tooltip(|_, cx| seiri_ui::tooltip::label("Group items", cx)),
+                    )
                     .child(sep())
                     .child(quick_toggle(
                         "qf-fav",
@@ -2592,15 +2608,42 @@ impl SeiriShell {
                             this.reload_active_tab(cx);
                         },
                     ))
-                    .child(dropdown_btn(
-                        "qf-rating",
-                        IconName::ShieldCheck,
-                        tab.filters.rating.label().into(),
-                        rating_bounds,
-                        tab.filters.rating != RatingFilter::All,
-                        Self::open_rating_menu,
-                    ))
+                    .child(
+                        dropdown_btn(
+                            "qf-rating",
+                            IconName::ShieldCheck,
+                            tab.filters.rating.label().into(),
+                            rating_bounds,
+                            tab.filters.rating != RatingFilter::All,
+                            Self::open_rating_menu,
+                        )
+                        .tooltip(|_, cx| seiri_ui::tooltip::label("Filter by Danbooru rating", cx)),
+                    )
                     .child(div().flex_1())
+                    .child(
+                        toggles
+                            .button(
+                                "cb-shortcuts-btn",
+                                "Keyboard shortcuts",
+                                self.shortcuts_open,
+                                true,
+                                Some(
+                                    Icon::new(IconName::Keyboard)
+                                        .size(icon::SM)
+                                        .into_any_element(),
+                                ),
+                                cx.listener(|this, _, _, cx| {
+                                    this.shortcuts_open = !this.shortcuts_open;
+                                    cx.notify();
+                                }),
+                            )
+                            .flex_shrink_0()
+                            .h(px(28.))
+                            .w(px(32.))
+                            .tooltip(|_, cx| {
+                                seiri_ui::tooltip::label("Keyboard shortcuts (F1 / ?)", cx)
+                            }),
+                    )
                     .child(
                         toggles
                             .button(
@@ -3303,56 +3346,85 @@ impl SeiriShell {
                 .overflow_hidden()
                 .key_context("SeiriGallery")
                 .track_focus(&self.gallery_focus)
+                .focus_visible(|s| s.border(BORDER).border_color(p.accent))
                 .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
-                    if this.confirm_delete.is_none() && this.lightbox.is_none() {
+                    if this.confirm_delete.is_none()
+                        && this.lightbox.is_none()
+                        && !this.shortcuts_open
+                    {
                         this.select_all_visible(cx);
                     }
                 }))
                 .on_action(cx.listener(|this, _: &OpenLightboxAction, window, cx| {
                     if this.confirm_delete.is_none()
                         && this.lightbox.is_none()
+                        && !this.shortcuts_open
                         && let Some(id) = this.primary_selected_item().map(|i| i.id)
                     {
                         this.open_lightbox_for(id, window, cx);
                     }
                 }))
                 .on_action(cx.listener(|this, _: &NavLeft, _, cx| {
-                    if this.confirm_delete.is_none() && this.lightbox.is_none() {
+                    if this.confirm_delete.is_none()
+                        && this.lightbox.is_none()
+                        && !this.shortcuts_open
+                    {
                         this.navigate_gallery(-1, 0, false, cx);
                     }
                 }))
                 .on_action(cx.listener(|this, _: &NavRight, _, cx| {
-                    if this.confirm_delete.is_none() && this.lightbox.is_none() {
+                    if this.confirm_delete.is_none()
+                        && this.lightbox.is_none()
+                        && !this.shortcuts_open
+                    {
                         this.navigate_gallery(1, 0, false, cx);
                     }
                 }))
                 .on_action(cx.listener(|this, _: &NavUp, _, cx| {
-                    if this.confirm_delete.is_none() && this.lightbox.is_none() {
+                    if this.confirm_delete.is_none()
+                        && this.lightbox.is_none()
+                        && !this.shortcuts_open
+                    {
                         this.navigate_gallery(0, -1, false, cx);
                     }
                 }))
                 .on_action(cx.listener(|this, _: &NavDown, _, cx| {
-                    if this.confirm_delete.is_none() && this.lightbox.is_none() {
+                    if this.confirm_delete.is_none()
+                        && this.lightbox.is_none()
+                        && !this.shortcuts_open
+                    {
                         this.navigate_gallery(0, 1, false, cx);
                     }
                 }))
                 .on_action(cx.listener(|this, _: &ExtendLeft, _, cx| {
-                    if this.confirm_delete.is_none() && this.lightbox.is_none() {
+                    if this.confirm_delete.is_none()
+                        && this.lightbox.is_none()
+                        && !this.shortcuts_open
+                    {
                         this.navigate_gallery(-1, 0, true, cx);
                     }
                 }))
                 .on_action(cx.listener(|this, _: &ExtendRight, _, cx| {
-                    if this.confirm_delete.is_none() && this.lightbox.is_none() {
+                    if this.confirm_delete.is_none()
+                        && this.lightbox.is_none()
+                        && !this.shortcuts_open
+                    {
                         this.navigate_gallery(1, 0, true, cx);
                     }
                 }))
                 .on_action(cx.listener(|this, _: &ExtendUp, _, cx| {
-                    if this.confirm_delete.is_none() && this.lightbox.is_none() {
+                    if this.confirm_delete.is_none()
+                        && this.lightbox.is_none()
+                        && !this.shortcuts_open
+                    {
                         this.navigate_gallery(0, -1, true, cx);
                     }
                 }))
                 .on_action(cx.listener(|this, _: &ExtendDown, _, cx| {
-                    if this.confirm_delete.is_none() && this.lightbox.is_none() {
+                    if this.confirm_delete.is_none()
+                        && this.lightbox.is_none()
+                        && !this.shortcuts_open
+                    {
                         this.navigate_gallery(0, 1, true, cx);
                     }
                 }))
@@ -3541,6 +3613,8 @@ impl SeiriShell {
 
         div()
             .id("perm-delete-veil")
+            .role(Role::Dialog)
+            .aria_label("Confirm permanent delete")
             .absolute()
             .inset_0()
             .occlude()
@@ -3700,7 +3774,7 @@ impl Render for SeiriShell {
                 this.trigger_rescan(None, cx);
             }))
             .on_action(cx.listener(|this, _: &RecycleSelected, _, cx| {
-                if this.confirm_delete.is_some() {
+                if this.confirm_delete.is_some() || this.shortcuts_open {
                     return;
                 }
                 let items = this.selected_items_with_paths();
@@ -3709,7 +3783,7 @@ impl Render for SeiriShell {
                 }
             }))
             .on_action(cx.listener(|this, _: &PermanentDeleteSelected, _, cx| {
-                if this.confirm_delete.is_some() {
+                if this.confirm_delete.is_some() || this.shortcuts_open {
                     return;
                 }
                 let items = this.selected_items_with_paths();
@@ -3718,8 +3792,19 @@ impl Render for SeiriShell {
                     cx.notify();
                 }
             }))
+            .on_action(cx.listener(|this, _: &ToggleShortcuts, _, cx| {
+                this.shortcuts_open = !this.shortcuts_open;
+                if this.shortcuts_open {
+                    this.open_menu = None;
+                    this.search_popup_open = false;
+                }
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &DismissOverlay, _, cx| {
-                if this.confirm_delete.take().is_some()
+                if this.shortcuts_open {
+                    this.shortcuts_open = false;
+                    cx.notify();
+                } else if this.confirm_delete.take().is_some()
                     || this.open_menu.take().is_some()
                     || this.search_popup_open
                 {
@@ -3867,6 +3952,9 @@ impl Render for SeiriShell {
             })
             .when_some(self.confirm_delete.as_ref(), |d, confirm| {
                 d.child(self.render_delete_confirm(confirm, &p, cx))
+            })
+            .when(self.shortcuts_open, |d| {
+                d.child(crate::shortcuts::render_shortcuts_modal(self, &p, cx))
             })
     }
 }

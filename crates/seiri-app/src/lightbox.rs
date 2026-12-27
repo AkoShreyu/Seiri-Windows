@@ -320,9 +320,15 @@ pub(crate) fn render_lightbox(
             .into_any_element()
     };
 
-    let nav_btn = |id: &'static str, icon_name: IconName, delta: isize| {
+    let nav_btn = |id: &'static str,
+                   label: &'static str,
+                   hint: &'static str,
+                   icon_name: IconName,
+                   delta: isize| {
         div()
             .id(id)
+            .role(gpui::Role::Button)
+            .aria_label(label)
             .size(px(36.))
             .rounded_full()
             .bg(hsla(0., 0., 0., 0.56))
@@ -331,16 +337,20 @@ pub(crate) fn render_lightbox(
             .flex()
             .items_center()
             .justify_center()
-            .cursor_pointer()
-            .hover(|s| s.bg(hsla(0., 0., 0., 0.78)))
+            .when(total <= 1, |d| d.opacity(0.35))
+            .when(total > 1, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(hsla(0., 0., 0., 0.78)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.step_lightbox(delta, window, cx);
+                    }))
+            })
+            .tooltip(move |_, cx| seiri_ui::tooltip::label(hint, cx))
             .child(
                 Icon::new(icon_name)
                     .size(icon::MD)
                     .text_color(hsla(0., 0., 1., 0.92)),
             )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.step_lightbox(delta, window, cx);
-            }))
     };
 
     let inspector = shell
@@ -489,14 +499,26 @@ pub(crate) fn render_lightbox(
                                 .absolute()
                                 .left(px(14.))
                                 .top(gpui::relative(0.5))
-                                .child(nav_btn("lb-prev", IconName::ChevronLeft, -1)),
+                                .child(nav_btn(
+                                    "lb-prev",
+                                    "Previous item",
+                                    "Previous item (Left / PageUp)",
+                                    IconName::ChevronLeft,
+                                    -1,
+                                )),
                         )
                         .child(
                             div()
                                 .absolute()
                                 .right(px(14.))
                                 .top(gpui::relative(0.5))
-                                .child(nav_btn("lb-next", IconName::ChevronRight, 1)),
+                                .child(nav_btn(
+                                    "lb-next",
+                                    "Next item",
+                                    "Next item (Right / PageDown)",
+                                    IconName::ChevronRight,
+                                    1,
+                                )),
                         ),
                 )
                 .when(drawer_open, |d| {

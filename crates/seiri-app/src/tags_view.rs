@@ -191,6 +191,8 @@ pub(crate) fn render_tags_explorer(
                                 .child(
                                     div()
                                         .id(("tag-exc", (start + offset) as u64))
+                                        .role(gpui::Role::Button)
+                                        .aria_label("Exclude tag")
                                         .w(px(24.))
                                         .h(px(26.))
                                         .rounded(radius::SMALL)
@@ -201,6 +203,9 @@ pub(crate) fn render_tags_explorer(
                                         .text_color(p.text_secondary)
                                         .cursor_pointer()
                                         .hover(|s| s.bg(p.hover).text_color(p.danger))
+                                        .tooltip(|_, cx| {
+                                            seiri_ui::tooltip::label("Exclude tag (-tag)", cx)
+                                        })
                                         .child("−")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             let next = append_query_term(
@@ -273,6 +278,8 @@ pub(crate) fn render_tags_explorer(
                                 .child(
                                     div()
                                         .id(("tag-inc", (start + offset) as u64))
+                                        .role(gpui::Role::Button)
+                                        .aria_label("Include tag")
                                         .w(px(24.))
                                         .h(px(26.))
                                         .rounded(radius::SMALL)
@@ -283,6 +290,9 @@ pub(crate) fn render_tags_explorer(
                                         .text_color(p.text_secondary)
                                         .cursor_pointer()
                                         .hover(|s| s.bg(p.hover).text_color(p.accent))
+                                        .tooltip(|_, cx| {
+                                            seiri_ui::tooltip::label("Add tag to search", cx)
+                                        })
                                         .child("+")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             let next = append_query_term(

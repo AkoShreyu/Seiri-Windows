@@ -109,6 +109,8 @@ pub(crate) fn render_preview_pane(
                         .child(
                             div()
                                 .id("close-preview-pane")
+                                .role(gpui::Role::Button)
+                                .aria_label("Close Preview Pane")
                                 .size(px(24.))
                                 .rounded(radius::SMALL)
                                 .flex()
@@ -116,6 +118,9 @@ pub(crate) fn render_preview_pane(
                                 .justify_center()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(p.hover))
+                                .tooltip(|_, cx| {
+                                    seiri_ui::tooltip::label("Close Preview Pane (Ctrl+P)", cx)
+                                })
                                 .child(
                                     Icon::new(IconName::X)
                                         .size(icon::XS)
@@ -829,6 +834,8 @@ pub(crate) fn render_tags_section(
                         d.child(
                             div()
                                 .id(("pv-chip-del", (cat as usize) * 10_000 + ix))
+                                .role(gpui::Role::Button)
+                                .aria_label("Remove tag")
                                 .size(px(16.))
                                 .rounded(px(3.))
                                 .flex()
@@ -836,6 +843,7 @@ pub(crate) fn render_tags_section(
                                 .justify_center()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(p.pressed))
+                                .tooltip(|_, cx| seiri_ui::tooltip::label("Remove tag", cx))
                                 .child(
                                     Icon::new(IconName::X)
                                         .size(px(10.))

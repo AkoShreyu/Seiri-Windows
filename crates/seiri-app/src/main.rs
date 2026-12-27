@@ -20,6 +20,8 @@ mod settings_view;
 #[cfg(windows)]
 mod shell;
 #[cfg(windows)]
+mod shortcuts;
+#[cfg(windows)]
 mod tagging_view;
 #[cfg(windows)]
 mod tags_view;
