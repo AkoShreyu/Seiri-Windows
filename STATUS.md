@@ -1,8 +1,8 @@
 # STATUS.md — Live Multi-Agent Tracker
 
-> **Last Updated:** 2026-12-27 12:26 IST (2026-12-27 06:56 UTC)  
+> **Last Updated:** 2026-12-27 13:30 IST (2026-12-27 08:00 UTC)  
 > **Current Version:** `0.1.0-alpha.5` (first testable Windows pre-release tagged `v0.1.0-alpha.5`)  
-> **Current Milestone:** `M6 — Local AI Tagging Worker (ONNX + DirectML) & Tag UI` (M0–M5 complete; `v0.1.0-alpha.5` released)
+> **Current Milestone:** `M6 Complete` (M0–M6 complete; ready for `0.2.0-beta.0` cut / `M7`)
 
 ---
 
@@ -26,7 +26,7 @@
 | **M3** | `seiri-ui` Kit, Theme System & Fluent Shell | Complete | 5 / 5 | `0.1.0-alpha.3` |
 | **M4** | Gallery Views (Grid, River, Masonry) & Search UX | Complete | 5 / 5 | `0.1.0-alpha.4` |
 | **M5** | Preview Pane, Overlay-HWND Video, Lightbox & In-App Updater | Complete | 7 / 7 | `0.1.0-alpha.5` (**first testable release**) |
-| **M6** | Local AI Tagging Worker (ONNX + DirectML) & Tag UI | Not Started | 0 / 5 | `0.2.0-beta.0` |
+| **M6** | Local AI Tagging Worker (ONNX + DirectML) & Tag UI | Complete | 5 / 5 | `0.2.0-beta.0` |
 | **M7** | `seiri-bridge` Android Companion Protocol Parity | Not Started | 0 / 3 | `0.2.0-beta.1` |
 | **M8** | Packaging, Legacy Migration, Polish & v1.0 Release | Not Started | 0 / 4 | `1.0.0` |
 | **M9** | *(Deferred)* Natural-Language-to-Danbooru-Tags Search | Deferred | 0 / 3 | `1.1.0+` |
@@ -66,6 +66,11 @@
 | `M5-T05` | Extend `.github/workflows/release.yml` to verify `seiri.exe` + `seiri-update-helper.exe`, build `Seiri-Windows-v<ver>-x86_64-portable.zip`, generate & verify `SHA256SUMS.txt`, mark prerelease on `-` | Antigravity | `1f97813` | 2026-12-27 | Workflow YAML validated; zip + `SHA256SUMS.txt` format covered by `seiri-updater` tests |
 | `M5-T06` | Pure-Rust `crates/seiri-updater`: GitHub Releases list API + `User-Agent`, SemVer vs `CARGO_PKG_VERSION`, Pre-release/Stable channel filtering, SHA-256 verification (delete on mismatch), safe zip staging, `UpdateBackend` trait | Antigravity | `1f97813` | 2026-12-27 | `cargo clippy -p seiri-updater --all-targets -- -D warnings` clean; `cargo test -p seiri-updater` (5 passed including local HTTP `TcpListener` tests) |
 | `M5-T07` | `crates/seiri-update-helper` (`seiri-update-helper.exe`: PID wait, writability check, `*.old` backup + rollback swap, relaunch, `%LOCALAPPDATA%\Seiri\logs`), Settings -> Updates UI, non-blocking shell banner, WAL/watcher/video-host shutdown handoff & Windows E2E test | Antigravity | `8ef6d9d` | 2026-12-27 | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (270 passed incl. 2 `seiri-update-helper` E2E tests), live `seiri.exe` window launch (`HWND=854364`) |
+| `M6-T01` | `crates/seiri-tagger` (`ModelCatalog` w/ 5 built-in models + custom ONNX models, resumable HuggingFace downloader w/ SHA-256, Danbooru `tag_aliases` & `tag_implications` sync, `TaggerSettings`) | Antigravity | `af37723` | 2026-12-27 | `cargo clippy -p seiri-core -p seiri-db -p seiri-tagger --all-targets -- -D warnings` clean; `cargo test -p seiri-tagger` (8 passed incl. Range 206, SHA mismatch, Danbooru HTTP sync & custom ONNX registration) |
+| `M6-T02` | `crates/seiri-tagger-worker` (`ort` + DirectML EP on Windows w/ CPU fallback), `OnnxDmlSanitizer` (`Reshape` `allowzero` strip), `WdV3`/`PixaiV09`/`PixaiV10`/`Clip224` preprocessors & `seiri-media` video keyframe extraction | Antigravity | `19c0ea9` | 2026-12-27 | `cargo clippy -p seiri-media -p seiri-tagger -p seiri-tagger-worker --all-targets -- -D warnings` clean; `cargo test -p seiri-tagger` (12 passed) & `cargo test -p seiri-tagger-worker` (1 real ORT session test passed) |
+| `M6-T03` | Worker IPC supervisor (`WorkerSupervisor` + stdio JSON-lines), batch queue manager (pause/resume/cancel/priority, crash restart recovery), Union-Max merge preserving `source = 'manual'`, & CLIP batch indexing | Antigravity | `8063d0d` | 2026-12-27 | `cargo clippy -p seiri-tagger --all-targets -- -D warnings` clean; `cargo test -p seiri-tagger` (12 unit + 3 `supervisor_queue` integration tests incl. 500-item manual-preservation retag & mid-batch crash recovery) |
+| `M6-T04` | Tagging Queue & Model Manager UI in `seiri-app` (model download/delete/enable, custom ONNX picker, Danbooru graph sync, threshold sliders, live progress/throughput/log, gallery/preview/search live refresh) & release DML packaging | Antigravity | `f69e404` | 2026-12-27 | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (287 passed), live `seiri.exe` launch verified (`No crash.log`) |
+| `M6-T05` | End-to-end CLIP ViT-B/32 "Find Similar" wired from Preview Pane & context menu via on-demand worker inference and removable similarity chip (`<100 ms` cosine ranking) | Antigravity | `f69e404` | 2026-12-27 | `cargo test --workspace` (`clip_cosine_similarity_ranks_5k_512d_vectors_under_100ms` passed in `seiri-db`, 287 total) |
 
 ---
 
@@ -73,14 +78,14 @@
 
 Tasks whose dependencies are satisfied and can be claimed immediately:
 
-1. **Pre-release gate (`v0.1.0-alpha.5`):** Review M5 on `main`, then bump version to `0.1.0-alpha.5` (`./scripts/bump-version.sh 0.1.0-alpha.5`) and tag `v0.1.0-alpha.5` to exercise `.github/workflows/release.yml` and test the portable zip + in-app updater live (`M5-T05`–`M5-T07`).
-2. **`M6-T01`–`M6-T05` (Local AI Tagging Worker & Tag UI):** `crates/seiri-tagger-worker` ONNX Runtime + DirectML isolated subprocess with `Reshape` `allowzero` sanitization (`M6-T01`), WD EVA02-Large v3 / WD SwinV2 v3 / PixAI / CLIP ViT-B/32 registry & download (`M6-T02`), Union-Max tagger preserving `source = 'manual'` + embeddings storage (`M6-T03`), Tagging Queue UI (`M6-T04`), and batch AI auto-tagger controls (`M6-T05`).
+1. **Beta cut (`0.2.0-beta.0`, when user directs):** Review M6 on `main`, then bump version to `0.2.0-beta.0` (`./scripts/bump-version.ps1 0.2.0-beta.0`) and tag `v0.2.0-beta.0`.
+2. **`M7-T01`–`M7-T03` (`seiri-bridge` Android Companion Protocol Parity):** Self-signed ECDSA TLS + cert pinning + mDNS (`M7-T01`), REST endpoints `/v1/info`, `/v1/pair`, `/v1/devices/me`, `/v1/jobs/**` matching `seiri-bridge-contract/1.0` (`M7-T02`), and Bridge Status & Pairing UI in `seiri-app` (`M7-T03`).
 
 ### Handoff Notes for Next Agent
 - Both reference repositories are available locally on this Windows machine:
   - Legacy Seiri (C#/WinUI 3, commit `b1c4894`, v0.6.1): `C:\Users\Auraolis\OneDrive\Documents\Code\Seiri`
   - Rustyfiles (Rust/GPUI, commit `977e45b`, v1.3.5-beta.1, MIT): `C:\Users\Auraolis\AppData\Local\Temp\rustyfiles` (shallow clone; see `crates/rf-app/src/preview_host.rs` and `crates/rf-win` for `M5-T03` overlay HWND video)
-- **In-app auto-update requirement (ADR-007, PLAN.md §1.3–§1.4):** the first testable Windows release is `v0.1.0-alpha.5` and must already include the in-app updater (`M5-T05`–`M5-T07`). Do not bump the version or tag before M5 completes and the Windows E2E update test passes.
+- **ONNX / DirectML packaging notes (ADR-011):** `ort` (`2.0.0-rc.15`) links `onnxruntime.lib` statically into `seiri-tagger-worker.exe` on Windows and creates `DirectML.dll` in `target\<profile>\` as a filesystem symlink into `%LOCALAPPDATA%\ort.pyke.io\...`. `.github/workflows/release.yml` now verifies `seiri-tagger-worker.exe` and copies `DirectML.dll` using `[System.IO.File]::Copy` (dereferencing the symlink) with a `>= 1 MB` size check. `directml` stays gated behind `cfg(windows)` so Linux CI builds stay CPU-only.
 - **M4 status & wiring notes:**
   - `M4-T01`–`M4-T05` are complete, merged to `main`, and verified on Windows 11 (`rustc 1.101.0`, `x86_64-pc-windows-msvc`, `NVIDIA GeForce RTX 3070` / `d3d11`) via `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (**258 passed**: 19 `seiri-app`, 65 `seiri-core`, 11 `seiri-db`, 27 unit + 5 pipeline `seiri-media`, 131 `seiri-ui`), and live `seiri.exe` captures for River and Masonry layouts with real generated thumbnails.
   - `seiri-db`'s `LibraryDb::in_transaction` now uses an immediate RAII transaction (`BEGIN IMMEDIATE`) and `LibraryDb::open` retries `SQLITE_BUSY` during cold-start WAL initialization so concurrent gallery queries, startup `scan_roots`, watcher updates, and `record_thumb` writes do not hit `database is locked`.
@@ -94,4 +99,4 @@ Tasks whose dependencies are satisfied and can be claimed immediately:
 - **Schema notes:** `rel_path` stays globally `UNIQUE` (PLAN.md §4.1) and `folder_id` is an extra nullable column. v5 sidecar rows whose media has no `sidecar_rel` become `source = 'manual'`. Model `replace_tags` deletes only `source = 'model'` (and only that `model_id` when one is passed).
 - **Query notes:** `TagWildcard` carries `min_confidence` so `*_hair conf>=0.4` survives parsing. Exact tags default `expand_implications` to true. `-is:fav` is `Favorite(false)`.
 - **River:** 4 px unit pitch from `rustyfiles` `photos.rs`, last-row stretch when natural width > 65% of the viewport (ADR-008).
-- Workspace version is still `0.1.0-alpha.0`. Do not tag. Bump with `./scripts/bump-version.sh` only when a milestone version is actually being cut.
+- Workspace version is `0.1.0-alpha.5`. Bump with `./scripts/bump-version.ps1` (or `.sh`) only when cutting the next milestone version (`0.2.0-beta.0` after M6 review).

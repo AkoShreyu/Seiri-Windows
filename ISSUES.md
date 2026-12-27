@@ -98,3 +98,12 @@
   3. Recycle uses `IFileOperation` with `FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE` on Windows (8 second timeout, no permanent fallback). Other targets move the file into a caller-supplied trash directory with a `.trashinfo` record.
   4. Two library roots that share a relative path keep `rel_path` globally unique by prefixing the later file with the root directory name, then `name-<hash8>` if that still collides.
 - **Rationale:** M2 has to be tested on the Linux build box (ADR-006, ADR-009) and still match the Windows acceptance criteria. Full HEIC/AVIF/JXL/RAW bitmap decode stays on WIC (RSK-003). The gallery does not call `seiri-media` yet; `M3-T05` starts scan and watch, `M4-T01` attaches `ThumbPool`, and `M3-T04` calls the file operations from context menus.
+
+### ADR-011: ONNX Runtime static linking + `DirectML.dll` symlink dereferencing in releases
+- **Date:** 2026-12-27
+- **Status:** Accepted
+- **Context:** `crates/seiri-tagger-worker` uses `ort = "2.0.0-rc.15"` (`download-binaries` + `copy-dylibs`), with the `directml` feature enabled only under `[target.'cfg(windows)'.dependencies]`. On Windows, `ort-sys` links `onnxruntime.lib` statically into `seiri-tagger-worker.exe` and places `DirectML.dll` in `target\<profile>\` as a filesystem symlink pointing into `%LOCALAPPDATA%\ort.pyke.io\dfbin\x86_64-pc-windows-msvc\...` (`~18.5 MB`).
+- **Decision:**
+  1. Keep `directml` target-gated under `cfg(windows)` so Linux CI/dev builds (`cargo test --workspace`) run CPU-only ORT cleanly.
+  2. In `.github/workflows/release.yml`, explicitly require both `target\release\seiri-tagger-worker.exe` and `target\release\DirectML.dll`, copy `DirectML.dll` using `[System.IO.File]::Copy` (dereferencing the `ort-sys` symlink instead of copying a broken NTFS link), and fail the release build if `DirectML.dll` is smaller than 1 MB.
+  3. Sanitize ONNX graphs at load time via `dml_sanitizer` (stripping `allowzero` from `Reshape` nodes into a `.dml.onnx` cache file) with automatic fallback from DirectML EP to CPU EP if DirectML initialization or execution fails (`RSK-004`).

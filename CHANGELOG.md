@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **`seiri-tagger` & `seiri-tagger-worker` (`M6-T01`–`M6-T03`):**
+  - Added `ModelCatalog` with WD EVA02-Large v3, WD SwinV2 v3, PixAI v0.9, PixAI v1.0, CLIP ViT-B/32, and custom local/HuggingFace ONNX model registration (`TaggerSettings` in `settings.toml`).
+  - Added resumable HTTP Range downloader with SHA-256 verification and Danbooru `tag-aliases.json` / implications graph sync into `seiri-db` (`tag_aliases` and `tag_implications`).
+  - Added isolated `seiri-tagger-worker.exe` subprocess running `ort` with DirectML EP on Windows (CPU fallback) and `OnnxDmlSanitizer` (`Reshape` `allowzero` attribute removal), model-specific preprocessors (`WdV3`, `PixaiV09`, `PixaiV10`, `Clip224`), and video keyframe sampling (`seiri-media`).
+  - Added `WorkerSupervisor` (stdio JSON-lines IPC with automatic crash restart), `TagQueueHandle` batch queue (pause, resume, cancel, priority), Union-Max multi-model tag merging preserving `source = 'manual'` tags, and batch CLIP embedding indexing.
+- **Tagging Queue / Model Manager UI & CLIP "Find Similar" (`M6-T04`–`M6-T05`):**
+  - Added the Tagging Queue & Model Manager view in `seiri-app` (model download/delete/enable, Danbooru graph sync, per-category threshold sliders, custom ONNX file picker, "Tag Untagged" / "Tag Selection" / "Compute CLIP Embeddings" actions, and live progress/throughput/log panel) with immediate gallery, preview pane, and search refresh.
+  - Wired "Find Similar" in both the Preview Pane and gallery context menu to compute missing CLIP ViT-B/32 embeddings via `seiri-tagger-worker` on demand and filter via the removable CLIP similarity chip (`<100 ms` cosine ranking in `seiri-db`).
+- **Release Packaging:**
+  - Updated `.github/workflows/release.yml` to verify and bundle `seiri-tagger-worker.exe` and dereferenced `DirectML.dll` alongside `seiri.exe` and `seiri-update-helper.exe`.
+
 ## [0.1.0-alpha.5] - 2026-12-27
 
 ### Added
