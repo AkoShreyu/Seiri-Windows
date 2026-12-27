@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- `seiri-ui` Windows-only GPUI component kit (`tokens`, `title_bar`, `input`, `scrollbar`, `selection`, `dialog`, `glass`, `motion`, `tooltip`, `icons`, 283 Lucide SVGs, and `Inal Sans` font) adapted from `rustyfiles/crates/rf-ui`.
+- Theme & Accent engine in `seiri-ui` with Windows HKCU `AccentPalette` / dark-mode tracking, 15 built-in themes, `theme.toml` & Zed `.json` custom theme loaders, and live theme/backdrop switching without restart.
+- `seiri-app` Fluent shell matching `rustyfiles` proportions (`#101418` rounded title bar with browser tabs, `#0E1518` collapsible sidebar, dockable Inspector pane, bottom status bar), `#192933` accent-tinted command bar (search, Grid/River/Masonry switcher, thumbnail size slider, sort/group/rating menus, quick filters), Fluent context menus wired to `seiri-media` safe ops & `.txt` sidecar export, and TOML-backed Settings view wired to `scan_roots` and `LibraryWatcher::spawn`.
 - `seiri-media` scanner, debounced filesystem watcher, thumbnail pool, and safe file operations. Scans write width, height, duration, BLAKE3 hash, EXIF time, and a color bucket into SQLite before any gallery draw. Renames keep the same row (and its tags) when the content hash matches. The disk thumbnail cache defaults to 512 MB and evicts down to 90% of that cap. Delete recycles unless the caller passes an explicit permanent-delete confirmation. Shell, WIC, and Recycle Bin calls stay behind `cfg(windows)`. The gallery window does not call this crate yet.
 - Minimal Windows shell (`seiri`) that opens a dark Windows 11 MicaAlt window titled with `Seiri v{version}` from `CARGO_PKG_VERSION`. GPUI stays Windows-only; `cargo test --workspace` still runs on Linux.
 - Rolling structured logs under `%LOCALAPPDATA%\Seiri\logs` (or `$XDG_STATE_HOME/seiri/logs`) and a panic hook that appends `crash.log`.
