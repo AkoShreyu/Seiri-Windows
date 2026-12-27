@@ -26,6 +26,7 @@ use crate::lightbox::{self, LightboxState};
 use crate::menu::{MenuItem, OpenMenu, render_menu_overlay};
 use crate::preview_pane;
 use crate::settings_view;
+use crate::tagging_view::{self, TaggerUiState};
 use crate::tags_view;
 use crate::updater_ui::{self, AppUpdateState};
 use crate::video_host;
@@ -35,9 +36,9 @@ use seiri_app::gallery_layout::{
 use seiri_app::library::{
     InspectorData, LibrarySnapshot, WatcherPool, abs_path_for, add_manual_tags,
     batch_remove_manual_tags, check_media_embedding, copy_media_paths, delete_media_items,
-    export_media_sidecar, load_item_inspector, open_media_file, query_snapshot, read_media_sidecar,
-    remove_folder_from_db, remove_item_tag, rescan_roots, reveal_media_file, set_items_rating,
-    set_media_favorite, suggest_query_tags,
+    ensure_clip_embedding_for_item, export_media_sidecar, load_item_inspector, open_media_file,
+    query_snapshot, read_media_sidecar, remove_folder_from_db, remove_item_tag, rescan_roots,
+    reveal_media_file, set_items_rating, set_media_favorite, suggest_query_tags,
 };
 use seiri_app::query_ux::{
     QueryValidation, apply_suggestion, extract_active_token, record_recent_search, validate_query,
@@ -186,6 +187,7 @@ pub struct SeiriShell {
     pub(crate) preview_tag_suggestions: Vec<TagSuggestion>,
     pub(crate) lightbox: Option<LightboxState>,
     pub(crate) update_state: AppUpdateState,
+    pub(crate) tagger_ui: TaggerUiState,
     video_poll_active: bool,
 
     search_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -382,6 +384,7 @@ impl SeiriShell {
             preview_tag_suggestions: Vec::new(),
             lightbox: None,
             update_state: AppUpdateState::default(),
+            tagger_ui: TaggerUiState::new(window, cx),
             video_poll_active: false,
             search_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             slider_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
@@ -396,6 +399,7 @@ impl SeiriShell {
 
         shell.focus.focus(window, cx);
         shell.reload_active_tab(cx);
+        shell.refresh_danbooru_counts(cx);
         shell.start_watcher_poll(cx);
         if !shell.settings.library.roots.is_empty() {
             shell.trigger_rescan(None, cx);
@@ -633,7 +637,7 @@ impl SeiriShell {
         cx.notify();
     }
 
-    fn navigate_section(
+    pub(crate) fn navigate_section(
         &mut self,
         section: NavSection,
         window: &mut Window,
@@ -716,14 +720,41 @@ impl SeiriShell {
 
     pub(crate) fn trigger_find_similar(&mut self, item: &MediaItem, cx: &mut Context<Self>) {
         let db_path = self.db_path.clone();
+        let data_dir = seiri_app::data_directory();
         let media_id = item.id;
         let file_name = item.file_name.clone();
+        let abs = abs_path_for(item, &self.snapshot.folder_roots);
+        let clip_id = "clip-vit-b32-openai".to_string();
+        let clip_installed = seiri_tagger::catalog::built_in_catalog()
+            .into_iter()
+            .find(|m| m.id == clip_id)
+            .is_some_and(|e| {
+                seiri_tagger::catalog::is_model_installed(
+                    &seiri_tagger::models_directory(&data_dir),
+                    &e,
+                )
+            });
+
         cx.spawn(async move |this, cx| {
-            let has_emb = cx
-                .background_spawn(async move { check_media_embedding(&db_path, media_id) })
+            let outcome = cx
+                .background_spawn(async move {
+                    if check_media_embedding(&db_path, media_id)? {
+                        return Ok::<_, String>(Some(1usize));
+                    }
+                    if !clip_installed {
+                        return Ok(None);
+                    }
+                    let Some(path) = abs else {
+                        return Err("cannot locate file path on disk".to_string());
+                    };
+                    let total = ensure_clip_embedding_for_item(
+                        &db_path, &data_dir, media_id, &path, &clip_id,
+                    )?;
+                    Ok(Some(total))
+                })
                 .await;
-            let _ = this.update(cx, |shell, cx| match has_emb {
-                Ok(true) => {
+            let _ = this.update(cx, |shell, cx| match outcome {
+                Ok(Some(_count)) => {
                     let tab = shell.current_tab_mut();
                     tab.similar_to = Some((media_id, file_name.clone()));
                     tab.group_by = GroupMode::None;
@@ -731,10 +762,11 @@ impl SeiriShell {
                         Some(format!("Filtering visually similar to {file_name}"));
                     shell.reload_active_tab(cx);
                 }
-                Ok(false) => {
-                    shell.status_notice = Some(format!(
-                        "No CLIP embedding indexed for {file_name} yet (generated in M6)."
-                    ));
+                Ok(None) => {
+                    shell.status_notice = Some(
+                        "Install CLIP ViT-B/32 in Tagging Queue to enable Find Similar."
+                            .to_string(),
+                    );
                     cx.notify();
                 }
                 Err(err) => {
@@ -935,7 +967,7 @@ impl SeiriShell {
         }
     }
 
-    fn refresh_preview_sidecar(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_preview_sidecar(&mut self, cx: &mut Context<Self>) {
         let Some(item) = self.primary_selected_item().cloned() else {
             self.preview_sidecar = None;
             self.preview_inspector = None;
@@ -1516,6 +1548,18 @@ impl SeiriShell {
                 },
             ));
         }
+
+        let e_tag = entity.clone();
+        let tag_ids: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
+        items.push(MenuItem::action(
+            format!("AI Tag Selected ({})", tag_ids.len()),
+            Some(IconName::Sparkles),
+            move |_, cx| {
+                let _ = e_tag.update(cx, |shell, cx| {
+                    shell.start_tag_selection(tag_ids.clone(), cx);
+                });
+            },
+        ));
 
         items.push(MenuItem::Separator);
 
@@ -3314,35 +3358,6 @@ impl SeiriShell {
         }
     }
 
-    fn render_placeholder_page(
-        &self,
-        title: &str,
-        detail: &str,
-        icon_name: IconName,
-        p: &Palette,
-    ) -> AnyElement {
-        v_flex()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .gap(space::MD)
-            .p(px(32.))
-            .child(Icon::new(icon_name).size(px(40.)).text_color(p.accent))
-            .child(
-                typography::TITLE
-                    .apply(div())
-                    .text_color(p.text)
-                    .child(title.to_string()),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(p.text_secondary)
-                    .child(detail.to_string()),
-            )
-            .into_any_element()
-    }
-
     fn render_statusbar(&self, p: &Palette) -> impl IntoElement {
         let tab = self.current_tab();
         let selected_count = tab.selected_ids.len();
@@ -3536,15 +3551,7 @@ impl Render for SeiriShell {
         let main_content = match section {
             NavSection::Settings => settings_view::render_settings(self, &p, cx),
             NavSection::Tags => tags_view::render_tags_explorer(self, &p, cx),
-            NavSection::TaggingQueue => self.render_placeholder_page(
-                "AI Tagging Queue",
-                &format!(
-                    "{} untagged items waiting. Isolated ONNX + DirectML tagging worker arrives in M6.",
-                    self.snapshot.counts.untagged
-                ),
-                IconName::Sparkles,
-                &p,
-            ),
+            NavSection::TaggingQueue => tagging_view::render_tagging_view(self, &p, cx),
             _ => self.render_gallery_body(&p, window, cx),
         };
 

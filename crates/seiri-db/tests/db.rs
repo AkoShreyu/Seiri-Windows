@@ -547,3 +547,42 @@ fn manual_tag_add_remove_batch_rating_survive_model_retag() {
     );
     assert_eq!(db.media_by_id(id2).unwrap().unwrap().tag_count, 0);
 }
+
+#[test]
+fn clip_cosine_similarity_ranks_5k_512d_vectors_under_100ms() {
+    let db = LibraryDb::open_in_memory().unwrap();
+    let mut query_vec = vec![0.0f32; 512];
+    query_vec[0] = 1.0;
+
+    let mut target_id = 0i64;
+    db.in_transaction(|db| {
+        for i in 0..5_000 {
+            let mut item = sample(&format!("clip_{i}.png"), MediaKind::Image);
+            item.rel_path = format!("clip_{i}.png");
+            let id = db.upsert_media(&item)?;
+            let mut vec = vec![0.0f32; 512];
+            if i == 3_333 {
+                vec[0] = 0.99;
+                vec[1] = 0.14;
+                target_id = id;
+            } else {
+                vec[1 + (i % 510)] = 1.0;
+            }
+            db.upsert_embedding(id, "clip-vit-b32-openai", &vec)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let started = Instant::now();
+    let hits = db
+        .similar("clip-vit-b32-openai", &query_vec, 25, None)
+        .unwrap();
+    let elapsed_ms = started.elapsed().as_millis();
+    assert!(!hits.is_empty());
+    assert_eq!(hits[0].media_id, target_id);
+    assert!(
+        elapsed_ms < 100,
+        "CLIP similarity across 5k vectors took {elapsed_ms} ms (expected < 100 ms)"
+    );
+}

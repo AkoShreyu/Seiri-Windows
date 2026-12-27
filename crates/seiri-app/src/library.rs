@@ -6,13 +6,21 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use seiri_core::{Group, MediaItem, Settings, TagCategory, TagSource};
+use seiri_core::{
+    ExecutionProvider, Group, MediaItem, QueryExpr, Settings, TagCategory, TagSource,
+};
 use seiri_db::{FolderRecord, LibraryCounts, LibraryDb, TagExplorerRow, TagLink, TagSuggestion};
 use seiri_media::{
     ConfirmedPermanent, DEFAULT_DEBOUNCE, DeleteMode, DeleteReport, LibraryChange, LibraryWatcher,
     ScanReport, ScanRoot, SidecarTag, TrashLayout, delete_paths, open_path, read_exif_summary,
     read_sidecar, resolve_media_path, reveal_path, scan_roots, sidecar_path_for, write_sidecar,
 };
+use seiri_tagger::catalog::PreprocessKind;
+use seiri_tagger::labels::TagThresholdConfig;
+use seiri_tagger::models_directory;
+use seiri_tagger::protocol::{HelloModelSpec, WorkerRequest};
+use seiri_tagger::queue::{TagPriority, TagWorkItem};
+use seiri_tagger::supervisor::{WorkerSupervisor, resolve_worker_exe_path};
 
 use crate::state::{NavSection, TabState, build_query_expr, sort_and_group_items};
 
@@ -425,6 +433,148 @@ pub fn set_media_favorite(db_path: &Path, media_id: i64, favorite: bool) -> Resu
     let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
     db.set_favorite(media_id, favorite)
         .map_err(|err| err.to_string())
+}
+
+fn folder_root_map(db: &LibraryDb) -> Result<HashMap<i64, PathBuf>, String> {
+    let folders = db.list_folders().map_err(|err| err.to_string())?;
+    Ok(folders
+        .into_iter()
+        .map(|f| (f.id, PathBuf::from(f.root_path)))
+        .collect())
+}
+
+/// Collect all non-missing items with `tag_count == 0` ready for AI tagging (`M6-T04`).
+pub fn collect_untagged_work_items(db_path: &Path) -> Result<Vec<TagWorkItem>, String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    let roots = folder_root_map(&db)?;
+    let items = db
+        .search(&QueryExpr::Untagged, 50_000, 0)
+        .map_err(|err| err.to_string())?;
+    Ok(items
+        .into_iter()
+        .filter_map(|item| {
+            let abs = abs_path_for(&item, &roots)?;
+            Some(TagWorkItem {
+                media_id: item.id,
+                path: abs,
+                display_name: item.file_name,
+                priority: TagPriority::Normal,
+            })
+        })
+        .collect())
+}
+
+/// Collect [`TagWorkItem`] entries for explicit media IDs (e.g. gallery selection, `M6-T04`).
+pub fn collect_work_items_by_ids(
+    db_path: &Path,
+    ids: &[i64],
+    priority: TagPriority,
+) -> Result<Vec<TagWorkItem>, String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    let roots = folder_root_map(&db)?;
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let Some(item) = db.media_by_id(id).map_err(|err| err.to_string())? else {
+            continue;
+        };
+        if item.is_missing {
+            continue;
+        }
+        if let Some(abs) = abs_path_for(&item, &roots) {
+            out.push(TagWorkItem {
+                media_id: item.id,
+                path: abs,
+                display_name: item.file_name,
+                priority,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Collect all non-missing items lacking an embedding row for `clip_model_id` (`M6-T04`).
+pub fn collect_missing_clip_work_items(
+    db_path: &Path,
+    clip_model_id: &str,
+) -> Result<Vec<TagWorkItem>, String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    let roots = folder_root_map(&db)?;
+    let all = db
+        .search(&QueryExpr::And(Vec::new()), 50_000, 0)
+        .map_err(|err| err.to_string())?;
+    let mut stmt = db
+        .connection()
+        .prepare("SELECT media_id FROM embeddings WHERE model_id = ?1")
+        .map_err(|err| err.to_string())?;
+    let existing: std::collections::HashSet<i64> = stmt
+        .query_map([clip_model_id], |r| r.get::<_, i64>(0))
+        .map_err(|err| err.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+    Ok(all
+        .into_iter()
+        .filter(|item| !existing.contains(&item.id))
+        .filter_map(|item| {
+            let abs = abs_path_for(&item, &roots)?;
+            Some(TagWorkItem {
+                media_id: item.id,
+                path: abs,
+                display_name: item.file_name,
+                priority: TagPriority::Normal,
+            })
+        })
+        .collect())
+}
+
+/// Ensure a CLIP embedding exists for `media_id`, computing it via `seiri-tagger-worker` on demand (`M6-T05`).
+/// Returns `(total_embeddings_for_model)`.
+pub fn ensure_clip_embedding_for_item(
+    db_path: &Path,
+    data_dir: &Path,
+    media_id: i64,
+    media_path: &Path,
+    clip_model_id: &str,
+) -> Result<usize, String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    if db
+        .first_embedding_for_media(media_id)
+        .map_err(|err| err.to_string())?
+        .is_none()
+    {
+        let worker_exe = resolve_worker_exe_path(None).map_err(|err| err.to_string())?;
+        let hello = WorkerRequest::Hello {
+            models_dir: models_directory(data_dir),
+            log_dir: Some(data_dir.join("logs")),
+            provider: ExecutionProvider::Cpu,
+            max_tags: 1,
+            video_keyframes: 1,
+            models: vec![HelloModelSpec {
+                id: clip_model_id.to_string(),
+                preprocess: PreprocessKind::Clip224,
+                thresholds: TagThresholdConfig::default(),
+            }],
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut sup = WorkerSupervisor::new(worker_exe, hello);
+        sup.start(&cancel).map_err(|err| err.to_string())?;
+        let vec = sup
+            .embed_item(&media_id.to_string(), media_path, clip_model_id, &cancel)
+            .map_err(|err| err.to_string())?;
+        sup.stop();
+        db.upsert_embedding(media_id, clip_model_id, &vec)
+            .map_err(|err| err.to_string())?;
+    }
+    let count: i64 = db
+        .connection()
+        .query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))
+        .unwrap_or(1);
+    Ok(usize::try_from(count.max(0)).unwrap_or(0))
+}
+
+/// Read stored `(alias_count, implication_count)` from `library.db` (`M6-T01`/`M6-T04`).
+pub fn load_danbooru_counts(db_path: &Path) -> Result<(usize, usize), String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    db.danbooru_graph_counts().map_err(|err| err.to_string())
 }
 
 #[cfg(test)]

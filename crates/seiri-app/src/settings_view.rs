@@ -363,17 +363,42 @@ pub fn render_settings(
         );
     content = content.child(cache_card);
 
-    // 4. Tagger Model Config Placeholder (M6)
+    // 4. Tagger Model Config Summary (linked to M6 Tagging Queue & Model Manager)
+    let enabled_n = shell.settings.tagger.enabled_model_ids.len();
+    let ep_label = match shell.settings.tagger.execution_provider {
+        seiri_core::ExecutionProvider::Auto => "Auto (DirectML -> CPU)",
+        seiri_core::ExecutionProvider::DirectMl => "DirectML",
+        seiri_core::ExecutionProvider::Cpu => "CPU",
+    };
     let tagger_card = section_card(
-        "AI Tagger Models (M6 Placeholder)",
-        "Isolated ONNX Runtime + DirectML worker (`seiri-tagger-worker`) arrives in Milestone M6 (v0.2.0-beta.0).",
+        "AI Tagger Models",
+        "Isolated ONNX Runtime + DirectML worker (`seiri-tagger-worker`) with automatic CPU fallback and Union-Max merging (manual tags preserved).",
         p,
     )
     .child(
-        div()
-            .text_xs()
-            .text_color(p.text_secondary)
-            .child("Planned catalog: WD EVA02-Large v3 · WD SwinV2 v3 · PixAI v0.9 / v1.0 · CLIP ViT-B/32 · Union-Max merge (manual tags preserved)."),
+        h_flex()
+            .gap(px(12.))
+            .flex_wrap()
+            .justify_between()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child(format!(
+                        "Execution provider: {ep_label} · {enabled_n} enabled model(s) · thresholds {:.2}/{:.2}",
+                        shell.settings.tagger.general_threshold,
+                        shell.settings.tagger.character_threshold
+                    )),
+            )
+            .child(primary_btn(
+                "st-open-tagger",
+                "Open Tagging & Model Manager",
+                IconName::Sparkles,
+                p,
+                cx.listener(|this, _, window, cx| {
+                    this.navigate_section(seiri_app::state::NavSection::TaggingQueue, window, cx);
+                }),
+            )),
     );
     content = content.child(tagger_card);
 
