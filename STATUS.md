@@ -1,8 +1,8 @@
 # STATUS.md — Live Multi-Agent Tracker
 
-> **Last Updated:** 2026-12-27 11:09 IST (2026-12-27 05:39 UTC)  
-> **Current Version:** `0.1.0-alpha.0` (not bumped; M3 is in tree, no tag)  
-> **Current Milestone:** `M3 — seiri-ui Kit, Theme System & Fluent Shell` (complete; next work is M4)
+> **Last Updated:** 2026-12-27 11:46 IST (2026-12-27 06:16 UTC)  
+> **Current Version:** `0.1.0-alpha.0` (not bumped; M4 is in tree, no tag)  
+> **Current Milestone:** `M4 — Gallery Views (Grid, River, Masonry) & Search UX` (complete; next work is M5)
 
 ---
 
@@ -12,7 +12,7 @@
 
 | Task ID | Agent | Branch | Started (UTC / IST) | Notes |
 | --- | --- | --- | --- | --- |
-| *None* | — | — | — | M3 complete; claim an M4 task before starting work |
+| *None* | — | — | — | M4 complete; claim an M5 task before starting work |
 
 ---
 
@@ -24,7 +24,7 @@
 | **M1** | Core Domain, Query AST & SQLite v6 Engine | Complete | 5 / 5 | `0.1.0-alpha.1` |
 | **M2** | Media Scanner, Watcher & Thumbnail Pipeline | Complete | 4 / 4 | `0.1.0-alpha.2` |
 | **M3** | `seiri-ui` Kit, Theme System & Fluent Shell | Complete | 5 / 5 | `0.1.0-alpha.3` |
-| **M4** | Gallery Views (Grid, River, Masonry) & Search UX | Not Started | 0 / 5 | `0.1.0-alpha.4` |
+| **M4** | Gallery Views (Grid, River, Masonry) & Search UX | Complete | 5 / 5 | `0.1.0-alpha.4` |
 | **M5** | Preview Pane, Overlay-HWND Video, Lightbox & In-App Updater | Not Started | 0 / 7 | `0.1.0-alpha.5` (**first testable release**) |
 | **M6** | Local AI Tagging Worker (ONNX + DirectML) & Tag UI | Not Started | 0 / 5 | `0.2.0-beta.0` |
 | **M7** | `seiri-bridge` Android Companion Protocol Parity | Not Started | 0 / 3 | `0.2.0-beta.1` |
@@ -54,6 +54,11 @@
 | `M3-T03` | Build `seiri-app` main Fluent shell matching `rustyfiles` visual proportions (`#101418` rounded title bar with browser tabs, `#0E1518` collapsible left sidebar, dockable Inspector pane, bottom status bar) | Antigravity | `0984955` | 2026-12-27 | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (247 tests passed); live `seiri.exe` D3D11 + MicaAlt launch visually verified (`1254x787`, RTX 3070) |
 | `M3-T04` | Build `#192933` accent-tinted command bar (search input, Grid/River/Masonry switcher, thumbnail slider, sort/group/rating menus, Favorites/Videos/Untagged quick filters, Preview toggle) and Fluent context menus wired to M2 delete/reveal/open/copy/sidecar ops | Antigravity | `0984955` | 2026-12-27 | `cargo test --workspace` (9 tests in `seiri-app`, 247 total) + live single-row command bar screenshot verified |
 | `M3-T05` | Build Settings view (library folders add/remove/rescan wired to `scan_roots` & `LibraryWatcher::spawn`, live Theme/Backdrop/Accent picker, cache limits, M6/M7/About placeholders) persisting to `settings.toml` | Antigravity | `0984955` | 2026-12-27 | `cargo test --workspace` (settings round-trip & snapshot tests passed) + live `dracula` + `Acrylic` startup screenshot verified |
+| `M4-T01` | Add bounded GPU `ImageCache` (`BoundedImageLru` calling `cx.drop_image` on every eviction, viewport-prioritized queue, `decode_cached_thumb`, `record_thumb`, live cache limits UI) wired to `ThumbPool` | Antigravity | `d2e8058` | 2026-12-27 | `cargo clippy -p seiri-media -p seiri-app --all-targets -- -D warnings` clean; `cargo test -p seiri-app` (13 passed, including 20k scroll eviction ceiling test) |
+| `M4-T02` | Implement virtualized River gallery (`uniform_list` 4 px slices, collapsible group headers, SQLite dimensions, video duration badges, favorite badges) | Antigravity | `c5a8771` | 2026-12-27 | `cargo clippy -p seiri-app --all-targets -- -D warnings` clean; `cargo test -p seiri-app` (16 passed, including 25k layout benchmark) |
+| `M4-T03` | Implement virtualized Grid & Masonry views sharing `TabState` selection, click/Ctrl/Shift/marquee/arrow navigation, scroll-anchor preservation across layouts, and batch action bar | Antigravity | `c5a8771` | 2026-12-27 | `cargo clippy -p seiri-app --all-targets -- -D warnings` clean; `cargo test -p seiri-app` (spatial nav, marquee hit, range & 25k tests passed) |
+| `M4-T04` | Add Danbooru prefix/alias search autocomplete (`suggest_tags_rich`), inline `MediaQuery` validation (`query_ux`), recent searches, and CLIP "Find Similar" filter chip (`first_embedding_for_media` + `similar`) | Antigravity | `9aa0438` | 2026-12-27 | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (258 passed: 19 `seiri-app`, 65 `seiri-core`, 11 `seiri-db`, 27 unit + 5 pipeline `seiri-media`, 131 `seiri-ui`) |
+| `M4-T05` | Implement virtualized Tags Explorer (`tags_view`, `browse_tags`) grouped with category pills, alias/implication badges, counts, and one-click `-` / `<tag>` / `+` search actions | Antigravity | `9aa0438` | 2026-12-27 | `cargo test --workspace` (258 passed) + live River (`15` thumbs) & Masonry visual verification on Windows (`RTX 3070` / `d3d11`) |
 
 ---
 
@@ -61,18 +66,18 @@
 
 Tasks whose dependencies are satisfied and can be claimed immediately:
 
-1. **`M4-T01`–`M4-T05` (Gallery Views, Thumb Cache & Search UX):** Wire `ThumbPool` + bounded GPU LRU thumbnail cache (`cx.drop_image` on eviction) into `seiri-app` (`M4-T01`), virtualized Grid (`M4-T02`), River (`M4-T03`), Masonry (`M4-T04`) layouts, and tag autocomplete / Tags Explorer (`M4-T05`).
-2. **`M5-T05` (release zip + `SHA256SUMS.txt`):** Unblocked by `M0-T02`, but do not tag anything until `M5-T07` finishes. Settings already stores `updates.channel`, `updates.check_on_startup`, `updates.last_checked`, and `updates.skipped_version`.
+1. **`M5-T01`–`M5-T04` (Preview Pane, Inline Tagging, Overlay-HWND Video & Lightbox):** Upgrade right Inspector to high-res Preview Pane (`M5-T01`), inline manual tag & rating editor (`M5-T02`), owned popup HWND video playback (`M5-T03`, never WebView2), and DirectLook-style Lightbox (`M5-T04`).
+2. **`M5-T05`–`M5-T07` (Portable Release Artifacts + In-App Auto-Updater):** Release zip + `SHA256SUMS.txt` workflow (`M5-T05`), `crates/seiri-updater` (`M5-T06`), and `crates/seiri-update-helper` + Updates UI + Windows E2E test (`M5-T07`). All updater blockers must pass **before** bumping/tagging `v0.1.0-alpha.5` (ADR-007).
 
 ### Handoff Notes for Next Agent
 - Both reference repositories are available locally on this Windows machine:
   - Legacy Seiri (C#/WinUI 3, commit `b1c4894`, v0.6.1): `C:\Users\Auraolis\OneDrive\Documents\Code\Seiri`
-  - Rustyfiles (Rust/GPUI, commit `977e45b`, v1.3.5-beta.1, MIT): `C:\Users\Auraolis\AppData\Local\Temp\rustyfiles` (shallow clone)
-- **In-app auto-update requirement (ADR-007, PLAN.md §1.3–§1.4):** the first testable Windows release is `v0.1.0-alpha.5` and must already include the in-app updater (`M5-T05` release zip + `SHA256SUMS.txt`, `M5-T06` `seiri-updater`, `M5-T07` helper + Updates UI + end-to-end test). Do not bump the version or tag before M5 completes.
-- **M3 status & wiring notes:**
-  - `M3-T01`–`M3-T05` are complete, merged to `main`, and verified on Windows 11 (`rustc 1.101.0`, `x86_64-pc-windows-msvc`, `NVIDIA GeForce RTX 3070` / `d3d11`) via `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (247 tests passed: 9 `seiri-app`, 65 `seiri-core`, 10 `seiri-db`, 27 unit + 5 pipeline `seiri-media`, 131 `seiri-ui`), and live window launches (`MicaAlt` dark default and `dracula` + `Acrylic`).
-  - Folder add/remove/rescan (`scan_roots` + `LibraryWatcher::spawn`), Fluent context menus (`delete_paths` recycle-by-default & confirmed permanent delete, `reveal_path`, `open_path`, `copy_paths`, sidecar `.txt` export/import), and TOML settings persistence (`settings.toml` including `[appearance].accent_override` and `[cache]`) are all wired live in `crates/seiri-app/src/{shell.rs,settings_view.rs,library.rs}`.
-  - Left intentionally for **M4**: `ThumbPool` outcome consumption + GPUI sprite atlas LRU (`cx.drop_image` on eviction), full virtualized image-tile Grid/River/Masonry canvases (shell currently renders metadata rows for indexed items), multi-select marquee/range semantics, search autocomplete dropdown, and full Tags Explorer directory (`M4-T05`).
+  - Rustyfiles (Rust/GPUI, commit `977e45b`, v1.3.5-beta.1, MIT): `C:\Users\Auraolis\AppData\Local\Temp\rustyfiles` (shallow clone; see `crates/rf-app/src/preview_host.rs` and `crates/rf-win` for `M5-T03` overlay HWND video)
+- **In-app auto-update requirement (ADR-007, PLAN.md §1.3–§1.4):** the first testable Windows release is `v0.1.0-alpha.5` and must already include the in-app updater (`M5-T05`–`M5-T07`). Do not bump the version or tag before M5 completes and the Windows E2E update test passes.
+- **M4 status & wiring notes:**
+  - `M4-T01`–`M4-T05` are complete, merged to `main`, and verified on Windows 11 (`rustc 1.101.0`, `x86_64-pc-windows-msvc`, `NVIDIA GeForce RTX 3070` / `d3d11`) via `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (**258 passed**: 19 `seiri-app`, 65 `seiri-core`, 11 `seiri-db`, 27 unit + 5 pipeline `seiri-media`, 131 `seiri-ui`), and live `seiri.exe` captures for River and Masonry layouts with real generated thumbnails.
+  - `seiri-db`'s `LibraryDb::in_transaction` now uses an immediate RAII transaction (`BEGIN IMMEDIATE`) and `LibraryDb::open` retries `SQLITE_BUSY` during cold-start WAL initialization so concurrent gallery queries, startup `scan_roots`, watcher updates, and `record_thumb` writes do not hit `database is locked`.
+  - GPU `ImageCache` (`gpu_thumbs.rs` + `thumb_cache.rs`) uses straight-alpha `BGRA` (`rgba_to_bgra` -> `ImageFrame::from_bgra`) and releases every evicted/cleared `Arc<RenderImage>` via `cx.defer` -> `cx.drop_image(..., None)`.
 - **M2 behavior the next agent should keep:**
   - `rel_path` stays globally unique. A second root with the same relative name is stored as `{root-dir}/{rel}`, then `{root-dir}-{hash8}/{rel}` (ADR-010).
   - Unchanged rows (size, mtime, hash, and dimensions or video duration) are not probed again. A rename rebinds that id so manual tags stay.
