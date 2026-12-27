@@ -14,6 +14,7 @@ pub mod cuda_runtime;
 pub mod danbooru;
 pub mod dml_sanitizer;
 pub mod download;
+pub mod ffmpeg_runtime;
 pub mod labels;
 pub mod nudenet;
 pub mod preprocess;

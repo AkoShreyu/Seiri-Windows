@@ -9,12 +9,32 @@ pub struct ContainerInfo {
     pub duration_ms: Option<i64>,
 }
 
-/// Read `mvhd` / `tkhd` or an AVI `avih` chunk from `bytes`.
+/// Read `mvhd` / `mehd` / `sidx` / `mdhd` / `tkhd` or an AVI `avih` chunk from `bytes`.
 #[must_use]
 pub fn probe_container(bytes: &[u8]) -> ContainerInfo {
     let mut info = ContainerInfo::default();
-    scan_fourcc(bytes, b"mvhd", |payload| parse_mvhd(payload, &mut info));
+    let mut mvhd_timescale: Option<u32> = None;
+    let mut mehd_duration_ms: Option<i64> = None;
+    let mut sidx_duration_ms: Option<i64> = None;
+    let mut mdhd_duration_ms: Option<i64> = None;
+
+    scan_fourcc(bytes, b"mvhd", |payload| {
+        parse_mvhd(payload, &mut info, &mut mvhd_timescale)
+    });
+    scan_fourcc(bytes, b"mehd", |payload| {
+        parse_mehd(payload, mvhd_timescale, &mut mehd_duration_ms)
+    });
+    scan_fourcc(bytes, b"sidx", |payload| {
+        parse_sidx(payload, &mut sidx_duration_ms)
+    });
+    scan_fourcc(bytes, b"mdhd", |payload| {
+        parse_mdhd(payload, &mut mdhd_duration_ms)
+    });
     scan_fourcc(bytes, b"tkhd", |payload| parse_tkhd(payload, &mut info));
+
+    if info.duration_ms.is_none() {
+        info.duration_ms = mehd_duration_ms.or(sidx_duration_ms).or(mdhd_duration_ms);
+    }
     if info.duration_ms.is_none()
         && info.width.is_none()
         && let Some(avi) = probe_avi(bytes)
@@ -54,8 +74,8 @@ fn scan_fourcc(bytes: &[u8], tag: &[u8; 4], mut visit: impl FnMut(&[u8])) {
     }
 }
 
-fn parse_mvhd(payload: &[u8], info: &mut ContainerInfo) {
-    if info.duration_ms.is_some() || payload.is_empty() {
+fn parse_mvhd(payload: &[u8], info: &mut ContainerInfo, mvhd_timescale: &mut Option<u32>) {
+    if payload.is_empty() {
         return;
     }
     let version = payload[0];
@@ -77,9 +97,108 @@ fn parse_mvhd(payload: &[u8], info: &mut ContainerInfo) {
     if timescale == 0 {
         return;
     }
-    info.duration_ms = Some(
-        i64::try_from(duration.saturating_mul(1000) / u64::from(timescale)).unwrap_or(i64::MAX),
-    );
+    if mvhd_timescale.is_none() {
+        *mvhd_timescale = Some(timescale);
+    }
+    if duration > 0 && info.duration_ms.is_none() {
+        info.duration_ms = Some(
+            i64::try_from(duration.saturating_mul(1000) / u64::from(timescale)).unwrap_or(i64::MAX),
+        );
+    }
+}
+
+fn parse_mehd(payload: &[u8], mvhd_timescale: Option<u32>, out_ms: &mut Option<i64>) {
+    if out_ms.is_some() || payload.is_empty() {
+        return;
+    }
+    let Some(timescale) = mvhd_timescale.filter(|&ts| ts > 0) else {
+        return;
+    };
+    let version = payload[0];
+    let frag_duration = if version == 0 && payload.len() >= 8 {
+        u64::from(u32::from_be_bytes(
+            payload[4..8].try_into().unwrap_or([0; 4]),
+        ))
+    } else if version == 1 && payload.len() >= 12 {
+        u64::from_be_bytes(payload[4..12].try_into().unwrap_or([0; 8]))
+    } else {
+        return;
+    };
+    if frag_duration > 0 {
+        *out_ms = Some(
+            i64::try_from(frag_duration.saturating_mul(1000) / u64::from(timescale))
+                .unwrap_or(i64::MAX),
+        );
+    }
+}
+
+fn parse_sidx(payload: &[u8], out_ms: &mut Option<i64>) {
+    if payload.len() < 24 {
+        return;
+    }
+    let version = payload[0];
+    let timescale = u32::from_be_bytes(payload[8..12].try_into().unwrap_or([0; 4]));
+    if timescale == 0 {
+        return;
+    }
+    let (ref_count_at, entries_at) = match version {
+        0 => (22usize, 24usize),
+        1 => (30usize, 32usize),
+        _ => return,
+    };
+    if payload.len() < entries_at {
+        return;
+    }
+    let ref_count = usize::from(u16::from_be_bytes(
+        payload[ref_count_at..ref_count_at + 2]
+            .try_into()
+            .unwrap_or([0; 2]),
+    ));
+    let max_entries = (payload.len() - entries_at) / 12;
+    let count = ref_count.min(max_entries);
+    if count == 0 {
+        return;
+    }
+    let mut total_ticks = 0u64;
+    for i in 0..count {
+        let base = entries_at + i * 12;
+        let sub_dur = u32::from_be_bytes(payload[base + 4..base + 8].try_into().unwrap_or([0; 4]));
+        total_ticks = total_ticks.saturating_add(u64::from(sub_dur));
+    }
+    if total_ticks > 0 {
+        let ms = i64::try_from(total_ticks.saturating_mul(1000) / u64::from(timescale))
+            .unwrap_or(i64::MAX);
+        if out_ms.is_none_or(|prev| ms > prev) {
+            *out_ms = Some(ms);
+        }
+    }
+}
+
+fn parse_mdhd(payload: &[u8], out_ms: &mut Option<i64>) {
+    if payload.is_empty() {
+        return;
+    }
+    let (timescale, duration) = match payload[0] {
+        0 if payload.len() >= 20 => (
+            u32::from_be_bytes(payload[12..16].try_into().unwrap_or([0; 4])),
+            u64::from(u32::from_be_bytes(
+                payload[16..20].try_into().unwrap_or([0; 4]),
+            )),
+        ),
+        1 if payload.len() >= 32 => (
+            u32::from_be_bytes(payload[20..24].try_into().unwrap_or([0; 4])),
+            u64::from_be_bytes(payload[24..32].try_into().unwrap_or([0; 8])),
+        ),
+        _ => return,
+    };
+    if timescale == 0 || duration == 0 {
+        return;
+    }
+    let ms =
+        i64::try_from(duration.saturating_mul(1000) / u64::from(timescale)).unwrap_or(i64::MAX);
+    if out_ms.is_none_or(|prev| ms > prev) {
+        *out_ms = Some(ms);
+    }
 }
 
 fn parse_tkhd(payload: &[u8], info: &mut ContainerInfo) {
@@ -222,5 +341,33 @@ mod tests {
         let found = find_embedded_jpeg(&bytes).unwrap();
         assert_eq!(&found[..4], &[0xFF, 0xD8, 0xFF, 0xE0]);
         assert_eq!(&found[found.len() - 2..], &[0xFF, 0xD9]);
+    }
+
+    #[test]
+    fn reads_fragmented_mp4_mehd_and_sidx_durations_when_mvhd_duration_is_zero() {
+        // mvhd(ts=15360, dur=0) + mvex/mehd(v0, fragment_duration=130048) => 8466 ms
+        let mut bytes = mvhd_v0(15360, 0);
+        bytes.extend_from_slice(b"mvex");
+        bytes.extend_from_slice(b"mehd");
+        let mut mehd_payload = vec![0u8; 8];
+        mehd_payload[4..8].copy_from_slice(&130_048u32.to_be_bytes());
+        bytes.extend_from_slice(&mehd_payload);
+        bytes.extend_from_slice(&tkhd_v0(756, 1008));
+
+        let info = probe_container(&bytes);
+        assert_eq!(info.duration_ms, Some(8_466));
+        assert_eq!(info.width, Some(756));
+        assert_eq!(info.height, Some(1008));
+
+        // When mehd is absent and mvhd=0, sidx subsegment durations sum accurately.
+        let mut sidx_bytes = mvhd_v0(1000, 0);
+        sidx_bytes.extend_from_slice(b"sidx");
+        let mut sidx_payload = vec![0u8; 24 + 24];
+        sidx_payload[8..12].copy_from_slice(&1000u32.to_be_bytes()); // timescale = 1000
+        sidx_payload[22..24].copy_from_slice(&2u16.to_be_bytes()); // ref_count = 2
+        sidx_payload[24 + 4..24 + 8].copy_from_slice(&1500u32.to_be_bytes());
+        sidx_payload[36 + 4..36 + 8].copy_from_slice(&2750u32.to_be_bytes());
+        sidx_bytes.extend_from_slice(&sidx_payload);
+        assert_eq!(probe_container(&sidx_bytes).duration_ms, Some(4_250));
     }
 }

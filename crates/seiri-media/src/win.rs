@@ -912,6 +912,45 @@ pub fn extract_video_keyframes_mf(
     Ok(frames)
 }
 
+/// Probe total media duration in milliseconds using Media Foundation `MF_PD_DURATION`
+/// without decoding video frames (`Phase D` fragmented-MP4 fallback).
+pub(crate) fn probe_video_duration_mf(path: &Path) -> Option<i64> {
+    use windows::Win32::Media::MediaFoundation::{
+        IMFSourceReader, MF_API_VERSION, MFCreateSourceReaderFromURL, MFSTARTUP_NOSOCKET,
+        MFShutdown, MFStartup,
+    };
+    use windows::core::GUID;
+
+    const MF_PD_DURATION: GUID = GUID::from_u128(0x6c990d33_bb8e_477a_8598_0d5d96fcd88a);
+
+    ensure_mta();
+    // SAFETY: balanced MFStartup/MFShutdown pairing for this synchronous metadata query.
+    unsafe { MFStartup(MF_API_VERSION, MFSTARTUP_NOSOCKET) }.ok()?;
+    struct MfGuard;
+    impl Drop for MfGuard {
+        fn drop(&mut self) {
+            // SAFETY: pairs the MFStartup call directly above.
+            unsafe {
+                let _ = MFShutdown();
+            }
+        }
+    }
+    let _guard = MfGuard;
+
+    let wide = wide_path(path);
+    // SAFETY: `wide` is a non-verbatim NUL-terminated UTF-16 path.
+    let reader: IMFSourceReader =
+        unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None) }.ok()?;
+    // SAFETY: queries presentation duration in 100ns ticks.
+    let duration_100ns: i64 = unsafe {
+        reader
+            .GetPresentationAttribute(0xFFFF_FFFFu32, &MF_PD_DURATION)
+            .ok()
+            .and_then(|pv| i64::try_from(&pv).ok())
+    }?;
+    (duration_100ns > 0).then_some(duration_100ns / 10_000)
+}
+
 pub(crate) fn wide_path(path: &Path) -> Vec<u16> {
     let clean = seiri_core::strip_verbatim_path(path);
     clean

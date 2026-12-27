@@ -80,7 +80,9 @@ pub fn is_unchanged(stamp: &MediaStamp, file: &WalkedFile) -> bool {
     match file.kind {
         MediaKind::Image => stamp.width.is_some() && stamp.height.is_some(),
         MediaKind::Video => {
-            stamp.duration_ms.is_some() || (stamp.width.is_some() && stamp.height.is_some())
+            stamp.duration_ms.is_some_and(|d| d > 0)
+                && stamp.width.is_some()
+                && stamp.height.is_some()
         }
     }
 }

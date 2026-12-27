@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::error::MediaError;
-use crate::thumb::decode::{RgbaThumb, decode_thumbnail};
+use crate::thumb::decode::{RgbaThumb, decode_thumbnail, decode_thumbnail_checked};
 use crate::thumb::disk::{CachedThumb, ThumbDisk, ThumbKey};
 
 /// One thumbnail request. `generation` is the viewport epoch that asked for it.
@@ -23,7 +23,7 @@ pub struct ThumbRequest {
     pub edge_px: u32,
 }
 
-/// A thumbnail that was decoded and stored.
+/// A thumbnail that was decoded (and stored on disk unless `is_placeholder`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThumbDone {
     pub media_id: i64,
@@ -32,6 +32,8 @@ pub struct ThumbDone {
     pub file_name: String,
     pub width: u32,
     pub height: u32,
+    pub is_placeholder: bool,
+    pub inline_thumb: Option<RgbaThumb>,
 }
 
 /// Result of one worker job.
@@ -55,9 +57,22 @@ pub trait ThumbnailSource: Send + Sync {
         request: &ThumbRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<RgbaThumb, MediaError>;
+
+    /// Render a thumbnail and indicate whether the result is only a temporary placeholder.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`Self::render`].
+    fn render_with_status(
+        &self,
+        request: &ThumbRequest,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(RgbaThumb, bool), MediaError> {
+        self.render(request, cancelled).map(|thumb| (thumb, false))
+    }
 }
 
-/// Decodes from the filesystem with [`decode_thumbnail`].
+/// Decodes from the filesystem with [`decode_thumbnail_checked`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FileThumbnailSource;
 
@@ -71,6 +86,18 @@ impl ThumbnailSource for FileThumbnailSource {
             return Err(MediaError::Cancelled);
         }
         decode_thumbnail(&request.path, request.edge_px)
+    }
+
+    fn render_with_status(
+        &self,
+        request: &ThumbRequest,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(RgbaThumb, bool), MediaError> {
+        if cancelled() {
+            return Err(MediaError::Cancelled);
+        }
+        let decoded = decode_thumbnail_checked(&request.path, request.edge_px)?;
+        Ok((decoded.thumb, decoded.is_placeholder))
     }
 }
 
@@ -249,8 +276,24 @@ fn worker_loop(
             }
             continue;
         }
-        match source.render(&request, &cancelled) {
-            Ok(thumb) => {
+        match source.render_with_status(&request, &cancelled) {
+            Ok((thumb, true)) => {
+                // Never persist synthetic placeholder posters to the disk cache so real
+                // thumbnails appear automatically once ffmpeg or a codec is installed.
+                if !cancelled() {
+                    let _ = outcomes.send(ThumbOutcome::Ready(ThumbDone {
+                        media_id: request.media_id,
+                        generation: request.generation,
+                        cache_file: PathBuf::new(),
+                        file_name: String::new(),
+                        width: thumb.width,
+                        height: thumb.height,
+                        is_placeholder: true,
+                        inline_thumb: Some(thumb),
+                    }));
+                }
+            }
+            Ok((thumb, false)) => {
                 if cancelled() {
                     continue;
                 }
@@ -290,6 +333,8 @@ fn done_from(request: &ThumbRequest, stored: &CachedThumb) -> ThumbDone {
         file_name: stored.file_name.clone(),
         width: stored.width,
         height: stored.height,
+        is_placeholder: false,
+        inline_thumb: None,
     }
 }
 
@@ -418,6 +463,62 @@ mod tests {
                 assert_ne!(done.generation, 1);
             }
         }
+        drop(pool);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    struct PlaceholderSource;
+    impl ThumbnailSource for PlaceholderSource {
+        fn render(
+            &self,
+            _request: &ThumbRequest,
+            _cancelled: &dyn Fn() -> bool,
+        ) -> Result<RgbaThumb, MediaError> {
+            Ok(RgbaThumb {
+                width: 16,
+                height: 9,
+                pixels: [32u8, 48, 64, 255].repeat(16 * 9),
+            })
+        }
+
+        fn render_with_status(
+            &self,
+            request: &ThumbRequest,
+            cancelled: &dyn Fn() -> bool,
+        ) -> Result<(RgbaThumb, bool), MediaError> {
+            Ok((self.render(request, cancelled)?, true))
+        }
+    }
+
+    #[test]
+    fn placeholder_thumbnails_never_persist_to_disk_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "seiri-pool-placeholder-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let disk = ThumbDisk::new(&dir, 1024 * 1024);
+        let pool = ThumbPool::with_source(disk, 2, Arc::new(PlaceholderSource)).unwrap();
+        pool.set_generation(1);
+        pool.enqueue(ThumbRequest {
+            media_id: 7,
+            path: PathBuf::from("av1.mp4"),
+            byte_size: 1234,
+            mtime_utc: "t".to_string(),
+            generation: 1,
+            edge_px: 160,
+        })
+        .unwrap();
+        let outcome = pool.recv_timeout(Duration::from_secs(2)).expect("outcome");
+        let ThumbOutcome::Ready(done) = outcome else {
+            panic!("expected ready placeholder");
+        };
+        assert!(done.is_placeholder);
+        assert!(done.file_name.is_empty());
+        assert!(done.inline_thumb.is_some());
+        assert_eq!(pool.disk().stats().files, 0);
         drop(pool);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -9,11 +9,13 @@ mod pool;
 
 #[cfg(windows)]
 pub use decode::fit_size;
+pub(crate) use decode::probe_duration_ffmpeg;
 pub use decode::{
-    DEFAULT_EDGE_PX, DecodedFrame, RgbaThumb, build_ffmpeg_scene_args, decode_preview_frames,
-    decode_thumbnail, extract_video_keyframes, find_ffmpeg_path, parse_ffmpeg_duration_secs,
+    DEFAULT_EDGE_PX, DecodedFrame, DecodedThumb, RgbaThumb, build_ffmpeg_scene_args,
+    decode_preview_frames, decode_thumbnail, decode_thumbnail_checked, extract_video_keyframes,
+    find_ffmpeg_path, parse_ffmpeg_duration_secs,
 };
-pub use disk::{DiskStats, ThumbDisk, ThumbKey, decode_cached_thumb};
+pub use disk::{DiskStats, ThumbDisk, ThumbKey, decode_cached_thumb, is_legacy_poster};
 pub use pool::{
     FileThumbnailSource, ThumbDone, ThumbOutcome, ThumbPool, ThumbRequest, ThumbnailSource,
 };
@@ -22,12 +24,15 @@ use seiri_db::LibraryDb;
 
 use crate::error::MediaError;
 
-/// Store the cache file name on the media row.
+/// Store the cache file name on the media row (skipping uncached placeholder posters).
 ///
 /// # Errors
 ///
 /// Returns a database error when `done.media_id` does not exist.
 pub fn record_thumb(db: &LibraryDb, done: &ThumbDone) -> Result<(), MediaError> {
+    if done.is_placeholder || done.file_name.is_empty() {
+        return Ok(());
+    }
     db.set_thumb_rel(done.media_id, Some(&done.file_name))?;
     Ok(())
 }

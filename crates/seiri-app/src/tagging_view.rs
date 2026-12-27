@@ -24,6 +24,10 @@ use seiri_tagger::cuda_runtime::{
 };
 use seiri_tagger::danbooru::{DanbooruEndpoints, sync_danbooru_graph};
 use seiri_tagger::download::{DownloadProgress, download_model};
+use seiri_tagger::ffmpeg_runtime::{
+    FfmpegInstallProgress, FfmpegInstallStatus, ffmpeg_install_status, install_ffmpeg_runtime,
+    remove_ffmpeg_runtime,
+};
 use seiri_tagger::models_directory;
 use seiri_tagger::queue::{
     BatchTagConfig, QueuePhase, QueueProgress, TagPriority, TagQueueHandle, TagWorkItem,
@@ -76,6 +80,10 @@ pub(crate) struct TaggerUiState {
     pub cuda_installing: bool,
     pub cuda_progress: Option<CudaInstallProgress>,
     pub cuda_cancel: Option<Arc<AtomicBool>>,
+    pub ffmpeg_status: FfmpegInstallStatus,
+    pub ffmpeg_installing: bool,
+    pub ffmpeg_progress: Option<FfmpegInstallProgress>,
+    pub ffmpeg_cancel: Option<Arc<AtomicBool>>,
     pub ffmpeg_available: bool,
     pub danbooru_syncing: bool,
     pub danbooru_counts: (usize, usize),
@@ -92,6 +100,9 @@ impl TaggerUiState {
     pub fn new(window: &mut Window, cx: &mut Context<SeiriShell>) -> Self {
         let custom_repo_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo or HuggingFace URL…"));
+        let data_dir = seiri_app::data_directory();
+        let ffmpeg_status = ffmpeg_install_status(&data_dir);
+        let ffmpeg_available = ffmpeg_status.installed;
         Self {
             running_job: None,
             queue_handle: None,
@@ -102,12 +113,15 @@ impl TaggerUiState {
             logs: Vec::new(),
             logs_open: false,
             downloads: HashMap::new(),
-            cuda_status: cuda_runtime_status(&seiri_app::data_directory()),
+            cuda_status: cuda_runtime_status(&data_dir),
             cuda_installing: false,
             cuda_progress: None,
             cuda_cancel: None,
-            ffmpeg_available: seiri_media::find_ffmpeg_path(Some(&seiri_app::data_directory()))
-                .is_some(),
+            ffmpeg_status,
+            ffmpeg_installing: false,
+            ffmpeg_progress: None,
+            ffmpeg_cancel: None,
+            ffmpeg_available,
             danbooru_syncing: false,
             danbooru_counts: (0, 0),
             custom_repo_input,
@@ -314,6 +328,120 @@ impl SeiriShell {
             }
             Err(err) => {
                 self.status_notice = Some(format!("Failed removing CUDA Runtime: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn start_ffmpeg_install(&mut self, cx: &mut Context<Self>) {
+        if self.tagger_ui.ffmpeg_installing {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.tagger_ui.ffmpeg_installing = true;
+        self.tagger_ui.ffmpeg_cancel = Some(Arc::clone(&cancel));
+        self.tagger_ui.ffmpeg_progress = None;
+        self.tagger_ui
+            .push_log("Downloading static ffmpeg for universal video thumbnails & keyframes…");
+        cx.notify();
+
+        let (tx, rx) = mpsc::channel::<FfmpegInstallProgress>();
+        let data_dir = seiri_app::data_directory();
+        let cancel_bg = Arc::clone(&cancel);
+
+        let task_bg = cx.background_spawn(async move {
+            install_ffmpeg_runtime(&data_dir, &cancel_bg, &mut |p| {
+                let _ = tx.send(p);
+            })
+            .map_err(|e| e.to_string())
+        });
+
+        cx.spawn(async move |this, cx| {
+            let mut task = Some(task_bg);
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let mut latest = None;
+                while let Ok(p) = rx.try_recv() {
+                    latest = Some(p);
+                }
+                let mut done_res: Option<Result<FfmpegInstallStatus, String>> = None;
+                if let Some(t) = task.as_mut()
+                    && futures_poll_ready(t, &mut done_res)
+                {
+                    task = None;
+                }
+                let _ = this.update(cx, |shell, cx| {
+                    if let Some(prog) = latest {
+                        shell.tagger_ui.ffmpeg_progress = Some(prog);
+                    }
+                    if let Some(res) = done_res.take() {
+                        shell.tagger_ui.ffmpeg_installing = false;
+                        shell.tagger_ui.ffmpeg_cancel = None;
+                        shell.tagger_ui.ffmpeg_progress = None;
+                        match res {
+                            Ok(status) => {
+                                shell.tagger_ui.ffmpeg_available = status.installed;
+                                shell.tagger_ui.ffmpeg_status = status;
+                                shell
+                                    .tagger_ui
+                                    .push_log("ffmpeg installed cleanly — refreshing video cache.");
+                                if let Some(ref cache) = shell.thumb_cache {
+                                    cache.update(cx, |c, cx| {
+                                        let _ = c.clear_disk_and_gpu(cx);
+                                    });
+                                }
+                                shell.status_notice = Some(
+                                    "ffmpeg installed — video thumbnails & scene-change keyframes active"
+                                        .to_string(),
+                                );
+                            }
+                            Err(err) => {
+                                let status = ffmpeg_install_status(&seiri_app::data_directory());
+                                shell.tagger_ui.ffmpeg_available = status.installed;
+                                shell.tagger_ui.ffmpeg_status = status;
+                                shell
+                                    .tagger_ui
+                                    .push_log(format!("ffmpeg install error: {err}"));
+                                shell.status_notice = Some(format!("ffmpeg install: {err}"));
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+                if task.is_none() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn cancel_ffmpeg_install(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref c) = self.tagger_ui.ffmpeg_cancel {
+            c.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn remove_ffmpeg_files(&mut self, cx: &mut Context<Self>) {
+        if self.tagger_ui.ffmpeg_installing || self.tagger_ui.running_job.is_some() {
+            return;
+        }
+        let data_dir = seiri_app::data_directory();
+        match remove_ffmpeg_runtime(&data_dir) {
+            Ok(()) => {
+                let status = ffmpeg_install_status(&data_dir);
+                self.tagger_ui.ffmpeg_available = status.installed;
+                self.tagger_ui.ffmpeg_status = status;
+                self.tagger_ui.push_log("Removed installed ffmpeg binary.");
+                self.status_notice = Some("Removed ffmpeg binary".to_string());
+            }
+            Err(err) => {
+                self.tagger_ui
+                    .push_log(format!("Failed removing ffmpeg: {err}"));
+                self.status_notice = Some(format!("Failed removing ffmpeg: {err}"));
             }
         }
         cx.notify();

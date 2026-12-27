@@ -7,6 +7,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- **AV1 / Fragmented-MP4 Video Support, Thumbnails & Async Codec Error Reporting (`seiri-media`, `seiri-tagger`, `seiri-app`):**
+  - Updated `decode_thumbnail_checked` video fallback chain (`Shell` → `ffmpeg` single-frame extract → Media Foundation → synthetic poster) and tagged fallback posters (`is_placeholder = true`) so synthetic slate-blue posters are never written to `ThumbDisk` or `media.thumb_rel`, while auto-invalidating previously cached legacy solid-slate posters on load (`is_legacy_poster`).
+  - Added `Clear Cache` (`ThumbDisk::clear` + GPU LRU flush) in **Settings → Library & Cache**.
+  - Updated MP4 container probing (`seiri-media::container`) to parse `mvex/mehd`, `sidx`, and `mdhd` durations when `mvhd.duration == 0`, with `ffmpeg` and Media Foundation `MF_PD_DURATION` fallbacks in `probe_file`, fixing `0:00` durations on fragmented MP4s (and re-probing stale `0:00` video rows during Rescan).
+  - Implemented `IMFPMediaPlayerCallback` in `video_host.rs` so async Media Foundation codec errors (`MF_E_TOPO_CODEC_NOT_FOUND` for AV1/HEVC) hide the black HWND and surface an actionable message in the Inspector and Lightbox.
+  - Added a 1-click **Install ffmpeg** downloader (`seiri-tagger::ffmpeg_runtime`) in **Settings → Tagging & Models** (resolving `GyanD/codexffmpeg`, verifying SHA-256, extracting `ffmpeg.exe` into `%LOCALAPPDATA%\Seiri\bin\ffmpeg.exe`, and automatically clearing stale video caches).
 - **Windows Video Playback & Shell/FFmpeg Verbatim Path Handling (`seiri-app`, `seiri-media`):** Stripped Windows `\\?\` / `\\?\UNC\` verbatim path prefixes via `seiri_core::strip_verbatim_path` before calling Media Foundation (`MFPCreateMediaPlayer`, `MFCreateSourceReaderFromURL`), Shell (`SHCreateItemFromParsingName`, `SHParseDisplayName`), WIC, and `ffmpeg -i`, resolving `Cannot open video (HRESULT(0x80070035))` errors for files under canonicalized library roots.
 
 ### Added

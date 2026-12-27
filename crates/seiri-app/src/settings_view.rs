@@ -9,6 +9,7 @@ use gpui::{
 use seiri_core::{ExecutionProvider, QuickAction, UpdateChannel};
 use seiri_tagger::catalog::{PreprocessKind, ThresholdPreset, is_model_installed, merged_catalog};
 use seiri_tagger::cuda_runtime::CudaInstallPhase;
+use seiri_tagger::ffmpeg_runtime::FfmpegInstallPhase;
 use seiri_tagger::models_directory;
 use seiri_ui::input::Input;
 use seiri_ui::scrollbar::{Scrollbar, ScrollbarMode};
@@ -479,7 +480,26 @@ fn render_library_section(
                             cx.notify();
                         }),
                     )
-                })),
+                }))
+                .child(action_chip(
+                    "clear-disk-cache",
+                    "Clear Cache",
+                    IconName::Trash,
+                    false,
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        let removed = this
+                            .thumb_cache
+                            .as_ref()
+                            .map(|cache| cache.update(cx, |c, cx| c.clear_disk_and_gpu(cx)))
+                            .unwrap_or(0);
+                        this.status_notice = Some(format!(
+                            "Cleared {} cached thumbnail file(s)",
+                            format_count(removed)
+                        ));
+                        cx.notify();
+                    }),
+                )),
         )
         .child(div().h(px(1.)).bg(p.divider))
         .child(
@@ -1347,12 +1367,7 @@ fn render_tagging_section(
                     }),
                 )),
         )
-        .child(keyframes_slider_row(
-            ts.video_keyframes,
-            st.ffmpeg_available,
-            p,
-            cx,
-        ))
+        .child(keyframes_slider_row(ts.video_keyframes, st, p, cx))
         .child(div().h(px(1.)).my(px(2.)).bg(p.divider))
         .child(
             h_flex()
@@ -1728,7 +1743,7 @@ fn render_tagging_section(
 
 fn keyframes_slider_row(
     keyframes: u32,
-    ffmpeg_available: bool,
+    st: &crate::tagging_view::TaggerUiState,
     p: &Palette,
     cx: &mut Context<SeiriShell>,
 ) -> impl IntoElement {
@@ -1736,9 +1751,167 @@ fn keyframes_slider_row(
     let frac = ((clamped - 1) as f32 / 15.0).clamp(0.0, 1.0);
     let track_bounds = std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::default()));
     let track_paint = track_bounds.clone();
+    let is_busy = st.running_job.is_some();
+
+    let ffmpeg_row: AnyElement = if st.ffmpeg_installing {
+        let (label, frac_dl) = if let Some(ref prog) = st.ffmpeg_progress {
+            let phase = match prog.phase {
+                FfmpegInstallPhase::Querying => "Resolving ffmpeg",
+                FfmpegInstallPhase::Downloading => "Downloading ffmpeg",
+                FfmpegInstallPhase::Extracting => "Extracting ffmpeg",
+            };
+            let bytes = format_bytes(i64::try_from(prog.bytes_received).unwrap_or(i64::MAX));
+            let text = match prog.total_bytes {
+                Some(t) if t > 0 => {
+                    let pct = ((prog.bytes_received as f64 / t as f64) * 100.0).clamp(0.0, 100.0);
+                    format!("{phase} • {bytes} ({pct:.0}%)")
+                }
+                _ => format!("{phase} • {bytes}"),
+            };
+            let dl_frac = match prog.phase {
+                FfmpegInstallPhase::Querying => 0.05,
+                FfmpegInstallPhase::Downloading => {
+                    prog.total_bytes.filter(|&t| t > 0).map_or(0.35, |t| {
+                        (prog.bytes_received as f32 / t as f32).clamp(0.05, 0.95)
+                    })
+                }
+                FfmpegInstallPhase::Extracting => 0.96,
+            };
+            (text, dl_frac)
+        } else {
+            ("Preparing ffmpeg install…".to_string(), 0.04)
+        };
+        v_flex()
+            .p(px(10.))
+            .gap(px(6.))
+            .rounded(radius::SMALL)
+            .bg(p.tile_bg)
+            .border(BORDER)
+            .border_color(p.border)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(p.text)
+                            .truncate()
+                            .child(label),
+                    )
+                    .child(action_chip(
+                        "st-ffmpeg-cancel",
+                        "Cancel",
+                        IconName::X,
+                        false,
+                        p,
+                        cx.listener(|this, _, _, cx| this.cancel_ffmpeg_install(cx)),
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(p.hover)
+                    .overflow_hidden()
+                    .child(div().h_full().w(gpui::relative(frac_dl)).bg(p.accent)),
+            )
+            .into_any_element()
+    } else if st.ffmpeg_status.installed {
+        let badge_txt = if st.ffmpeg_status.on_system_path {
+            "ffmpeg active (system PATH)".to_string()
+        } else {
+            let size_txt =
+                format_bytes(i64::try_from(st.ffmpeg_status.size_bytes).unwrap_or(i64::MAX));
+            format!("ffmpeg installed • {size_txt}")
+        };
+        h_flex()
+            .justify_between()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
+            .pt(px(2.))
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded(px(8.))
+                            .bg(gpui::hsla(0.36, 0.55, 0.45, 0.18))
+                            .border(BORDER)
+                            .border_color(gpui::hsla(0.36, 0.55, 0.55, 0.45))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(gpui::hsla(0.36, 0.65, 0.68, 1.0))
+                            .child(badge_txt),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child("Scene-change sampling + universal video thumbnails"),
+                    ),
+            )
+            .when(!st.ffmpeg_status.on_system_path, |d| {
+                d.child(
+                    div()
+                        .id("st-ffmpeg-remove")
+                        .role(Role::Button)
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(radius::SMALL)
+                        .text_xs()
+                        .text_color(if is_busy {
+                            p.text_tertiary
+                        } else {
+                            p.text_secondary
+                        })
+                        .when(!is_busy, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(p.hover).text_color(p.danger))
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.remove_ffmpeg_files(cx)),
+                                )
+                        })
+                        .child("Remove"),
+                )
+            })
+            .into_any_element()
+    } else {
+        h_flex()
+            .justify_between()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
+            .pt(px(2.))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_tertiary)
+                    .child(
+                        "Using Windows Media Foundation (install ffmpeg for AV1/VP9 thumbnails & scene-change sampling)",
+                    ),
+            )
+            .child(action_chip(
+                "st-ffmpeg-install",
+                "Install ffmpeg",
+                IconName::Download,
+                false,
+                p,
+                cx.listener(|this, _, _, cx| this.start_ffmpeg_install(cx)),
+            ))
+            .into_any_element()
+    };
 
     v_flex()
-        .gap(px(2.))
+        .gap(px(4.))
         .py(px(2.))
         .child(
             h_flex()
@@ -1844,16 +2017,7 @@ fn keyframes_slider_row(
                         ),
                 ),
         )
-        .child(
-            div()
-                .text_xs()
-                .text_color(p.text_tertiary)
-                .child(if ffmpeg_available {
-                    "Scene-change sampling active via ffmpeg"
-                } else {
-                    "Using Windows Media Foundation (install ffmpeg for scene-change sampling)"
-                }),
-        )
+        .child(ffmpeg_row)
 }
 
 fn threshold_preset_btn(

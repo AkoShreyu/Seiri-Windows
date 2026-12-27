@@ -147,6 +147,10 @@ impl ThumbDisk {
                     continue;
                 }
             };
+            if is_legacy_poster(&thumb) {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
             self.hits.fetch_add(1, Ordering::Relaxed);
             touch_if_stale(&path);
             return Ok(Some(CachedThumb {
@@ -189,6 +193,46 @@ impl ThumbDisk {
         }
         Ok(())
     }
+
+    /// Delete every cached thumbnail file in the disk cache directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when a file cannot be removed.
+    pub fn clear(&self) -> Result<usize, MediaError> {
+        let mut removed = 0usize;
+        let Ok(read) = fs::read_dir(&self.root) else {
+            return Ok(0);
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".jpg") || name.ends_with(".qoi") || name.ends_with(".tmp") {
+                fs::remove_file(&path)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+}
+
+/// Detect the synthetic slate-blue `[32, 48, 64]` video placeholder poster even after JPEG
+/// compression so stale placeholder entries auto-invalidate once a real decoder is available.
+#[must_use]
+pub fn is_legacy_poster(thumb: &RgbaThumb) -> bool {
+    if thumb.pixels.len() < 4 {
+        return false;
+    }
+    thumb.pixels.as_chunks::<4>().0.iter().all(|px| {
+        px[0].abs_diff(32) <= 6
+            && px[1].abs_diff(48) <= 6
+            && px[2].abs_diff(64) <= 6
+            && px[3] >= 250
+    })
 }
 
 struct Listed {
@@ -496,6 +540,26 @@ mod tests {
             assert!(stored.path.is_file(), "{}", stored.file_name);
         }
         assert_eq!(disk.stats().files, 8);
+        assert!(disk.clear().unwrap() >= 8);
+        assert_eq!(disk.stats().files, 0);
+
+        // Stale slate-blue video placeholder poster auto-invalidates on load.
+        let poster_thumb = RgbaThumb {
+            width: 16,
+            height: 16,
+            pixels: [32u8, 48, 64, 255].repeat(16 * 16),
+        };
+        assert!(is_legacy_poster(&poster_thumb));
+        assert!(!is_legacy_poster(&gradient(16)));
+        let key = ThumbKey {
+            path: "vid.mp4".to_string(),
+            byte_size: 42,
+            mtime_utc: "t".to_string(),
+            edge_px: 16,
+        };
+        disk.store(&key, &poster_thumb).unwrap();
+        assert_eq!(disk.load(&key).unwrap(), None);
+
         let _ = fs::remove_dir_all(dir);
     }
 

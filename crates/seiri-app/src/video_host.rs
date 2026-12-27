@@ -18,7 +18,9 @@ use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteObject, FillRect, HBRUSH, InvalidateRect,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMFPMediaPlayer, MF_VERSION, MFP_MEDIAPLAYER_STATE_PLAYING, MFP_MEDIAPLAYER_STATE_STOPPED,
+    IMFPMediaPlayer, IMFPMediaPlayerCallback, IMFPMediaPlayerCallback_Impl, MF_VERSION,
+    MFP_EVENT_HEADER, MFP_EVENT_TYPE_ERROR, MFP_EVENT_TYPE_MEDIAITEM_CREATED,
+    MFP_EVENT_TYPE_MEDIAITEM_SET, MFP_MEDIAPLAYER_STATE_PLAYING, MFP_MEDIAPLAYER_STATE_STOPPED,
     MFP_OPTION_NO_REMOTE_DESKTOP_OPTIMIZATION, MFP_POSITIONTYPE_100NS, MFSTARTUP_FULL,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -32,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_EX_STYLE, WM_APP, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_SIZE, WM_TIMER, WNDCLASSW,
     WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
-use windows::core::{BOOL, HRESULT, Interface, PCWSTR, s, w};
+use windows::core::{BOOL, HRESULT, Interface, PCWSTR, implement, s, w};
 
 const WM_APP_CMD: u32 = WM_APP + 42;
 const WM_APP_QUIT: u32 = WM_APP + 43;
@@ -291,12 +293,80 @@ pub fn shutdown() {
 struct ActivePlayer {
     path: PathBuf,
     mp: IMFPMediaPlayer,
+    _cb: IMFPMediaPlayerCallback,
     want_playing: bool,
     pending_start: u32,
     asked_at: Option<(bool, Instant)>,
     volume: f32,
     muted: bool,
     loop_enabled: bool,
+}
+
+#[allow(
+    unsafe_code,
+    reason = "windows::core::implement expands to unsafe COM vtable code on generated _Impl types"
+)]
+mod cb_impl {
+    use super::*;
+
+    #[implement(IMFPMediaPlayerCallback)]
+    pub(super) struct PlayerCallback {
+        pub(super) path: PathBuf,
+        pub(super) hwnd_raw: isize,
+    }
+
+    impl IMFPMediaPlayerCallback_Impl for PlayerCallback_Impl {
+        fn OnMediaPlayerEvent(&self, peventheader: *const MFP_EVENT_HEADER) {
+            if peventheader.is_null() {
+                return;
+            }
+            // SAFETY: MFPlay supplies a valid `MFP_EVENT_HEADER` pointer for the duration of this call.
+            let ev = unsafe { &*peventheader };
+            let is_err = ev.eEventType == MFP_EVENT_TYPE_ERROR || ev.hrEvent.is_err();
+            if is_err
+                && matches!(
+                    ev.eEventType,
+                    MFP_EVENT_TYPE_ERROR
+                        | MFP_EVENT_TYPE_MEDIAITEM_CREATED
+                        | MFP_EVENT_TYPE_MEDIAITEM_SET
+                )
+            {
+                let msg = super::format_mf_video_error(ev.hrEvent);
+                if let Ok(mut snap) = super::shared_snapshot().lock()
+                    && snap.active_path.as_ref() == Some(&self.path)
+                {
+                    snap.playing = false;
+                    snap.error = Some(msg);
+                }
+                if self.hwnd_raw != 0 {
+                    // SAFETY: `hwnd_raw` is the live `seiri-video-sta` host window.
+                    unsafe {
+                        let _ = ShowWindowAsync(HWND(self.hwnd_raw as *mut _), SW_HIDE);
+                        let _ = PostMessageW(
+                            Some(HWND(self.hwnd_raw as *mut _)),
+                            WM_APP_CMD,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+use cb_impl::PlayerCallback;
+
+fn format_mf_video_error(hr: HRESULT) -> String {
+    let code = hr.0 as u32;
+    match code {
+        // MF_E_TOPO_CODEC_NOT_FOUND, MF_E_UNSUPPORTED_BYTESTREAM_TYPE, MF_E_UNSUPPORTED_FORMAT
+        0xC00D_5212 | 0xC00D_36B4 | 0xC00D_36C4 | 0xC00D_36B2 => {
+            "Video codec not installed (e.g. AV1 / HEVC) — install the Windows AV1 Video Extension or click Open"
+                .to_string()
+        }
+        0x8007_0035 => "Cannot access video path (network/UNC error 0x80070035)".to_string(),
+        _ => format!("Video playback error (0x{code:08X}) — click Open to play externally"),
+    }
 }
 
 struct StaState {
@@ -521,15 +591,20 @@ fn handle_cmd(cmd: VideoCmd) {
                 };
                 let clean_path = seiri_core::strip_verbatim_path(&path);
                 let wide = wide_null(&clean_path);
+                let cb: IMFPMediaPlayerCallback = PlayerCallback {
+                    path: path.clone(),
+                    hwnd_raw: hwnd.0 as isize,
+                }
+                .into();
                 let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
                 #[expect(unsafe_code, reason = "Create MFPlay player bound to host HWND")]
-                // SAFETY: `wide` is null-terminated UTF-16 and `hwnd` is alive on this STA thread.
+                // SAFETY: `wide` is null-terminated UTF-16, `cb` is valid COM callback, `hwnd` is alive on this STA thread.
                 let hr = unsafe {
                     create(
                         PCWSTR(wide.as_ptr()),
                         BOOL(0),
                         MFP_OPTION_NO_REMOTE_DESKTOP_OPTIMIZATION.0 as u32,
-                        std::ptr::null_mut(),
+                        cb.as_raw(),
                         hwnd,
                         &mut raw,
                     )
@@ -538,7 +613,7 @@ fn handle_cmd(cmd: VideoCmd) {
                     if let Ok(mut snap) = shared_snapshot().lock() {
                         snap.active_path = Some(path);
                         snap.playing = false;
-                        snap.error = Some(format!("Cannot open video ({hr:?})"));
+                        snap.error = Some(format_mf_video_error(hr));
                     }
                     hide_host_sta(hwnd);
                     return;
@@ -559,6 +634,7 @@ fn handle_cmd(cmd: VideoCmd) {
                         st.player = Some(ActivePlayer {
                             path: path.clone(),
                             mp,
+                            _cb: cb,
                             want_playing: true,
                             pending_start: 200,
                             asked_at: Some((true, Instant::now())),
@@ -745,6 +821,15 @@ fn handle_cmd(cmd: VideoCmd) {
 }
 
 fn tick_player_sta(hwnd: HWND) {
+    if shared_snapshot().lock().is_ok_and(|s| s.error.is_some()) {
+        hide_host_sta(hwnd);
+        #[expect(unsafe_code, reason = "Stop poll timer when player hit async error")]
+        // SAFETY: valid STA HWND.
+        unsafe {
+            let _ = KillTimer(Some(hwnd), PLAY_TIMER);
+        }
+        return;
+    }
     let info = STA_STATE.with(|s| {
         let mut b = s.borrow_mut();
         let st = b.as_mut()?;

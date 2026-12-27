@@ -123,6 +123,11 @@ impl GpuThumbCache {
         cx.notify();
     }
 
+    pub fn clear_disk_and_gpu(&mut self, cx: &mut Context<Self>) -> usize {
+        self.clear(cx);
+        self.pool.disk().clear().unwrap_or(0)
+    }
+
     #[must_use]
     pub fn stats(&self) -> LruStats {
         self.lru.stats()
@@ -262,9 +267,13 @@ fn load_and_record(db_path: &Path, ready: Vec<ThumbDone>) -> Vec<DecodedThumb> {
             if let Some(ref db) = db {
                 let _ = record_thumb(db, &done);
             }
-            let pixels = decode_cached_thumb(&done.cache_file)
-                .map(|thumb| (thumb.width, thumb.height, rgba_to_bgra(&thumb.pixels)))
-                .map_err(|err| err.to_string());
+            let pixels = if let Some(ref thumb) = done.inline_thumb {
+                Ok((thumb.width, thumb.height, rgba_to_bgra(&thumb.pixels)))
+            } else {
+                decode_cached_thumb(&done.cache_file)
+                    .map(|thumb| (thumb.width, thumb.height, rgba_to_bgra(&thumb.pixels)))
+                    .map_err(|err| err.to_string())
+            };
             DecodedThumb { done, pixels }
         })
         .collect()

@@ -135,45 +135,76 @@ fn collect_animated<'a>(
     Ok(out)
 }
 
+/// Decoded thumbnail pixels paired with whether the result is only a synthetic
+/// placeholder poster (which callers should not persist to disk cache).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedThumb {
+    pub thumb: RgbaThumb,
+    pub is_placeholder: bool,
+}
+
 /// Decode a thumbnail for `path`, longest side `edge`.
-///
-/// Still images use the `image` crate. HEIC/RAW fall back to an embedded JPEG
-/// preview, then (on Windows) Shell and WIC. Video tries Shell, which gives up
-/// after a few seconds, then a sized poster. WIC is not a video decoder.
 ///
 /// # Errors
 ///
 /// Returns an error when every decoder misses and the file is not a video.
 pub fn decode_thumbnail(path: &Path, edge: u32) -> Result<RgbaThumb, MediaError> {
+    decode_thumbnail_checked(path, edge).map(|d| d.thumb)
+}
+
+/// Universal thumbnail decoder returning [`DecodedThumb`] so callers can skip
+/// disk-caching placeholder posters when a video codec is unavailable:
+/// 1. Still images: `image` crate → embedded JPEG → Shell → WIC.
+/// 2. Videos: Windows Shell → `ffmpeg` single-frame extract → Media Foundation → synthetic poster (`is_placeholder = true`).
+///
+/// # Errors
+///
+/// Returns an error when every decoder misses and the file is not a video.
+pub fn decode_thumbnail_checked(path: &Path, edge: u32) -> Result<DecodedThumb, MediaError> {
     let edge = if edge == 0 { DEFAULT_EDGE_PX } else { edge };
+    let ready = |thumb: RgbaThumb| DecodedThumb {
+        thumb,
+        is_placeholder: false,
+    };
     if let Ok(image) = image::open(path) {
-        return Ok(fit_image(&image, edge));
+        return Ok(ready(fit_image(&image, edge)));
     }
     let window = read_prefix(path, PROBE_FULL_LIMIT).unwrap_or_default();
     if let Some(jpeg) = find_embedded_jpeg(&window)
         && let Ok(image) = image::load_from_memory(&jpeg)
     {
-        return Ok(fit_image(&image, edge));
+        return Ok(ready(fit_image(&image, edge)));
     }
     #[cfg(windows)]
     if let Ok(thumb) = crate::win::shell_thumbnail(path, edge) {
-        return Ok(thumb);
+        return Ok(ready(thumb));
     }
     let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
     let kind = classify_ext(ext);
-    // WIC registers still-image codecs (HEIC, AVIF, RAW). A video container
-    // can stall a codec lookup the same way Shell can, and it cannot supply
-    // the poster below.
     #[cfg(windows)]
     if kind != Some(MediaKind::Video)
         && let Ok(thumb) = crate::win::wic_rgba(path, edge)
     {
-        return Ok(fit_thumb(&thumb, edge));
+        return Ok(ready(fit_thumb(&thumb, edge)));
     }
     if kind == Some(MediaKind::Video) {
+        if let Some(ffmpeg) = find_ffmpeg_path(None)
+            && let Ok(thumb) = extract_video_thumb_ffmpeg(&ffmpeg, path, edge)
+        {
+            return Ok(ready(thumb));
+        }
+        #[cfg(windows)]
+        if let Ok(mut frames) = crate::win::extract_video_keyframes_mf(path, 1, edge)
+            && !frames.is_empty()
+        {
+            return Ok(ready(frames.swap_remove(0)));
+        }
         let info = probe_container(&window);
         let (width, height) = (info.width.unwrap_or(320), info.height.unwrap_or(180));
-        return Ok(poster(width, height, edge));
+        return Ok(DecodedThumb {
+            thumb: poster(width, height, edge),
+            is_placeholder: true,
+        });
     }
     Err(MediaError::message(format!(
         "no thumbnail decoder for {}",
@@ -359,7 +390,68 @@ fn extract_video_keyframes_ffmpeg(
     Ok(frames)
 }
 
-fn probe_duration_ffmpeg(ffmpeg: &Path, path: &Path) -> Option<f64> {
+fn extract_video_thumb_ffmpeg(
+    ffmpeg: &Path,
+    path: &Path,
+    edge: u32,
+) -> Result<RgbaThumb, MediaError> {
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let edge = edge.max(64);
+    let clean_input = seiri_core::strip_verbatim_path(path);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("seiri-ffmpeg-thumb-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let _guard = TempDirGuard(tmp_dir.clone());
+    let out_path = tmp_dir.join("thumb.png");
+
+    let scale = format!("scale=w={edge}:h={edge}:force_original_aspect_ratio=decrease");
+    // Fast seek into 1s avoids initial black fade-ins; fall back to frame 0 for < 1s clips.
+    for seek in [true, false] {
+        let mut cmd = new_ffmpeg_command(ffmpeg);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+        if seek {
+            cmd.args(["-ss", "1"]);
+        }
+        cmd.arg("-i").arg(&clean_input).args([
+            "-frames:v",
+            "1",
+            "-vf",
+            if seek {
+                &scale
+            } else {
+                // Use thumbnail filter when seeking failed on short clips.
+                ""
+            },
+        ]);
+        if !seek {
+            // Reconstruct args cleanly so empty string isn't passed.
+            cmd = new_ffmpeg_command(ffmpeg);
+            cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+                .arg(&clean_input)
+                .args(["-frames:v", "1", "-vf", &format!("thumbnail,{scale}")]);
+        }
+        cmd.arg(&out_path);
+        let _ = cmd.output();
+        if out_path.is_file()
+            && let Ok(img) = image::open(&out_path)
+        {
+            return Ok(fit_image(&img, edge));
+        }
+    }
+    Err(MediaError::message("ffmpeg thumbnail decode failed"))
+}
+
+pub(crate) fn probe_duration_ffmpeg(ffmpeg: &Path, path: &Path) -> Option<f64> {
     let clean_input = seiri_core::strip_verbatim_path(path);
     let out = new_ffmpeg_command(ffmpeg)
         .args(["-hide_banner", "-i"])
@@ -522,9 +614,12 @@ mod tests {
         mp4.extend_from_slice(&track);
         let mp4_path = dir.join("c.mp4");
         std::fs::write(&mp4_path, mp4).unwrap();
-        let poster = decode_thumbnail(&mp4_path, 160).unwrap();
-        assert_eq!(poster.width, 160);
-        assert_eq!(poster.height, 90);
+        let poster = decode_thumbnail_checked(&mp4_path, 160).unwrap();
+        assert_eq!(poster.thumb.width, 160);
+        assert_eq!(poster.thumb.height, 90);
+        assert!(poster.is_placeholder);
+        let img_checked = decode_thumbnail_checked(&png, 16).unwrap();
+        assert!(!img_checked.is_placeholder);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -146,6 +146,22 @@ fn decode_window(
         if probe.duration_ms.is_none() {
             probe.duration_ms = container.duration_ms;
         }
+        if kind == MediaKind::Video && probe.duration_ms.is_none_or(|d| d <= 0) {
+            if let Some(ffmpeg) = crate::thumb::find_ffmpeg_path(None)
+                && let Some(secs) = crate::thumb::probe_duration_ffmpeg(&ffmpeg, path)
+            {
+                let ms = (secs * 1000.0).round() as i64;
+                if ms > 0 {
+                    probe.duration_ms = Some(ms);
+                }
+            }
+            #[cfg(windows)]
+            if probe.duration_ms.is_none_or(|d| d <= 0)
+                && let Some(ms) = crate::win::probe_video_duration_mf(path)
+            {
+                probe.duration_ms = Some(ms);
+            }
+        }
     }
     if (probe.width.is_none() || probe.color_bucket.is_none())
         && let Some(jpeg) = find_embedded_jpeg(window)

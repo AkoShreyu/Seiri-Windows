@@ -295,7 +295,12 @@ fn thumb_pool_caches_gallery_formats_and_respects_cancellation_via_generation() 
         match pool.recv_timeout(Duration::from_millis(200)) {
             Some(ThumbOutcome::Ready(done)) => {
                 assert_eq!(done.generation, 7);
-                assert!(done.cache_file.is_file(), "{}", done.file_name);
+                if done.is_placeholder {
+                    assert!(done.file_name.is_empty());
+                    assert!(done.inline_thumb.is_some());
+                } else {
+                    assert!(done.cache_file.is_file(), "{}", done.file_name);
+                }
                 seiri_media::record_thumb(&db, &done).unwrap();
                 ready.push(done.media_id);
             }
