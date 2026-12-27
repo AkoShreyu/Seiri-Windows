@@ -739,3 +739,178 @@ fn common_tags_and_batch_remove_work_across_selection() {
     assert_eq!(removed, 2);
     assert!(db.common_tags_for(&[a, b]).unwrap().is_empty());
 }
+
+#[test]
+fn dashboard_queries_cover_folders_failures_older_models_and_top_tags() {
+    use seiri_db::{TaggingItemStatus, TaggingListFilter};
+
+    let db = LibraryDb::open_in_memory().unwrap();
+    let f_reddit = db.upsert_folder("D:/Reddit", Some("Reddit")).unwrap();
+    let f_pixiv = db.upsert_folder("D:/Pixiv", Some("Pixiv")).unwrap();
+
+    let mut r1 = sample("reddit/a.png", MediaKind::Image);
+    r1.folder_id = Some(f_reddit);
+    let mut r2 = sample("reddit/b.png", MediaKind::Image);
+    r2.folder_id = Some(f_reddit);
+    let mut p1 = sample("pixiv/c.png", MediaKind::Image);
+    p1.folder_id = Some(f_pixiv);
+    let mut p_missing = sample("pixiv/missing.png", MediaKind::Image);
+    p_missing.folder_id = Some(f_pixiv);
+
+    let id_r1 = db.upsert_media(&r1).unwrap();
+    let id_r2 = db.upsert_media(&r2).unwrap();
+    let id_p1 = db.upsert_media(&p1).unwrap();
+    let id_missing = db.upsert_media(&p_missing).unwrap();
+    db.set_missing(id_missing, true).unwrap();
+
+    // r1 tagged by current model, r2 untagged + failed, p1 tagged by older model
+    db.replace_tags(
+        id_r1,
+        TagSource::Model,
+        Some("pixai-tagger-v1.0"),
+        &[
+            ScoredTag {
+                name: "1girl".to_string(),
+                category: TagCategory::General,
+                confidence: Some(0.95),
+                model_id: Some("pixai-tagger-v1.0".to_string()),
+            },
+            ScoredTag {
+                name: "hatsune miku".to_string(),
+                category: TagCategory::Character,
+                confidence: Some(0.91),
+                model_id: Some("pixai-tagger-v1.0".to_string()),
+            },
+        ],
+    )
+    .unwrap();
+    db.replace_tags(
+        id_p1,
+        TagSource::Model,
+        Some("wd-swinv2-tagger-v3"),
+        &[
+            ScoredTag {
+                name: "1girl".to_string(),
+                category: TagCategory::General,
+                confidence: Some(0.88),
+                model_id: Some("wd-swinv2-tagger-v3".to_string()),
+            },
+            ScoredTag {
+                name: "kagamine rin".to_string(),
+                category: TagCategory::Character,
+                confidence: Some(0.82),
+                model_id: Some("wd-swinv2-tagger-v3".to_string()),
+            },
+        ],
+    )
+    .unwrap();
+    db.set_tag_error(id_r2, Some("ONNX decode timeout"))
+        .unwrap();
+
+    // 1. Per-root coverage (ignores missing items)
+    let cov = db.folder_coverage().unwrap();
+    assert_eq!(cov.len(), 2);
+    let pixiv_cov = cov.iter().find(|c| c.folder_id == f_pixiv).unwrap();
+    assert_eq!(
+        (pixiv_cov.total, pixiv_cov.tagged, pixiv_cov.untagged),
+        (1, 1, 0)
+    );
+    let reddit_cov = cov.iter().find(|c| c.folder_id == f_reddit).unwrap();
+    assert_eq!(
+        (reddit_cov.total, reddit_cov.tagged, reddit_cov.untagged),
+        (2, 1, 1)
+    );
+    assert_eq!(
+        db.untagged_media_ids(Some(f_reddit), 100).unwrap(),
+        vec![id_r2]
+    );
+
+    // 2. Tag failures + clear-on-success
+    assert_eq!(db.count_tag_failures().unwrap(), 1);
+    let fails = db.list_tag_failures(10).unwrap();
+    assert_eq!(fails.len(), 1);
+    assert_eq!(fails[0].media_id, id_r2);
+    assert_eq!(fails[0].reason, "ONNX decode timeout");
+    assert!(!fails[0].failed_at.is_empty());
+
+    // 3. Older model detection
+    let enabled = vec!["pixai-tagger-v1.0".to_string()];
+    assert_eq!(db.count_older_model_media(&enabled).unwrap(), 1);
+    let older = db.list_older_model_media(&enabled, 10).unwrap();
+    assert_eq!(older.len(), 1);
+    assert_eq!(older[0].media_id, id_p1);
+    assert_eq!(older[0].model_ids, vec!["wd-swinv2-tagger-v3".to_string()]);
+    assert_eq!(db.older_model_media_ids(&enabled, 10).unwrap(), vec![id_p1]);
+    assert_eq!(db.count_older_model_media(&[]).unwrap(), 0);
+
+    // 4. Top tags by category
+    let top_gen = db.top_tags_by_category(TagCategory::General, 15).unwrap();
+    assert_eq!(top_gen.len(), 1);
+    assert_eq!(top_gen[0].name, "1girl");
+    assert_eq!(top_gen[0].use_count, 2);
+
+    let top_char = db.top_tags_by_category(TagCategory::Character, 15).unwrap();
+    assert_eq!(top_char.len(), 2);
+
+    // 5. Unified filterable list
+    let all = db
+        .list_tagging_items(TaggingListFilter::All, &enabled, 50)
+        .unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].media_id, id_r2);
+    assert_eq!(all[0].status, TaggingItemStatus::Failed);
+    let older_row = all.iter().find(|r| r.media_id == id_p1).unwrap();
+    assert_eq!(older_row.status, TaggingItemStatus::OlderModel);
+    let ok_row = all.iter().find(|r| r.media_id == id_r1).unwrap();
+    assert_eq!(ok_row.status, TaggingItemStatus::Tagged);
+
+    assert_eq!(
+        db.list_tagging_items(TaggingListFilter::NeedsAttention, &enabled, 50)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        db.list_tagging_items(TaggingListFilter::OlderModel, &enabled, 50)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        db.list_tagging_items(TaggingListFilter::Untagged, &enabled, 50)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Retagging r2 with the active model clears its failure automatically
+    db.replace_tags(
+        id_r2,
+        TagSource::Model,
+        Some("pixai-tagger-v1.0"),
+        &[ScoredTag {
+            name: "solo".to_string(),
+            category: TagCategory::General,
+            confidence: Some(0.9),
+            model_id: Some("pixai-tagger-v1.0".to_string()),
+        }],
+    )
+    .unwrap();
+    assert_eq!(db.count_tag_failures().unwrap(), 0);
+    assert!(db.list_tag_failures(10).unwrap().is_empty());
+
+    // Retagging p1 with active model (passing None clears all prior source='model' rows, matching persist_tag_output) drops older model count to 0
+    db.replace_tags(
+        id_p1,
+        TagSource::Model,
+        None,
+        &[ScoredTag {
+            name: "1girl".to_string(),
+            category: TagCategory::General,
+            confidence: Some(0.93),
+            model_id: Some("pixai-tagger-v1.0".to_string()),
+        }],
+    )
+    .unwrap();
+    assert_eq!(db.count_older_model_media(&enabled).unwrap(), 0);
+}

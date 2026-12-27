@@ -9,7 +9,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use seiri_core::{
     ExecutionProvider, Group, MediaItem, QueryExpr, Settings, TagCategory, TagSource,
 };
-use seiri_db::{FolderRecord, LibraryCounts, LibraryDb, TagExplorerRow, TagLink, TagSuggestion};
+use seiri_db::{
+    FolderCoverage, FolderRecord, LibraryCounts, LibraryDb, TagExplorerRow, TagFailureRecord,
+    TagHit, TagLink, TagSuggestion, TaggingDashboardItem, TaggingListFilter,
+};
 use seiri_media::{
     ConfirmedPermanent, DEFAULT_DEBOUNCE, DeleteMode, DeleteReport, LibraryChange, LibraryWatcher,
     ScanReport, ScanRoot, SidecarTag, TrashLayout, delete_paths, open_path, read_exif_summary,
@@ -512,7 +515,15 @@ pub fn collect_work_items_by_ids(
     priority: TagPriority,
 ) -> Result<Vec<TagWorkItem>, String> {
     let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
-    let roots = folder_root_map(&db)?;
+    collect_work_items_from_db(&db, ids, priority)
+}
+
+fn collect_work_items_from_db(
+    db: &LibraryDb,
+    ids: &[i64],
+    priority: TagPriority,
+) -> Result<Vec<TagWorkItem>, String> {
+    let roots = folder_root_map(db)?;
     let mut out = Vec::with_capacity(ids.len());
     for &id in ids {
         let Some(item) = db.media_by_id(id).map_err(|err| err.to_string())? else {
@@ -531,6 +542,93 @@ pub fn collect_work_items_by_ids(
         }
     }
     Ok(out)
+}
+
+/// Collect untagged items for one specific folder (`folder_id`).
+pub fn collect_untagged_work_items_for_folder(
+    db_path: &Path,
+    folder_id: i64,
+) -> Result<Vec<TagWorkItem>, String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    let ids = db
+        .untagged_media_ids(Some(folder_id), 200_000)
+        .map_err(|err| err.to_string())?;
+    collect_work_items_from_db(&db, &ids, TagPriority::Normal)
+}
+
+/// Collect all items whose AI tags came from a model not in `enabled_model_ids`.
+pub fn collect_older_model_work_items(
+    db_path: &Path,
+    enabled_model_ids: &[String],
+) -> Result<Vec<TagWorkItem>, String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    let ids = db
+        .older_model_media_ids(enabled_model_ids, 200_000)
+        .map_err(|err| err.to_string())?;
+    collect_work_items_from_db(&db, &ids, TagPriority::Normal)
+}
+
+/// Collect all failed items from `tag_failures` for Retry All.
+pub fn collect_failed_work_items(db_path: &Path) -> Result<Vec<TagWorkItem>, String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    let fails = db
+        .list_tag_failures(10_000)
+        .map_err(|err| err.to_string())?;
+    let ids: Vec<i64> = fails.into_iter().map(|f| f.media_id).collect();
+    collect_work_items_from_db(&db, &ids, TagPriority::High)
+}
+
+/// Snapshot of Tagging Dashboard metrics loaded off the UI thread.
+#[derive(Debug, Clone, Default)]
+pub struct TaggingDashboardSnapshot {
+    pub total_items: usize,
+    pub tagged_items: usize,
+    pub untagged_items: usize,
+    pub folder_coverage: Vec<FolderCoverage>,
+    pub failures: Vec<TagFailureRecord>,
+    pub failure_count: usize,
+    pub older_model_count: usize,
+    pub top_general_tags: Vec<TagHit>,
+    pub top_character_tags: Vec<TagHit>,
+    pub list_items: Vec<TaggingDashboardItem>,
+}
+
+/// Load all Tagging Dashboard cards and the unified item list off the UI thread.
+pub fn load_tagging_dashboard(
+    db_path: &Path,
+    enabled_model_ids: &[String],
+    list_filter: TaggingListFilter,
+) -> Result<TaggingDashboardSnapshot, String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    let counts = db.library_counts().map_err(|err| err.to_string())?;
+    let folder_coverage = db.folder_coverage().map_err(|err| err.to_string())?;
+    let failure_count = db.count_tag_failures().map_err(|err| err.to_string())?;
+    let failures = db.list_tag_failures(50).map_err(|err| err.to_string())?;
+    let older_model_count = db
+        .count_older_model_media(enabled_model_ids)
+        .map_err(|err| err.to_string())?;
+    let top_general_tags = db
+        .top_tags_by_category(TagCategory::General, 15)
+        .map_err(|err| err.to_string())?;
+    let top_character_tags = db
+        .top_tags_by_category(TagCategory::Character, 15)
+        .map_err(|err| err.to_string())?;
+    let list_items = db
+        .list_tagging_items(list_filter, enabled_model_ids, 200)
+        .map_err(|err| err.to_string())?;
+
+    Ok(TaggingDashboardSnapshot {
+        total_items: counts.total,
+        tagged_items: counts.total.saturating_sub(counts.untagged),
+        untagged_items: counts.untagged,
+        folder_coverage,
+        failures,
+        failure_count,
+        older_model_count,
+        top_general_tags,
+        top_character_tags,
+        list_items,
+    })
 }
 
 /// Collect all non-missing items lacking an embedding row for `clip_model_id` (`M6-T04`).

@@ -1,18 +1,23 @@
 //! Sectioned Settings view (`M3-T05`, polished for Feedback #9).
 
+use std::sync::atomic::Ordering;
+
 use gpui::{
-    AnyElement, AppContext, Context, InteractiveElement, IntoElement, ParentElement, Role,
-    StatefulInteractiveElement, Styled, div, px, rgb,
+    AnyElement, AppContext, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Role, StatefulInteractiveElement, Styled, canvas, div, px, rgb,
 };
 use seiri_core::{ExecutionProvider, QuickAction, UpdateChannel};
+use seiri_tagger::catalog::{PreprocessKind, ThresholdPreset, is_model_installed, merged_catalog};
+use seiri_tagger::models_directory;
 use seiri_ui::input::Input;
 use seiri_ui::scrollbar::{Scrollbar, ScrollbarMode};
 use seiri_ui::tokens::{BORDER, icon, radius, space, typography};
 use seiri_ui::{BackdropMode, FluentBuilder as _, Icon, IconName, Palette, h_flex, themes, v_flex};
 
+use crate::menu::{MenuItem, OpenMenu};
 use crate::quick_actions;
 use crate::shell::SeiriShell;
-use seiri_app::state::format_count;
+use seiri_app::state::{format_bytes, format_count};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum SettingsSection {
@@ -429,17 +434,26 @@ fn render_library_section(
 
     let disk_cap = shell.settings.cache.disk_limit_mb;
     let mem_cap = shell.settings.cache.memory_limit_mb;
-    let cache_desc = shell.thumb_cache.as_ref().map(|cache| {
-        let stats = cache.read(cx).stats();
-        format!(
-            "GPU memory in use: {} / {} ({} cached)",
-            seiri_app::state::format_bytes(stats.used_bytes as i64),
-            seiri_app::state::format_bytes(stats.budget_bytes as i64),
-            format_count(stats.ready_count),
-        )
-    });
+    let cache_desc = match shell.thumb_cache.as_ref() {
+        Some(cache) => {
+            let stats = cache.read(cx).stats();
+            format!(
+                "Disk limit: {} MB • GPU memory: {} / {} ({} cached)",
+                format_count(disk_cap as usize),
+                format_bytes(stats.used_bytes as i64),
+                format_bytes(stats.budget_bytes as i64),
+                format_count(stats.ready_count),
+            )
+        }
+        None => format!(
+            "Disk limit: {} MB • GPU budget: {} MB",
+            format_count(disk_cap as usize),
+            format_count(mem_cap as usize),
+        ),
+    };
+    let adv_open = shell.settings_cache_advanced_open;
 
-    let cache_card = section_card("Thumbnail Cache", cache_desc, p)
+    let mut cache_card = section_card("Thumbnail Cache", Some(cache_desc), p)
         .child(
             h_flex()
                 .gap(px(10.))
@@ -466,7 +480,50 @@ fn render_library_section(
                     )
                 })),
         )
+        .child(div().h(px(1.)).bg(p.divider))
         .child(
+            h_flex()
+                .id("cache-advanced-toggle")
+                .role(Role::Button)
+                .justify_between()
+                .items_center()
+                .py(px(2.))
+                .cursor_pointer()
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(
+                            Icon::new(if adv_open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .size(icon::XS)
+                            .text_color(p.text_tertiary),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.text_secondary)
+                                .child("Advanced"),
+                        ),
+                )
+                .when(!adv_open, |d| {
+                    d.child(div().text_xs().text_color(p.text_tertiary).child(format!(
+                        "GPU texture budget: {} MB",
+                        format_count(mem_cap as usize)
+                    )))
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings_cache_advanced_open = !this.settings_cache_advanced_open;
+                    cx.notify();
+                })),
+        );
+
+    if adv_open {
+        cache_card = cache_card.child(
             h_flex()
                 .gap(px(10.))
                 .flex_wrap()
@@ -509,6 +566,7 @@ fn render_library_section(
                     }),
                 )),
         );
+    }
 
     v_flex()
         .max_w(px(740.))
@@ -749,104 +807,992 @@ fn render_tagging_section(
     cx: &mut Context<SeiriShell>,
 ) -> AnyElement {
     let ts = &shell.settings.tagger;
+    let st = &shell.tagger_ui;
+    let is_busy = st.running_job.is_some();
+    let models_dir = models_directory(&seiri_app::data_directory());
+    let catalog = merged_catalog(&ts.custom_models);
+    let clip_installed = catalog
+        .iter()
+        .find(|m| m.id == "clip-vit-b32-openai")
+        .is_some_and(|e| is_model_installed(&models_dir, e));
+
+    // 1. Models Catalog Card
+    let enabled_installed_count = catalog
+        .iter()
+        .filter(|m| {
+            m.is_tagger()
+                && is_model_installed(&models_dir, m)
+                && ts
+                    .enabled_model_ids
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(&m.id))
+        })
+        .count();
+
+    let mut models_card = section_card(
+        "Models",
+        Some(format!(
+            "{} active tagger{}",
+            enabled_installed_count,
+            if enabled_installed_count == 1 {
+                ""
+            } else {
+                "s"
+            }
+        )),
+        p,
+    );
+
+    for entry in &catalog {
+        let installed = is_model_installed(&models_dir, entry);
+        let dl_state = st.downloads.get(&entry.id);
+        let enabled = ts
+            .enabled_model_ids
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&entry.id));
+        let is_tagger = entry.is_tagger();
+
+        let status_label = if let Some(dl) = dl_state {
+            let bytes = format_bytes(i64::try_from(dl.received).unwrap_or(i64::MAX));
+            match dl.total {
+                Some(t) if t > 0 => {
+                    let pct = ((dl.received as f64 / t as f64) * 100.0).clamp(0.0, 100.0);
+                    format!("Downloading {}: {bytes} ({pct:.0}%)", dl.file_name)
+                }
+                _ => format!("Downloading {}: {bytes}", dl.file_name),
+            }
+        } else if installed {
+            let size_txt = if entry.size_bytes > 0 {
+                format_bytes(i64::try_from(entry.size_bytes).unwrap_or(i64::MAX))
+            } else {
+                "Ready".to_string()
+            };
+            format!("Installed • {size_txt}")
+        } else {
+            let size_txt = if entry.size_bytes > 0 {
+                format_bytes(i64::try_from(entry.size_bytes).unwrap_or(i64::MAX))
+            } else {
+                "Custom".to_string()
+            };
+            format!("Not downloaded • {size_txt}")
+        };
+
+        let dl_frac = dl_state.and_then(|dl| {
+            dl.total
+                .filter(|&t| t > 0)
+                .map(|t| (dl.received as f32 / t as f32).clamp(0.0, 1.0))
+        });
+
+        let entry_dl = entry.clone();
+        let entry_del = entry.clone();
+        let id_enable = entry.id.clone();
+
+        let mut row = v_flex()
+            .p(px(10.))
+            .gap(px(4.))
+            .rounded(radius::SMALL)
+            .bg(p.tile_bg)
+            .border(BORDER)
+            .border_color(if enabled && installed {
+                p.accent
+            } else {
+                p.border
+            })
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .truncate()
+                                    .child(entry.display_name.clone()),
+                            )
+                            .when(entry.is_custom(), |d| {
+                                d.child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(radius::SMALL)
+                                        .bg(p.hover)
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .child(entry.preprocess.as_str()),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .when(is_tagger && installed, |d| {
+                                let id_en = id_enable.clone();
+                                d.child(fluent_switch(
+                                    ("st-mdl-en", seahash_str(&entry.id)),
+                                    enabled,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let list = &mut this.settings.tagger.enabled_model_ids;
+                                        if let Some(pos) =
+                                            list.iter().position(|x| x.eq_ignore_ascii_case(&id_en))
+                                        {
+                                            list.remove(pos);
+                                        } else {
+                                            list.push(id_en.clone());
+                                        }
+                                        this.persist_settings();
+                                        this.refresh_tagging_dashboard(cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .when(dl_state.is_some(), |d| {
+                                let id_c = entry.id.clone();
+                                d.child(action_chip(
+                                    ("st-mdl-cancel", seahash_str(&entry.id)),
+                                    "Cancel",
+                                    IconName::X,
+                                    false,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Some(dl) = this.tagger_ui.downloads.get(&id_c) {
+                                            dl.cancel.store(true, Ordering::SeqCst);
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .when(
+                                dl_state.is_none() && !installed && !entry.repo.is_empty(),
+                                |d| {
+                                    d.child(primary_btn_owned(
+                                        ("st-mdl-dl", seahash_str(&entry.id)),
+                                        "Download",
+                                        IconName::Download,
+                                        p,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.start_model_download(entry_dl.clone(), cx);
+                                        }),
+                                    ))
+                                },
+                            )
+                            .when(installed, |d| {
+                                d.child(
+                                    h_flex()
+                                        .id(("st-mdl-del", seahash_str(&entry.id)))
+                                        .role(Role::Button)
+                                        .h(px(28.))
+                                        .px(px(8.))
+                                        .gap(px(4.))
+                                        .items_center()
+                                        .rounded(radius::SMALL)
+                                        .bg(p.hover)
+                                        .border(BORDER)
+                                        .border_color(p.border)
+                                        .text_xs()
+                                        .text_color(if is_busy {
+                                            p.text_tertiary
+                                        } else {
+                                            p.danger
+                                        })
+                                        .when(!is_busy, |b| {
+                                            b.cursor_pointer().hover(|s| s.bg(p.pressed)).on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.delete_installed_model(&entry_del, cx);
+                                                }),
+                                            )
+                                        })
+                                        .child(Icon::new(IconName::Trash).size(icon::XS))
+                                        .child("Delete"),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child(entry.description.clone()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_tertiary)
+                    .child(status_label),
+            );
+
+        if let Some(frac) = dl_frac {
+            row = row.child(
+                div()
+                    .w_full()
+                    .h(px(4.))
+                    .mt(px(2.))
+                    .rounded_full()
+                    .bg(p.hover)
+                    .overflow_hidden()
+                    .child(div().h_full().w(gpui::relative(frac)).bg(p.accent)),
+            );
+        }
+        models_card = models_card.child(row);
+    }
+
+    // 2. Everyday Tagging Options Card
+    let options_card = section_card("Tagging Options", None, p)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap(px(12.))
+                .py(px(2.))
+                .child(
+                    v_flex()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .child("Replace AI tags on retag"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_tertiary)
+                                .child("Keeps your manual tags"),
+                        ),
+                )
+                .child(fluent_switch(
+                    "st-overwrite-sw",
+                    ts.overwrite_existing,
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        this.settings.tagger.overwrite_existing =
+                            !this.settings.tagger.overwrite_existing;
+                        this.persist_settings();
+                        cx.notify();
+                    }),
+                )),
+        )
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap(px(12.))
+                .py(px(2.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(p.text)
+                        .child("Save .txt tag files next to images"),
+                )
+                .child(fluent_switch(
+                    "st-sidecar-sw",
+                    ts.write_sidecar,
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        this.settings.tagger.write_sidecar = !this.settings.tagger.write_sidecar;
+                        this.persist_settings();
+                        cx.notify();
+                    }),
+                )),
+        )
+        .child(keyframes_slider_row(ts.video_keyframes, p, cx))
+        .child(div().h(px(1.)).my(px(2.)).bg(p.divider))
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .child("Confidence thresholds"),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .child(threshold_preset_btn(
+                            "st-preset-bal",
+                            "Balanced",
+                            ThresholdPreset::Balanced,
+                            p,
+                            cx,
+                        ))
+                        .child(threshold_preset_btn(
+                            "st-preset-pre",
+                            "Precise",
+                            ThresholdPreset::Precise,
+                            p,
+                            cx,
+                        ))
+                        .child(threshold_preset_btn(
+                            "st-preset-rec",
+                            "Recall",
+                            ThresholdPreset::Recall,
+                            p,
+                            cx,
+                        )),
+                ),
+        )
+        .child(
+            v_flex()
+                .gap(px(4.))
+                .child(threshold_slider_row(
+                    "General",
+                    "st-th-gen",
+                    ts.general_threshold,
+                    p,
+                    |s, v| s.settings.tagger.general_threshold = v,
+                    cx,
+                ))
+                .child(threshold_slider_row(
+                    "Character",
+                    "st-th-chr",
+                    ts.character_threshold,
+                    p,
+                    |s, v| s.settings.tagger.character_threshold = v,
+                    cx,
+                ))
+                .child(threshold_slider_row(
+                    "Copyright",
+                    "st-th-cop",
+                    ts.copyright_threshold,
+                    p,
+                    |s, v| s.settings.tagger.copyright_threshold = v,
+                    cx,
+                ))
+                .child(threshold_slider_row(
+                    "Artist",
+                    "st-th-art",
+                    ts.artist_threshold,
+                    p,
+                    |s, v| s.settings.tagger.artist_threshold = v,
+                    cx,
+                ))
+                .child(threshold_slider_row(
+                    "Meta",
+                    "st-th-met",
+                    ts.meta_threshold,
+                    p,
+                    |s, v| s.settings.tagger.meta_threshold = v,
+                    cx,
+                )),
+        );
+
+    // 3. Collapsible Advanced Section
+    let adv_open = shell.settings_tagger_advanced_open;
     let providers = [
         (ExecutionProvider::Auto, "Auto (GPU → CPU)"),
         (ExecutionProvider::DirectMl, "DirectML"),
         (ExecutionProvider::Cpu, "CPU"),
     ];
+    let preprocess_bounds = st.preprocess_dropdown_bounds.clone();
+    let preprocess_paint = preprocess_bounds.clone();
+    let custom_pp = st.custom_preprocess;
 
-    type SwitchHandler = Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)>;
-    let switch_row = |id: &'static str, label: &'static str, on: bool, on_click: SwitchHandler| {
-        h_flex()
-            .justify_between()
-            .items_center()
-            .py(px(2.))
-            .child(div().text_xs().text_color(p.text).child(label))
-            .child(fluent_switch(id, on, p, on_click))
-    };
-
-    v_flex()
-        .max_w(px(740.))
-        .gap(px(14.))
+    let mut adv_card = v_flex()
+        .p(px(16.))
+        .gap(px(12.))
+        .rounded(radius::MEDIUM)
+        .bg(p.card_bg)
+        .border(BORDER)
+        .border_color(p.border)
         .child(
-            section_card("Inference", None, p)
+            h_flex()
+                .id("st-advanced-toggle")
+                .role(Role::Button)
+                .justify_between()
+                .items_center()
+                .cursor_pointer()
                 .child(
                     h_flex()
-                        .gap(px(8.))
+                        .gap(px(6.))
                         .items_center()
-                        .flex_wrap()
+                        .child(
+                            Icon::new(if adv_open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .size(icon::XS)
+                            .text_color(p.text_tertiary),
+                        )
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(p.text_secondary)
-                                .w(px(130.))
-                                .child("Device"),
-                        )
-                        .children(providers.into_iter().map(|(ep, label)| {
-                            choice_pill(
-                                ("st-ep", ep as u64),
-                                label,
-                                ts.execution_provider == ep,
-                                p,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.settings.tagger.execution_provider = ep;
-                                    this.persist_settings();
-                                    cx.notify();
-                                }),
-                            )
-                        })),
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child("Advanced"),
+                        ),
                 )
-                .child(switch_row(
-                    "st-overwrite-sw",
-                    "Overwrite existing AI tags on retag (manual tags preserved)",
-                    ts.overwrite_existing,
-                    Box::new(cx.listener(|this, _, _, cx| {
-                        this.settings.tagger.overwrite_existing =
-                            !this.settings.tagger.overwrite_existing;
-                        this.persist_settings();
-                        cx.notify();
+                .when(!adv_open, |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child("Custom ONNX, Danbooru graph sync, CLIP embeddings"),
+                    )
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings_tagger_advanced_open = !this.settings_tagger_advanced_open;
+                    cx.notify();
+                })),
+        );
+
+    if adv_open {
+        adv_card = adv_card
+            .child(div().h(px(1.)).bg(p.divider))
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .w(px(130.))
+                            .child("Inference device"),
+                    )
+                    .children(providers.into_iter().map(|(ep, label)| {
+                        choice_pill(
+                            ("st-ep", ep as u64),
+                            label,
+                            ts.execution_provider == ep,
+                            p,
+                            cx.listener(move |this, _, _, cx| {
+                                this.settings.tagger.execution_provider = ep;
+                                this.persist_settings();
+                                cx.notify();
+                            }),
+                        )
                     })),
-                ))
-                .child(switch_row(
-                    "st-sidecar-sw",
-                    "Write .txt sidecars after tagging",
-                    ts.write_sidecar,
-                    Box::new(cx.listener(|this, _, _, cx| {
-                        this.settings.tagger.write_sidecar = !this.settings.tagger.write_sidecar;
-                        this.persist_settings();
-                        cx.notify();
-                    })),
-                )),
-        )
-        .child(
-            section_card("Models & Thresholds", None, p).child(
+            )
+            .child(div().h(px(1.)).bg(p.divider))
+            .child(
+                v_flex()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("Register Custom ONNX Model"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .flex_wrap()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(260.))
+                                    .child(Input::new(&st.custom_repo_input, accent_input_menu)),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("st-cust-pp-select")
+                                    .role(Role::Button)
+                                    .relative()
+                                    .h(px(30.))
+                                    .px(px(10.))
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .rounded(radius::SMALL)
+                                    .bg(p.tile_bg)
+                                    .border(BORDER)
+                                    .border_color(p.border)
+                                    .text_xs()
+                                    .text_color(p.text)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.hover))
+                                    .child(format!("Preprocess: {}", custom_pp.as_str()))
+                                    .child(
+                                        Icon::new(IconName::ChevronDown)
+                                            .size(icon::XS)
+                                            .text_color(p.text_secondary),
+                                    )
+                                    .child(
+                                        canvas(
+                                            move |b, _, _| preprocess_paint.set(b),
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let b = preprocess_bounds.get();
+                                        let pos = gpui::point(b.left(), b.bottom() + px(4.));
+                                        let entity = cx.entity().downgrade();
+                                        let current = this.tagger_ui.custom_preprocess;
+                                        let kinds = [
+                                            PreprocessKind::WdV3,
+                                            PreprocessKind::PixaiV09,
+                                            PreprocessKind::PixaiV10,
+                                            PreprocessKind::Clip224,
+                                        ];
+                                        let items = kinds
+                                            .into_iter()
+                                            .map(|kind| {
+                                                let ent = entity.clone();
+                                                let mut item = MenuItem::action(
+                                                    kind.as_str(),
+                                                    None,
+                                                    move |_, cx| {
+                                                        let _ = ent.update(cx, |shell, cx| {
+                                                            shell.tagger_ui.custom_preprocess =
+                                                                kind;
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                );
+                                                if let MenuItem::Action { checked, .. } = &mut item
+                                                {
+                                                    *checked = kind == current;
+                                                }
+                                                item
+                                            })
+                                            .collect();
+                                        this.open_popover = None;
+                                        this.open_menu =
+                                            Some(OpenMenu::new(pos, items).with_width(px(160.)));
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(action_chip(
+                                "st-cust-add-hf",
+                                "Add HF Repo",
+                                IconName::Plus,
+                                false,
+                                p,
+                                cx.listener(|this, _, window, cx| {
+                                    this.register_custom_hf_model(window, cx);
+                                }),
+                            ))
+                            .child(action_chip(
+                                "st-cust-import-local",
+                                "Import .onnx…",
+                                IconName::FolderOpen,
+                                false,
+                                p,
+                                cx.listener(|this, _, _, cx| this.import_local_custom_model(cx)),
+                            )),
+                    ),
+            )
+            .child(div().h(px(1.)).bg(p.divider))
+            .child(
                 h_flex()
                     .justify_between()
                     .items_center()
                     .flex_wrap()
                     .gap(px(10.))
-                    .child(div().text_xs().text_color(p.text_secondary).child(format!(
-                        "{} enabled model(s) · thresholds {:.2} / {:.2}",
-                        ts.enabled_model_ids.len(),
-                        ts.general_threshold,
-                        ts.character_threshold
-                    )))
-                    .child(primary_btn(
-                        "st-open-tagger",
-                        "Manage Models & Queue",
-                        IconName::Sparkles,
-                        p,
-                        cx.listener(|this, _, window, cx| {
-                            this.navigate_section(
-                                seiri_app::state::NavSection::TaggingQueue,
-                                window,
-                                cx,
-                            );
-                        }),
-                    )),
-            ),
-        )
+                    .child(
+                        v_flex()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child("Danbooru Tag Graph Sync"),
+                            )
+                            .child(div().text_xs().text_color(p.text_secondary).child(format!(
+                                "{} aliases • {} implications",
+                                format_count(st.danbooru_counts.0),
+                                format_count(st.danbooru_counts.1)
+                            ))),
+                    )
+                    .child(
+                        h_flex()
+                            .id("st-sync-danbooru")
+                            .role(Role::Button)
+                            .h(px(30.))
+                            .px(px(10.))
+                            .gap(px(6.))
+                            .items_center()
+                            .rounded(radius::SMALL)
+                            .bg(p.hover)
+                            .border(BORDER)
+                            .border_color(p.border)
+                            .text_xs()
+                            .text_color(if st.danbooru_syncing {
+                                p.text_tertiary
+                            } else {
+                                p.text
+                            })
+                            .when(!st.danbooru_syncing, |d| {
+                                d.cursor_pointer().hover(|s| s.bg(p.pressed)).on_click(
+                                    cx.listener(|this, _, _, cx| this.sync_danbooru_graph_now(cx)),
+                                )
+                            })
+                            .child(Icon::new(IconName::RefreshCw).size(icon::XS))
+                            .child(if st.danbooru_syncing {
+                                "Syncing…"
+                            } else {
+                                "Sync Graph"
+                            }),
+                    ),
+            )
+            .child(div().h(px(1.)).bg(p.divider))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .child(
+                        v_flex()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child("Compute CLIP embeddings"),
+                            )
+                            .child(div().text_xs().text_color(p.text_secondary).child(
+                                if clip_installed {
+                                    "Powers Find Similar across your library."
+                                } else {
+                                    "Powers Find Similar (install CLIP ViT-B/32 above first)."
+                                },
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .id("st-compute-clip")
+                            .role(Role::Button)
+                            .h(px(30.))
+                            .px(px(10.))
+                            .gap(px(6.))
+                            .items_center()
+                            .rounded(radius::SMALL)
+                            .bg(p.hover)
+                            .border(BORDER)
+                            .border_color(p.border)
+                            .text_xs()
+                            .text_color(if is_busy || !clip_installed {
+                                p.text_tertiary
+                            } else {
+                                p.text
+                            })
+                            .when(!is_busy && clip_installed, |d| {
+                                d.cursor_pointer().hover(|s| s.bg(p.pressed)).on_click(
+                                    cx.listener(|this, _, _, cx| this.start_clip_embeddings(cx)),
+                                )
+                            })
+                            .child(Icon::new(IconName::Images).size(icon::XS))
+                            .child("Compute CLIP"),
+                    ),
+            );
+    }
+
+    v_flex()
+        .max_w(px(740.))
+        .gap(px(14.))
+        .child(models_card)
+        .child(options_card)
+        .child(adv_card)
         .into_any_element()
+}
+
+fn keyframes_slider_row(
+    keyframes: u32,
+    p: &Palette,
+    cx: &mut Context<SeiriShell>,
+) -> impl IntoElement {
+    let clamped = keyframes.clamp(1, 8);
+    let frac = ((clamped - 1) as f32 / 7.0).clamp(0.0, 1.0);
+    let track_bounds = std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::default()));
+    let track_paint = track_bounds.clone();
+
+    h_flex()
+        .justify_between()
+        .items_center()
+        .gap(px(12.))
+        .py(px(2.))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(p.text)
+                .child("Video keyframes"),
+        )
+        .child(
+            h_flex()
+                .gap(px(8.))
+                .items_center()
+                .child(
+                    div()
+                        .id("st-kf-dec")
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded(radius::SMALL)
+                        .bg(p.hover)
+                        .text_xs()
+                        .text_color(p.text)
+                        .cursor_pointer()
+                        .child("−")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.tagger.video_keyframes = clamped.saturating_sub(1).max(1);
+                            this.persist_settings();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("st-kf-track")
+                        .relative()
+                        .w(px(140.))
+                        .h(px(16.))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                let b = track_bounds.get();
+                                if f32::from(b.size.width) > 1.0 {
+                                    let t = ((f32::from(ev.position.x - b.left()))
+                                        / f32::from(b.size.width))
+                                    .clamp(0.0, 1.0);
+                                    let next = (1.0 + t * 7.0).round() as u32;
+                                    this.settings.tagger.video_keyframes = next.clamp(1, 8);
+                                    this.persist_settings();
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(p.hover)
+                                .overflow_hidden()
+                                .child(div().h_full().w(gpui::relative(frac)).bg(p.accent)),
+                        )
+                        .child(
+                            canvas(move |b, _, _| track_paint.set(b), |_, _, _, _| {})
+                                .absolute()
+                                .inset_0(),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("st-kf-inc")
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded(radius::SMALL)
+                        .bg(p.hover)
+                        .text_xs()
+                        .text_color(p.text)
+                        .cursor_pointer()
+                        .child("+")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.tagger.video_keyframes = (clamped + 1).min(8);
+                            this.persist_settings();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .w(px(56.))
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child(if clamped == 1 {
+                            "1 frame".to_string()
+                        } else {
+                            format!("{clamped} frames")
+                        }),
+                ),
+        )
+}
+
+fn threshold_preset_btn(
+    id: &'static str,
+    label: &'static str,
+    preset: ThresholdPreset,
+    p: &Palette,
+    cx: &mut Context<SeiriShell>,
+) -> impl IntoElement {
+    h_flex()
+        .id(id)
+        .role(Role::Button)
+        .h(px(24.))
+        .px(px(9.))
+        .items_center()
+        .rounded(radius::SMALL)
+        .bg(p.hover)
+        .border(BORDER)
+        .border_color(p.border)
+        .text_xs()
+        .text_color(p.text)
+        .cursor_pointer()
+        .hover(|s| s.bg(p.pressed))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let cat = merged_catalog(&this.settings.tagger.custom_models);
+            let first = this
+                .settings
+                .tagger
+                .enabled_model_ids
+                .first()
+                .and_then(|id| cat.iter().find(|m| m.id.eq_ignore_ascii_case(id)))
+                .unwrap_or(&cat[1]);
+            let (general_th, character_th) = first.thresholds_for_preset(preset);
+            this.settings.tagger.general_threshold = general_th;
+            this.settings.tagger.character_threshold = character_th;
+            this.settings.tagger.copyright_threshold = general_th;
+            this.settings.tagger.artist_threshold = general_th;
+            this.settings.tagger.meta_threshold = general_th;
+            this.persist_settings();
+            cx.notify();
+        }))
+        .child(label)
+}
+
+fn threshold_slider_row(
+    label: &'static str,
+    id_prefix: &'static str,
+    value: f32,
+    p: &Palette,
+    set_fn: fn(&mut SeiriShell, f32),
+    cx: &mut Context<SeiriShell>,
+) -> impl IntoElement {
+    let clamped = value.clamp(0.05, 0.95);
+    let frac = ((clamped - 0.05) / 0.90).clamp(0.0, 1.0);
+    let track_bounds = std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::default()));
+    let track_paint = track_bounds.clone();
+    h_flex()
+        .gap(px(10.))
+        .items_center()
+        .child(
+            div()
+                .w(px(90.))
+                .text_xs()
+                .text_color(p.text_secondary)
+                .child(label),
+        )
+        .child(
+            div()
+                .id((id_prefix, 1u64))
+                .px(px(7.))
+                .py(px(2.))
+                .rounded(radius::SMALL)
+                .bg(p.hover)
+                .text_xs()
+                .text_color(p.text)
+                .cursor_pointer()
+                .child("−")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let next = ((clamped - 0.05) * 100.0).round() / 100.0;
+                    set_fn(this, next.clamp(0.05, 0.95));
+                    this.persist_settings();
+                    cx.notify();
+                })),
+        )
+        .child(
+            div()
+                .id((id_prefix, 3u64))
+                .relative()
+                .w(px(220.))
+                .h(px(16.))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        let b = track_bounds.get();
+                        if f32::from(b.size.width) > 1.0 {
+                            let t = ((f32::from(ev.position.x - b.left()))
+                                / f32::from(b.size.width))
+                            .clamp(0.0, 1.0);
+                            let raw = 0.05 + t * 0.90;
+                            let next = ((raw * 20.0).round() / 20.0).clamp(0.05, 0.95);
+                            set_fn(this, next);
+                            this.persist_settings();
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(p.hover)
+                        .overflow_hidden()
+                        .child(div().h_full().w(gpui::relative(frac)).bg(p.accent)),
+                )
+                .child(
+                    canvas(move |b, _, _| track_paint.set(b), |_, _, _, _| {})
+                        .absolute()
+                        .inset_0(),
+                ),
+        )
+        .child(
+            div()
+                .id((id_prefix, 2u64))
+                .px(px(7.))
+                .py(px(2.))
+                .rounded(radius::SMALL)
+                .bg(p.hover)
+                .text_xs()
+                .text_color(p.text)
+                .cursor_pointer()
+                .child("+")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let next = ((clamped + 0.05) * 100.0).round() / 100.0;
+                    set_fn(this, next.clamp(0.05, 0.95));
+                    this.persist_settings();
+                    cx.notify();
+                })),
+        )
+        .child(
+            div()
+                .w(px(40.))
+                .text_xs()
+                .text_color(p.text)
+                .child(format!("{clamped:.2}")),
+        )
+}
+
+fn primary_btn_owned(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<gpui::SharedString>,
+    icon_name: IconName,
+    p: &Palette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    h_flex()
+        .id(id)
+        .role(Role::Button)
+        .h(px(28.))
+        .px(px(10.))
+        .gap(px(5.))
+        .items_center()
+        .rounded(radius::SMALL)
+        .bg(p.accent)
+        .text_color(p.accent_text)
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .child(Icon::new(icon_name).size(icon::XS))
+        .child(label.into())
+        .on_click(on_click)
 }
 
 fn render_bridge_section(
@@ -993,7 +1939,11 @@ impl SeiriShell {
     }
 }
 
-fn section_card(title: &'static str, subtitle: Option<String>, p: &Palette) -> gpui::Div {
+pub(crate) fn section_card(
+    title: &'static str,
+    subtitle: Option<String>,
+    p: &Palette,
+) -> gpui::Div {
     v_flex()
         .p(px(16.))
         .gap(px(10.))
@@ -1041,7 +1991,7 @@ fn primary_btn(
         .on_click(on_click)
 }
 
-fn action_chip(
+pub(crate) fn action_chip(
     id: impl Into<gpui::ElementId>,
     label: impl Into<gpui::SharedString>,
     icon_name: IconName,
@@ -1069,7 +2019,7 @@ fn action_chip(
         .on_click(on_click)
 }
 
-fn choice_pill(
+pub(crate) fn choice_pill(
     id: impl Into<gpui::ElementId>,
     label: impl Into<gpui::SharedString>,
     selected: bool,
@@ -1133,7 +2083,7 @@ fn theme_chip(
         .on_click(on_click)
 }
 
-fn seahash_str(s: &str) -> u64 {
+pub(crate) fn seahash_str(s: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in s.bytes() {
         hash ^= u64::from(byte);

@@ -215,6 +215,8 @@ pub struct SeiriShell {
     pub(crate) tag_sort_alpha: bool,
     pub(crate) tag_directory: Vec<TagExplorerRow>,
     pub(crate) settings_section: crate::settings_view::SettingsSection,
+    pub(crate) settings_cache_advanced_open: bool,
+    pub(crate) settings_tagger_advanced_open: bool,
     pub(crate) tags_scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 
@@ -425,6 +427,8 @@ impl SeiriShell {
             tag_sort_alpha: false,
             tag_directory: Vec::new(),
             settings_section: crate::settings_view::SettingsSection::Appearance,
+            settings_cache_advanced_open: false,
+            settings_tagger_advanced_open: false,
             tags_scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
             sidebar_scroll: ScrollHandle::new(),
@@ -475,6 +479,7 @@ impl SeiriShell {
         shell.focus.focus(window, cx);
         shell.reload_active_tab(cx);
         shell.refresh_danbooru_counts(cx);
+        shell.refresh_tagging_dashboard(cx);
         shell.start_watcher_poll(cx);
         shell.start_bridge_poll(cx);
         if shell.settings.bridge.enabled {
@@ -554,6 +559,9 @@ impl SeiriShell {
                         }
                         tags_view::ensure_tags_loaded(shell, cx);
                         shell.refresh_preview_sidecar(cx);
+                        if matches!(shell.current_tab().section, NavSection::Tagging) {
+                            shell.refresh_tagging_dashboard(cx);
+                        }
                     }
                     Err(err) => {
                         shell.status_notice = Some(format!("Database error: {err}"));
@@ -733,10 +741,51 @@ impl SeiriShell {
         if matches!(section, NavSection::Tags) {
             tags_view::reload_tags_directory(self, cx);
         }
+        if matches!(section, NavSection::Tagging) {
+            self.refresh_tagging_dashboard(cx);
+        }
         if section.is_gallery() {
             self.gallery_focus.focus(window, cx);
         }
         self.reload_active_tab(cx);
+    }
+
+    pub(crate) fn open_settings_section(
+        &mut self,
+        section: crate::settings_view::SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_section = section;
+        self.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        self.navigate_section(NavSection::Settings, window, cx);
+    }
+
+    pub(crate) fn open_tag_in_gallery(
+        &mut self,
+        name: String,
+        category: TagCategory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.lightbox.is_some() {
+            self.close_lightbox(window, cx);
+        }
+        let idx = self.active_tab;
+        self.tabs[idx].section = NavSection::AllMedia;
+        self.tabs[idx].selected_ids.clear();
+        self.tabs[idx].anchor_id = None;
+        self.tabs[idx].similar_to = None;
+        self.gallery_focus.focus(window, cx);
+        self.replace_search_chips_and_reload(
+            vec![SearchTagChip {
+                name,
+                category: Some(category),
+                polarity: SearchChipPolarity::Include,
+            }],
+            window,
+            cx,
+        );
     }
 
     fn refresh_search_suggestions(&mut self, draft: &str, cx: &mut Context<Self>) {
@@ -1150,7 +1199,7 @@ impl SeiriShell {
                 }
                 Ok(None) => {
                     shell.status_notice = Some(
-                        "Install CLIP ViT-B/32 in Tagging Queue to enable Find Similar."
+                        "Install CLIP ViT-B/32 in Settings → Tagging & Models to enable Find Similar."
                             .to_string(),
                     );
                     cx.notify();
@@ -2879,7 +2928,7 @@ impl SeiriShell {
                     NavSection::Favorites => IconName::Heart,
                     NavSection::Folder(_) => IconName::Folder,
                     NavSection::Tags => IconName::Tag,
-                    NavSection::TaggingQueue => IconName::Sparkles,
+                    NavSection::Tagging => IconName::Sparkles,
                     NavSection::Settings => IconName::Settings,
                 };
                 h_flex()
@@ -3074,9 +3123,9 @@ impl SeiriShell {
             .child(self.sidebar_nav_row(
                 "nav-tagging",
                 IconName::Sparkles,
-                "Tagging Queue",
+                "Tagging",
                 Some(counts.untagged),
-                NavSection::TaggingQueue,
+                NavSection::Tagging,
                 cx,
             ));
 
@@ -4462,7 +4511,7 @@ impl Render for SeiriShell {
         let main_content = match section {
             NavSection::Settings => settings_view::render_settings(self, &p, cx),
             NavSection::Tags => tags_view::render_tags_explorer(self, &p, cx),
-            NavSection::TaggingQueue => tagging_view::render_tagging_view(self, &p, cx),
+            NavSection::Tagging => tagging_view::render_tagging_view(self, &p, cx),
             _ => self.render_gallery_body(&p, window, cx),
         };
 

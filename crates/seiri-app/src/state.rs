@@ -18,7 +18,7 @@ pub enum NavSection {
     Favorites,
     Folder(String),
     Tags,
-    TaggingQueue,
+    Tagging,
     Settings,
 }
 
@@ -34,7 +34,7 @@ impl NavSection {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| seiri_core::strip_verbatim_str(root)),
             Self::Tags => "Tags".to_string(),
-            Self::TaggingQueue => "Tagging Queue".to_string(),
+            Self::Tagging => "Tagging".to_string(),
             Self::Settings => "Settings".to_string(),
         }
     }

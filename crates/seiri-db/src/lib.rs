@@ -2,10 +2,15 @@
 //! Danbooru aliases and implications, Legacy v5 migration, and `MediaQuery` SQL.
 
 mod crud;
+mod dashboard;
 mod schema;
 mod search;
 
 pub use crud::{FolderRecord, LibraryCounts, MediaStamp, ScoredTag, TagLink};
+pub use dashboard::{
+    FolderCoverage, OlderModelItem, TagFailureRecord, TaggingDashboardItem, TaggingItemStatus,
+    TaggingListFilter,
+};
 pub use schema::MigrationKind;
 pub use search::{SimilarHit, TagExplorerRow, TagHit, TagSuggestion};
 

@@ -80,23 +80,36 @@ CREATE TABLE IF NOT EXISTS embeddings (
     vector   BLOB NOT NULL,
     PRIMARY KEY (media_id, model_id)
 );
+CREATE TABLE IF NOT EXISTS tag_failures (
+    media_id  INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+    reason    TEXT NOT NULL,
+    failed_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS ix_media_taken ON media(taken_at);
 CREATE INDEX IF NOT EXISTS ix_media_kind ON media(kind);
 CREATE INDEX IF NOT EXISTS ix_media_rel ON media(rel_path);
 CREATE INDEX IF NOT EXISTS ix_media_hash ON media(content_hash);
 CREATE INDEX IF NOT EXISTS ix_media_folder ON media(folder_id);
 CREATE INDEX IF NOT EXISTS ix_media_missing ON media(is_missing);
+CREATE INDEX IF NOT EXISTS ix_media_folder_missing_tags ON media(folder_id, is_missing, tag_count);
 CREATE INDEX IF NOT EXISTS ix_mt_tag ON media_tags(tag_id);
 CREATE INDEX IF NOT EXISTS ix_mt_media ON media_tags(media_id);
+CREATE INDEX IF NOT EXISTS ix_mt_source_model_media ON media_tags(source, model_id, media_id);
+CREATE INDEX IF NOT EXISTS ix_tags_cat_use ON tags(category, use_count DESC, name ASC);
 CREATE INDEX IF NOT EXISTS ix_alias_canonical ON tag_aliases(canonical_name);
 CREATE INDEX IF NOT EXISTS ix_impl_consequent ON tag_implications(consequent);
 CREATE INDEX IF NOT EXISTS ix_impl_antecedent ON tag_implications(antecedent);
+CREATE INDEX IF NOT EXISTS ix_tag_failures_at ON tag_failures(failed_at DESC);
 "#;
 
 pub(crate) fn prepare(conn: &Connection, path: Option<&Path>) -> Result<MigrationKind, DbError> {
     let version = schema_version(conn)?;
     if version >= 6 {
+        let had_failures_table = table_exists(conn, "tag_failures")?;
         conn.execute_batch(SCHEMA_V6)?;
+        if !had_failures_table {
+            backfill_tag_failures(conn)?;
+        }
         return Ok(MigrationKind::AlreadyV6);
     }
     if version == 0 && !table_exists(conn, "media")? {
@@ -178,6 +191,11 @@ fn migrate_v5_to_v6(conn: &Connection) -> Result<(), DbError> {
             dim INTEGER NOT NULL,
             vector BLOB NOT NULL,
             PRIMARY KEY (media_id, model_id)
+        );
+        CREATE TABLE IF NOT EXISTS tag_failures (
+            media_id  INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+            reason    TEXT NOT NULL,
+            failed_at TEXT NOT NULL
         );",
     )?;
     rebuild_media_tags(&tx)?;
@@ -188,15 +206,31 @@ fn migrate_v5_to_v6(conn: &Connection) -> Result<(), DbError> {
          CREATE INDEX IF NOT EXISTS ix_media_hash ON media(content_hash);
          CREATE INDEX IF NOT EXISTS ix_media_folder ON media(folder_id);
          CREATE INDEX IF NOT EXISTS ix_media_missing ON media(is_missing);
+         CREATE INDEX IF NOT EXISTS ix_media_folder_missing_tags ON media(folder_id, is_missing, tag_count);
          CREATE INDEX IF NOT EXISTS ix_mt_tag ON media_tags(tag_id);
          CREATE INDEX IF NOT EXISTS ix_mt_media ON media_tags(media_id);
+         CREATE INDEX IF NOT EXISTS ix_mt_source_model_media ON media_tags(source, model_id, media_id);
+         CREATE INDEX IF NOT EXISTS ix_tags_cat_use ON tags(category, use_count DESC, name ASC);
          CREATE INDEX IF NOT EXISTS ix_alias_canonical ON tag_aliases(canonical_name);
          CREATE INDEX IF NOT EXISTS ix_impl_consequent ON tag_implications(consequent);
-         CREATE INDEX IF NOT EXISTS ix_impl_antecedent ON tag_implications(antecedent);",
+         CREATE INDEX IF NOT EXISTS ix_impl_antecedent ON tag_implications(antecedent);
+         CREATE INDEX IF NOT EXISTS ix_tag_failures_at ON tag_failures(failed_at DESC);",
     )?;
+    backfill_tag_failures(&tx)?;
     set_version(&tx, 6)?;
     tx.commit()?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    Ok(())
+}
+
+fn backfill_tag_failures(conn: &Connection) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO tag_failures (media_id, reason, failed_at)
+         SELECT id, tag_error, COALESCE(tagged_at, added_at)
+         FROM media
+         WHERE tag_error IS NOT NULL AND length(trim(tag_error)) > 0",
+        [],
+    )?;
     Ok(())
 }
 

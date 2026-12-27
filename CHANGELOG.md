@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Tagging Dashboard (`seiri-app`, `seiri-db`):** Replaced the `Tagging Queue` view with a full `Tagging` Dashboard (`NavSection::Tagging`) featuring **Coverage** (overall and per-folder progress bars with one-click **Tag untagged**), **Current job** (live progress, **ETA**, speed in `items/s`, Pause/Resume/Cancel, or idle quick actions), **Needs attention** (SQLite-persisted `tag_failures` with reason, timestamp, per-item **Retry**, **Retry all**, and automatic clear-on-success), **Older model** detection (prompting to re-tag items whose `source = 'model'` tags came from a different model than `enabled_model_ids`), **Phone Bridge** live status/jobs card, **Tag stats** (**Top Tags** & **Top Characters** category chips that open directly in the Gallery), and a unified filterable **Queue & status** list (`All items`, `Untagged`, `Needs attention`, `Older model`).
+- **Tagging Dashboard SQL Queries (`seiri-db`):** Added `tag_failures` schema/migration, covering indexes, and fast queries (`folder_coverage`, `list_tag_failures`, `count_tag_failures`, `count_older_model_media`, `list_older_model_media`, `older_model_media_ids`, `untagged_media_ids`, `top_tags_by_category`, `list_tagging_items`) with unit tests.
+
+### Changed
+- **Simplified Settings (`seiri-app`):** Moved model catalog management (download, delete, enable/disable switches), everyday tagging options (**Replace AI tags on retag**, **Save `.txt` tag files next to images**, **Video keyframes** slider, and compact **Confidence thresholds**), and a collapsible **Advanced** section (inference device, **Register Custom ONNX Model**, **Danbooru Tag Graph Sync**, and **Compute CLIP embeddings**) into **Settings → Tagging & Models**, and simplified **Settings → Library & Cache**'s Thumbnail Cache into a Disk + Memory summary with **GPU texture budget** tucked under **Advanced**.
+
 ## [0.2.0-beta.6] - 2026-12-27
 
 ### Changed

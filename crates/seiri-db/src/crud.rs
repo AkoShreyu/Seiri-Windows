@@ -821,13 +821,34 @@ impl LibraryDb {
         ))
     }
 
-    /// Record or clear `tag_error` on a media item after a worker attempt (`M6-T03`).
+    /// Record or clear `tag_error` and `tag_failures` on a media item after a worker attempt (`M6-T03`).
     pub fn set_tag_error(&self, media_id: i64, error: Option<&str>) -> Result<(), DbError> {
-        self.conn.execute(
-            "UPDATE media SET tag_error = ?1 WHERE id = ?2",
-            params![error, media_id],
-        )?;
-        Ok(())
+        let work = |conn: &rusqlite::Connection| -> Result<(), DbError> {
+            conn.execute(
+                "UPDATE media SET tag_error = ?1 WHERE id = ?2",
+                params![error, media_id],
+            )?;
+            if let Some(reason) = error {
+                conn.execute(
+                    "INSERT INTO tag_failures (media_id, reason, failed_at)
+                     VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                     ON CONFLICT(media_id) DO UPDATE SET
+                        reason = excluded.reason,
+                        failed_at = excluded.failed_at",
+                    params![media_id, reason],
+                )?;
+            } else {
+                conn.execute("DELETE FROM tag_failures WHERE media_id = ?1", [media_id])?;
+            }
+            Ok(())
+        };
+        if self.conn.is_autocommit() {
+            self.in_transaction(|db| work(&db.conn))
+        } else {
+            let sp = SavepointTx::begin(&self.conn)?;
+            work(&self.conn)?;
+            sp.commit()
+        }
     }
 
     pub fn upsert_embedding(
@@ -1007,6 +1028,13 @@ fn replace_tags_conn(
         adjust_tag_use_count(conn, tag_id, -1)?;
     }
     set_media_tag_count(conn, media_id, after.len())?;
+    if source == TagSource::Model {
+        conn.execute(
+            "UPDATE media SET tag_error = NULL WHERE id = ?1",
+            [media_id],
+        )?;
+        conn.execute("DELETE FROM tag_failures WHERE media_id = ?1", [media_id])?;
+    }
     Ok(())
 }
 
