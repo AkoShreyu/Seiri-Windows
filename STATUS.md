@@ -1,8 +1,8 @@
 # STATUS.md — Live Multi-Agent Tracker
 
 > **Last Updated:** 2026-12-27 13:30 IST (2026-12-27 08:00 UTC)  
-> **Current Version:** `0.1.0-alpha.5` (first testable Windows pre-release tagged `v0.1.0-alpha.5`)  
-> **Current Milestone:** `M6 Complete` (M0–M6 complete; ready for `0.2.0-beta.0` cut / `M7`)
+> **Current Version:** `0.2.0-beta.0` (Windows pre-release tagged `v0.2.0-beta.0` with local AI tagging & CLIP Find Similar)  
+> **Current Milestone:** `M7 — seiri-bridge Android Companion Protocol Parity` (M0–M6 complete; `v0.2.0-beta.0` released)
 
 ---
 

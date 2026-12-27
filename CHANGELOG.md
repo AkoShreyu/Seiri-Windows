@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0-beta.0] - 2026-12-27
+
 ### Added
 - **`seiri-tagger` & `seiri-tagger-worker` (`M6-T01`–`M6-T03`):**
   - Added `ModelCatalog` with WD EVA02-Large v3, WD SwinV2 v3, PixAI v0.9, PixAI v1.0, CLIP ViT-B/32, and custom local/HuggingFace ONNX model registration (`TaggerSettings` in `settings.toml`).
