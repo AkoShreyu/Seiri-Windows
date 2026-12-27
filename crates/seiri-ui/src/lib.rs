@@ -5,6 +5,8 @@
 //! (ADR-009) so pure-Rust workspace tests continue to run on Linux.
 
 #[cfg(windows)]
+pub mod accent;
+#[cfg(windows)]
 mod assets;
 #[cfg(windows)]
 pub mod dialog;
@@ -27,6 +29,8 @@ pub mod look;
 #[cfg(windows)]
 pub mod motion;
 #[cfg(windows)]
+pub mod palette;
+#[cfg(windows)]
 pub mod root;
 #[cfg(windows)]
 pub mod scrollable;
@@ -42,6 +46,8 @@ pub mod size;
 pub mod text;
 #[cfg(windows)]
 pub mod theme;
+#[cfg(windows)]
+pub mod themes;
 #[cfg(windows)]
 pub mod title_bar;
 #[cfg(windows)]
@@ -63,5 +69,7 @@ pub use icons::{Icon, IconName, LoadingIcon};
 pub use init::{Interface, init};
 #[cfg(windows)]
 pub use layout::{h_flex, v_flex};
+#[cfg(windows)]
+pub use palette::{BackdropMode, Palette};
 #[cfg(windows)]
 pub use theme::Theme;
