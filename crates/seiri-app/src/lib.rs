@@ -1,5 +1,6 @@
 //! Startup logging, settings persistence, library controller, and workspace state for Seiri.
 
+pub mod gallery_layout;
 pub mod library;
 pub mod state;
 pub mod thumb_cache;

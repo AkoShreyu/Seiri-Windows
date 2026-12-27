@@ -1,14 +1,16 @@
 //! Main Fluent GPUI shell (`M3-T03`), accent-tinted command bar + context menus (`M3-T04`),
 //! and host for Settings (`M3-T05`).
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyBinding, MouseButton, ObjectFit, ParentElement, Pixels,
-    Point, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage as _, Subscription, Window, canvas, div, hsla, img, px,
+    Point, Render, Role, ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement,
+    Styled, StyledImage as _, Subscription, UniformListScrollHandle, Window, canvas, div, hsla,
+    img, px, uniform_list,
 };
 use seiri_core::{GalleryLayoutMode, MediaItem, MediaKind, Settings};
 use seiri_db::{FolderRecord, LibraryCounts};
@@ -21,6 +23,9 @@ use seiri_ui::{BackdropMode, FluentBuilder as _, Icon, IconName, Palette, h_flex
 use crate::gpu_thumbs::GpuThumbCache;
 use crate::menu::{MenuItem, OpenMenu, render_menu_overlay};
 use crate::settings_view;
+use seiri_app::gallery_layout::{
+    GAP_PX, GalleryLayout, GallerySlice, PlacedTile, UNIT_PX, format_duration,
+};
 use seiri_app::library::{
     LibrarySnapshot, WatcherPool, abs_path_for, copy_media_paths, delete_media_items,
     export_media_sidecar, open_media_file, query_snapshot, read_media_sidecar,
@@ -45,11 +50,21 @@ gpui::actions!(
         RecycleSelected,
         PermanentDeleteSelected,
         DismissOverlay,
+        SelectAll,
+        NavLeft,
+        NavRight,
+        NavUp,
+        NavDown,
+        ExtendLeft,
+        ExtendRight,
+        ExtendUp,
+        ExtendDown,
     ]
 );
 
 pub fn register_keybindings(cx: &mut App) {
     let ctx = Some("SeiriShell");
+    let gallery = Some("SeiriGallery");
     cx.bind_keys([
         KeyBinding::new("ctrl-t", NewTab, ctx),
         KeyBinding::new("ctrl-w", CloseTab, ctx),
@@ -63,11 +78,29 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("delete", RecycleSelected, ctx),
         KeyBinding::new("shift-delete", PermanentDeleteSelected, ctx),
         KeyBinding::new("escape", DismissOverlay, ctx),
+        KeyBinding::new("ctrl-a", SelectAll, gallery),
+        KeyBinding::new("left", NavLeft, gallery),
+        KeyBinding::new("right", NavRight, gallery),
+        KeyBinding::new("up", NavUp, gallery),
+        KeyBinding::new("down", NavDown, gallery),
+        KeyBinding::new("shift-left", ExtendLeft, gallery),
+        KeyBinding::new("shift-right", ExtendRight, gallery),
+        KeyBinding::new("shift-up", ExtendUp, gallery),
+        KeyBinding::new("shift-down", ExtendDown, gallery),
     ]);
 }
 
 pub(crate) struct ConfirmPermanentDelete {
     pub items: Vec<(i64, PathBuf)>,
+}
+
+#[derive(Clone)]
+pub(crate) struct MarqueeState {
+    pub origin_local: Point<Pixels>,
+    pub current_local: Point<Pixels>,
+    pub start_scroll_y: f32,
+    pub additive: bool,
+    pub base_selected: HashSet<i64>,
 }
 
 fn input_context_menu(_: &Entity<InputState>, _: Point<Pixels>, _: &mut Window, _: &mut App) {}
@@ -95,7 +128,14 @@ pub struct SeiriShell {
     _subscriptions: Vec<Subscription>,
 
     pub(crate) sidebar_scroll: ScrollHandle,
-    pub(crate) content_scroll: ScrollHandle,
+    pub(crate) gallery_scroll: UniformListScrollHandle,
+    pub(crate) gallery_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    pub(crate) collapsed_groups: HashSet<String>,
+    pub(crate) layout_epoch: u64,
+    pub(crate) cached_layout: GalleryLayout,
+    cached_layout_key: (u64, GalleryLayoutMode, u32, i32),
+    pub(crate) pending_scroll_item: Option<i64>,
+    pub(crate) marquee: Option<MarqueeState>,
     pub(crate) settings_scroll: ScrollHandle,
     pub(crate) preview_scroll: ScrollHandle,
 
@@ -111,6 +151,7 @@ pub struct SeiriShell {
     viewport: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
 
     focus: FocusHandle,
+    gallery_focus: FocusHandle,
 }
 
 impl Focusable for SeiriShell {
@@ -206,7 +247,14 @@ impl SeiriShell {
             accent_input,
             _subscriptions: subscriptions,
             sidebar_scroll: ScrollHandle::new(),
-            content_scroll: ScrollHandle::new(),
+            gallery_scroll: UniformListScrollHandle::new(),
+            gallery_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            collapsed_groups: HashSet::new(),
+            layout_epoch: 1,
+            cached_layout: GalleryLayout::default(),
+            cached_layout_key: (0, GalleryLayoutMode::Grid, 180, 0),
+            pending_scroll_item: None,
+            marquee: None,
             settings_scroll: ScrollHandle::new(),
             preview_scroll: ScrollHandle::new(),
             open_menu: None,
@@ -219,6 +267,7 @@ impl SeiriShell {
             rating_btn_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             viewport: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             focus: cx.focus_handle(),
+            gallery_focus: cx.focus_handle(),
         };
 
         shell.focus.focus(window, cx);
@@ -285,6 +334,7 @@ impl SeiriShell {
                         }
                         shell.visible_items = visible;
                         shell.snapshot = snap;
+                        shell.layout_epoch = shell.layout_epoch.wrapping_add(1).max(1);
                         if let Some(ref cache) = shell.thumb_cache {
                             cache.update(cx, |c, cx| c.bump_generation(cx));
                         }
@@ -511,10 +561,109 @@ impl SeiriShell {
     }
 
     fn set_layout_mode(&mut self, mode: GalleryLayoutMode, cx: &mut Context<Self>) {
+        self.ensure_gallery_layout();
+        let scroll_y = -f32::from(self.gallery_scroll.0.borrow().base_handle.offset().y);
+        let top_unit = (scroll_y / UNIT_PX).max(0.0) as usize;
+        let anchor = self
+            .primary_selected_item()
+            .map(|i| i.id)
+            .filter(|id| self.cached_layout.unit_for_item(*id).is_some())
+            .or_else(|| self.cached_layout.anchor_item_near_unit(top_unit));
+        self.pending_scroll_item = anchor;
         self.current_tab_mut().layout = mode.clone();
         self.settings.gallery.layout = mode;
+        self.layout_epoch = self.layout_epoch.wrapping_add(1).max(1);
         self.persist_settings();
         cx.notify();
+    }
+
+    fn ensure_gallery_layout(&mut self) {
+        let bounds_w = f32::from(self.gallery_bounds.get().size.width);
+        let fallback_w = {
+            let vp_w = f32::from(self.viewport.get().size.width);
+            if vp_w > 120.0 {
+                let side = if self.sidebar_collapsed { 0.0 } else { 220.0 };
+                let insp = if self.preview_open { 280.0 } else { 0.0 };
+                (vp_w - side - insp).max(240.0)
+            } else {
+                860.0
+            }
+        };
+        let viewport_w = if bounds_w > 120.0 {
+            bounds_w
+        } else {
+            fallback_w
+        };
+        let mode = self.current_tab().layout.clone();
+        let thumb_px = self.settings.gallery.thumbnail_px;
+        let key = (
+            self.layout_epoch,
+            mode.clone(),
+            thumb_px,
+            viewport_w.round() as i32,
+        );
+        if self.cached_layout_key != key {
+            self.cached_layout = GalleryLayout::build(
+                &self.snapshot.groups,
+                &self.collapsed_groups,
+                mode,
+                viewport_w,
+                thumb_px as f32,
+            );
+            self.cached_layout_key = key;
+        }
+        if let Some(anchor_id) = self.pending_scroll_item.take()
+            && let Some(unit) = self.cached_layout.unit_for_item(anchor_id)
+        {
+            self.gallery_scroll
+                .scroll_to_item(unit, ScrollStrategy::Top);
+        }
+    }
+
+    fn toggle_group_collapse(&mut self, group_key: String, cx: &mut Context<Self>) {
+        if !self.collapsed_groups.remove(&group_key) {
+            self.collapsed_groups.insert(group_key);
+        }
+        self.layout_epoch = self.layout_epoch.wrapping_add(1).max(1);
+        cx.notify();
+    }
+
+    fn navigate_gallery(&mut self, dx: i32, dy: i32, extend: bool, cx: &mut Context<Self>) {
+        self.ensure_gallery_layout();
+        let cur = self.current_tab().anchor_id;
+        let Some(next_id) = self.cached_layout.spatial_move(cur, dx, dy) else {
+            return;
+        };
+        self.select_item(next_id, false, extend, cx);
+        if let Some(unit) = self.cached_layout.unit_for_item(next_id) {
+            self.gallery_scroll
+                .scroll_to_item(unit, ScrollStrategy::Nearest);
+        }
+    }
+
+    fn select_all_visible(&mut self, cx: &mut Context<Self>) {
+        self.ensure_gallery_layout();
+        let ids: Vec<i64> = self.cached_layout.ordered_ids.clone();
+        let tab = self.current_tab_mut();
+        tab.selected_ids.clear();
+        for id in &ids {
+            tab.selected_ids.insert(*id);
+        }
+        if tab.anchor_id.is_none() {
+            tab.anchor_id = ids.first().copied();
+        }
+        self.refresh_preview_sidecar(cx);
+        cx.notify();
+    }
+
+    fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        let tab = self.current_tab_mut();
+        if !tab.selected_ids.is_empty() || tab.anchor_id.is_some() {
+            tab.selected_ids.clear();
+            tab.anchor_id = None;
+            self.refresh_preview_sidecar(cx);
+            cx.notify();
+        }
     }
 
     fn set_thumbnail_px(&mut self, value: u32, persist: bool, cx: &mut Context<Self>) {
@@ -584,20 +733,19 @@ impl SeiriShell {
     }
 
     fn select_item(&mut self, id: i64, ctrl: bool, shift: bool, cx: &mut Context<Self>) {
-        let visible_ids: Vec<i64> = self.visible_items.iter().map(|i| i.id).collect();
+        self.ensure_gallery_layout();
+        let range = if shift && let Some(anchor) = self.current_tab().anchor_id {
+            Some(self.cached_layout.range_selection(anchor, id))
+        } else {
+            None
+        };
         let tab = self.current_tab_mut();
-        if shift && let Some(anchor) = tab.anchor_id {
-            if let (Some(a), Some(b)) = (
-                visible_ids.iter().position(|x| *x == anchor),
-                visible_ids.iter().position(|x| *x == id),
-            ) {
-                let (lo, hi) = (a.min(b), a.max(b));
-                if !ctrl {
-                    tab.selected_ids.clear();
-                }
-                for item_id in &visible_ids[lo..=hi] {
-                    tab.selected_ids.insert(*item_id);
-                }
+        if let Some(items) = range {
+            if !ctrl {
+                tab.selected_ids.clear();
+            }
+            for item_id in items {
+                tab.selected_ids.insert(item_id);
             }
         } else if ctrl {
             if !tab.selected_ids.remove(&id) {
@@ -802,10 +950,19 @@ impl SeiriShell {
     }
 
     fn toggle_favorite(&mut self, id: i64, favorite: bool, cx: &mut Context<Self>) {
+        self.batch_set_favorite(vec![id], favorite, cx);
+    }
+
+    fn batch_set_favorite(&mut self, ids: Vec<i64>, favorite: bool, cx: &mut Context<Self>) {
         let db_path = self.db_path.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
-                .background_spawn(async move { set_media_favorite(&db_path, id, favorite) })
+                .background_spawn(async move {
+                    for id in ids {
+                        set_media_favorite(&db_path, id, favorite)?;
+                    }
+                    Ok::<(), String>(())
+                })
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 if let Err(err) = res {
@@ -814,6 +971,30 @@ impl SeiriShell {
                 } else {
                     shell.reload_active_tab(cx);
                 }
+            });
+        })
+        .detach();
+    }
+
+    fn batch_export_sidecars(&mut self, pairs: Vec<(i64, PathBuf)>, cx: &mut Context<Self>) {
+        let db_path = self.db_path.clone();
+        let count = pairs.len();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    for (id, path) in pairs {
+                        export_media_sidecar(&db_path, id, &path)?;
+                    }
+                    Ok::<(), String>(())
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.status_notice = Some(match res {
+                    Ok(()) => format!("Exported {count} sidecar .txt file(s)"),
+                    Err(err) => format!("Batch sidecar export failed: {err}"),
+                });
+                shell.refresh_preview_sidecar(cx);
+                cx.notify();
             });
         })
         .detach();
@@ -1661,8 +1842,259 @@ impl SeiriShell {
             )
     }
 
-    fn render_gallery_body(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let tab = self.current_tab();
+    fn render_gallery_tile(
+        &mut self,
+        tile: &PlacedTile,
+        target_edge_px: u32,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(item) = self.visible_items.get(tile.item_index).cloned() else {
+            return div()
+                .w(px(tile.width))
+                .h(px(tile.height))
+                .into_any_element();
+        };
+        let item_id = item.id;
+        let selected = self.current_tab().selected_ids.contains(&item_id);
+        let abs_path = abs_path_for(&item, &self.snapshot.folder_roots);
+        let thumb_img = self.thumb_cache.as_ref().and_then(|cache| {
+            cache.update(cx, |c, cx| {
+                c.get_or_request(&item, abs_path.as_deref(), target_edge_px, cx)
+            })
+        });
+        let kind_icon = if item.kind == MediaKind::Video {
+            IconName::FileVideoCamera
+        } else {
+            IconName::FileImage
+        };
+        let item_for_ctx = item.clone();
+        let gallery_focus = self.gallery_focus.clone();
+
+        let body: AnyElement = match thumb_img {
+            Some(im) => img(im)
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element(),
+            None => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Icon::new(kind_icon)
+                        .size(px(24.))
+                        .text_color(p.text_tertiary),
+                )
+                .into_any_element(),
+        };
+
+        div()
+            .id(("media-tile", item_id as u64))
+            .relative()
+            .w(px(tile.width))
+            .h(px(tile.height))
+            .rounded(px(4.))
+            .overflow_hidden()
+            .bg(p.tile_bg)
+            .border(if selected { px(2.) } else { BORDER })
+            .border_color(if selected { p.accent } else { p.border })
+            .cursor_pointer()
+            .hover(|s| {
+                if selected {
+                    s.border_color(p.accent)
+                } else {
+                    s.border_color(p.selection_border).bg(p.tile_hover)
+                }
+            })
+            .child(body)
+            .when(selected, |d| {
+                d.child(div().absolute().inset_0().bg(p.selection.opacity(0.45)))
+            })
+            .when(item.is_favorite, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(5.))
+                        .right(px(5.))
+                        .size(px(20.))
+                        .rounded_full()
+                        .bg(hsla(0., 0., 0., 0.56))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(IconName::Heart)
+                                .size(icon::XS)
+                                .text_color(p.danger),
+                        ),
+                )
+            })
+            .when(item.kind == MediaKind::Video, |d| {
+                let badge = item
+                    .duration_ms
+                    .map(format_duration)
+                    .unwrap_or_else(|| "VID".to_string());
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(5.))
+                        .right(px(5.))
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(3.))
+                        .bg(hsla(0., 0., 0., 0.72))
+                        .text_xs()
+                        .text_color(hsla(0., 0., 1., 0.95))
+                        .child(badge),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    gallery_focus.focus(window, cx);
+                    this.select_item(item_id, ev.modifiers.control, ev.modifiers.shift, cx);
+                    if ev.click_count == 2
+                        && let Some(path) = abs_path.clone()
+                    {
+                        this.run_open_path(path, cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.gallery_focus.focus(window, cx);
+                    this.open_item_context_menu(&item_for_ctx, ev.position, cx);
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn render_batch_bar(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.current_tab().selected_ids.len();
+        let pairs = self.selected_items_with_paths();
+        let all_ids: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
+        let any_unfavorited = self
+            .visible_items
+            .iter()
+            .any(|it| self.current_tab().selected_ids.contains(&it.id) && !it.is_favorite);
+        let paths: Vec<PathBuf> = pairs.iter().map(|(_, p)| p.clone()).collect();
+
+        type BatchHandler = Box<dyn Fn(&mut SeiriShell, &mut Context<SeiriShell>)>;
+        let pill_btn = |id: &'static str,
+                        icon_name: IconName,
+                        label: &'static str,
+                        danger: bool,
+                        handler: BatchHandler| {
+            h_flex()
+                .id(id)
+                .h(px(28.))
+                .px(px(9.))
+                .gap(px(5.))
+                .rounded(radius::SMALL)
+                .text_xs()
+                .text_color(if danger { p.danger } else { p.text })
+                .cursor_pointer()
+                .hover(|s| s.bg(p.hover))
+                .active(|s| s.bg(p.pressed))
+                .child(Icon::new(icon_name).size(icon::XS))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| handler(this, cx)))
+        };
+
+        let fav_ids = all_ids.clone();
+        let copy_paths_vec = paths.clone();
+        let sidecar_pairs = pairs.clone();
+        let del_pairs = pairs;
+
+        div()
+            .absolute()
+            .bottom(px(14.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                h_flex()
+                    .id("batch-action-bar")
+                    .px(px(12.))
+                    .py(px(6.))
+                    .gap(px(6.))
+                    .items_center()
+                    .rounded(radius::MEDIUM)
+                    .bg(p.card_bg)
+                    .border(BORDER)
+                    .border_color(p.border)
+                    .shadow_md()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.accent)
+                            .pr(px(4.))
+                            .child(format!("{count} selected")),
+                    )
+                    .child(div().w(px(1.)).h(px(18.)).bg(p.divider))
+                    .child(pill_btn(
+                        "batch-fav",
+                        IconName::Heart,
+                        if any_unfavorited {
+                            "Favorite"
+                        } else {
+                            "Unfavorite"
+                        },
+                        false,
+                        Box::new(move |this, cx| {
+                            this.batch_set_favorite(fav_ids.clone(), any_unfavorited, cx);
+                        }),
+                    ))
+                    .child(pill_btn(
+                        "batch-copy",
+                        IconName::Copy,
+                        "Copy",
+                        false,
+                        Box::new(move |this, cx| {
+                            this.run_copy_paths(copy_paths_vec.clone(), cx);
+                        }),
+                    ))
+                    .child(pill_btn(
+                        "batch-sidecar",
+                        IconName::FileText,
+                        "Export .txt",
+                        false,
+                        Box::new(move |this, cx| {
+                            this.batch_export_sidecars(sidecar_pairs.clone(), cx);
+                        }),
+                    ))
+                    .child(pill_btn(
+                        "batch-recycle",
+                        IconName::Trash,
+                        "Recycle",
+                        true,
+                        Box::new(move |this, cx| {
+                            this.run_delete(del_pairs.clone(), DeleteMode::Recycle, None, cx);
+                        }),
+                    ))
+                    .child(div().w(px(1.)).h(px(18.)).bg(p.divider))
+                    .child(pill_btn(
+                        "batch-clear",
+                        IconName::X,
+                        "Clear",
+                        false,
+                        Box::new(|this, cx| {
+                            this.clear_selection(cx);
+                        }),
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn render_gallery_body(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        self.ensure_gallery_layout();
         let body = if self.visible_items.is_empty() {
             let has_roots = !self.settings.library.roots.is_empty();
             v_flex()
@@ -1741,147 +2173,263 @@ impl SeiriShell {
                 )
                 .into_any_element()
         } else {
-            let mut stack = v_flex()
-                .id("gallery-list-scroll")
-                .flex_1()
-                .min_h_0()
-                .p(px(16.))
-                .gap(px(8.))
-                .overflow_y_scroll()
-                .track_scroll(&self.content_scroll);
+            let total_units = self.cached_layout.total_units.max(1);
+            let p_copy = *p;
+            let list = uniform_list(
+                "gallery-canvas",
+                total_units,
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    this.ensure_gallery_layout();
+                    let layout = this.cached_layout.clone();
+                    let p = p_copy;
+                    let unit = px(UNIT_PX);
+                    let mut out = Vec::with_capacity(range.len());
+                    let mut drawn: Option<usize> = None;
 
-            for group in &self.snapshot.groups {
-                if !group.key.is_empty() {
-                    stack = stack.child(
-                        div()
-                            .pt(px(8.))
-                            .pb(px(2.))
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(p.text_secondary)
-                            .child(format!("{} ({})", group.key, group.items.len())),
-                    );
-                }
-                for item in &group.items {
-                    let item_id = item.id;
-                    let selected = tab.selected_ids.contains(&item_id);
-                    let dims = match (item.width, item.height) {
-                        (Some(w), Some(h)) => format!("{w}×{h}"),
-                        _ => "—".to_string(),
-                    };
-                    let kind_icon = if item.kind == MediaKind::Video {
-                        IconName::FileVideoCamera
-                    } else {
-                        IconName::FileImage
-                    };
-                    let item_for_ctx = item.clone();
-                    let open_path_opt = abs_path_for(item, &self.snapshot.folder_roots);
-                    let edge_px = self.settings.gallery.thumbnail_px;
-                    let thumb_img = self.thumb_cache.as_ref().and_then(|cache| {
-                        cache.update(cx, |c, cx| {
-                            c.get_or_request(item, open_path_opt.as_deref(), edge_px, cx)
-                        })
-                    });
-                    let leading_thumb: AnyElement = match thumb_img {
-                        Some(im) => div()
-                            .size(px(28.))
-                            .rounded(radius::SMALL)
-                            .overflow_hidden()
-                            .flex_shrink_0()
-                            .child(img(im).size_full().object_fit(ObjectFit::Cover))
-                            .into_any_element(),
-                        None => Icon::new(kind_icon)
-                            .size(icon::MD)
-                            .text_color(p.accent)
-                            .into_any_element(),
-                    };
+                    for u in range.clone() {
+                        if u >= layout.total_units {
+                            break;
+                        }
+                        let si = layout.slice_at(u);
+                        if drawn == Some(si) {
+                            out.push(div().w_full().h(unit).into_any_element());
+                            continue;
+                        }
+                        drawn = Some(si);
+                        let slice = &layout.slices[si];
+                        let above = UNIT_PX * (u - slice.first_unit()) as f32;
 
-                    stack = stack.child(
-                        h_flex()
-                            .id(("media-row", item_id as u64))
-                            .h(px(40.))
-                            .px(px(12.))
-                            .gap(px(10.))
-                            .rounded(radius::SMALL)
-                            .border(BORDER)
-                            .border_color(if selected {
-                                p.selection_border
-                            } else {
-                                p.border
-                            })
-                            .bg(if selected { p.selection } else { p.tile_bg })
-                            .cursor_pointer()
-                            .hover(|s| s.bg(if selected { p.selection } else { p.tile_hover }))
-                            .child(leading_thumb)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(p.text)
-                                    .child(item.file_name.clone()),
-                            )
-                            .child(div().text_xs().text_color(p.text_tertiary).child(dims))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_tertiary)
-                                    .w(px(64.))
-                                    .child(format_bytes(item.byte_size)),
-                            )
-                            .when(item.is_favorite, |d| {
-                                d.child(
-                                    Icon::new(IconName::Heart)
-                                        .size(icon::XS)
-                                        .text_color(p.danger),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_secondary)
-                                    .child(format!("{} tags", item.tag_count)),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                    this.select_item(
-                                        item_id,
-                                        ev.modifiers.control,
-                                        ev.modifiers.shift,
-                                        cx,
+                        let el: AnyElement = match slice {
+                            GallerySlice::Spacer { .. } => {
+                                div().w_full().h(unit).into_any_element()
+                            }
+                            GallerySlice::Header {
+                                group_key,
+                                count,
+                                collapsed,
+                                units,
+                                ..
+                            } => {
+                                let key_for_click = group_key.clone();
+                                let chevron = if *collapsed {
+                                    IconName::ChevronRight
+                                } else {
+                                    IconName::ChevronDown
+                                };
+                                let header = h_flex()
+                                    .id(("group-header", si as u64))
+                                    .w_full()
+                                    .h(px(*units as f32 * UNIT_PX))
+                                    .px(px(12.))
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.hover.opacity(0.4)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_group_collapse(key_for_click.clone(), cx);
+                                    }))
+                                    .child(
+                                        Icon::new(chevron)
+                                            .size(icon::XS)
+                                            .text_color(p.text_secondary),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child(group_key.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_tertiary)
+                                            .child(format!("({count})")),
                                     );
-                                    if ev.click_count == 2
-                                        && let Some(path) = open_path_opt.clone()
-                                    {
-                                        this.run_open_path(path, cx);
-                                    }
-                                }),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.open_item_context_menu(&item_for_ctx, ev.position, cx);
-                                }),
-                            ),
-                    );
+                                div()
+                                    .w_full()
+                                    .h(unit)
+                                    .child(div().relative().top(px(-above)).w_full().child(header))
+                                    .into_any_element()
+                            }
+                            GallerySlice::Row { height, items, .. } => {
+                                let target_edge = (height.max(100.0)).round() as u32;
+                                let mut row_div = div().relative().w_full().h(px(*height + GAP_PX));
+                                for tile in items {
+                                    let tile_el =
+                                        this.render_gallery_tile(tile, target_edge, &p, cx);
+                                    row_div = row_div.child(
+                                        div().absolute().left(px(tile.x)).top_0().child(tile_el),
+                                    );
+                                }
+                                div()
+                                    .w_full()
+                                    .h(unit)
+                                    .child(div().relative().top(px(-above)).w_full().child(row_div))
+                                    .into_any_element()
+                            }
+                            GallerySlice::MasonryGroup {
+                                first_unit,
+                                units,
+                                origin_y,
+                                tiles,
+                                bands,
+                            } => {
+                                let range_top_px = u as f32 * UNIT_PX;
+                                let range_bot_px =
+                                    range.end.min(*first_unit + *units) as f32 * UNIT_PX;
+                                let visible_indices = GalleryLayout::visible_masonry_indices(
+                                    *origin_y,
+                                    tiles,
+                                    bands,
+                                    range_top_px,
+                                    range_bot_px,
+                                );
+                                let mut band_div = div().relative().w_full().h(unit);
+                                for ix in visible_indices {
+                                    let tile = &tiles[ix];
+                                    let target_edge =
+                                        tile.width.max(tile.height).max(100.0).round() as u32;
+                                    let tile_el =
+                                        this.render_gallery_tile(tile, target_edge, &p, cx);
+                                    band_div = band_div.child(
+                                        div()
+                                            .absolute()
+                                            .left(px(tile.x))
+                                            .top(px(tile.y - range_top_px))
+                                            .child(tile_el),
+                                    );
+                                }
+                                band_div.into_any_element()
+                            }
+                        };
+                        out.push(el);
+                    }
+                    out
+                }),
+            )
+            .flex_1()
+            .w_full()
+            .track_scroll(&self.gallery_scroll);
+
+            let gallery_bounds_cell = self.gallery_bounds.clone();
+            let weak_self = cx.entity().downgrade();
+            let has_selection = !self.current_tab().selected_ids.is_empty();
+            let marquee_rect = self.marquee.as_ref().and_then(|m| {
+                let dx = (f32::from(m.current_local.x) - f32::from(m.origin_local.x)).abs();
+                let dy = (f32::from(m.current_local.y) - f32::from(m.origin_local.y)).abs();
+                if dx < 4.0 && dy < 4.0 {
+                    return None;
                 }
-            }
+                let x = f32::from(m.origin_local.x).min(f32::from(m.current_local.x));
+                let y = f32::from(m.origin_local.y).min(f32::from(m.current_local.y));
+                Some((x, y, dx, dy))
+            });
 
             div()
+                .id("gallery-viewport")
                 .relative()
                 .flex_1()
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .child(stack)
-                .child(Scrollbar::vertical(
+                .overflow_hidden()
+                .key_context("SeiriGallery")
+                .track_focus(&self.gallery_focus)
+                .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
+                    this.select_all_visible(cx);
+                }))
+                .on_action(cx.listener(|this, _: &NavLeft, _, cx| {
+                    this.navigate_gallery(-1, 0, false, cx);
+                }))
+                .on_action(cx.listener(|this, _: &NavRight, _, cx| {
+                    this.navigate_gallery(1, 0, false, cx);
+                }))
+                .on_action(cx.listener(|this, _: &NavUp, _, cx| {
+                    this.navigate_gallery(0, -1, false, cx);
+                }))
+                .on_action(cx.listener(|this, _: &NavDown, _, cx| {
+                    this.navigate_gallery(0, 1, false, cx);
+                }))
+                .on_action(cx.listener(|this, _: &ExtendLeft, _, cx| {
+                    this.navigate_gallery(-1, 0, true, cx);
+                }))
+                .on_action(cx.listener(|this, _: &ExtendRight, _, cx| {
+                    this.navigate_gallery(1, 0, true, cx);
+                }))
+                .on_action(cx.listener(|this, _: &ExtendUp, _, cx| {
+                    this.navigate_gallery(0, -1, true, cx);
+                }))
+                .on_action(cx.listener(|this, _: &ExtendDown, _, cx| {
+                    this.navigate_gallery(0, 1, true, cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                        this.gallery_focus.focus(window, cx);
+                        let bounds = this.gallery_bounds.get();
+                        let local = gpui::point(
+                            ev.position.x - bounds.origin.x,
+                            ev.position.y - bounds.origin.y,
+                        );
+                        let scroll_y =
+                            -f32::from(this.gallery_scroll.0.borrow().base_handle.offset().y);
+                        let additive = ev.modifiers.control || ev.modifiers.shift;
+                        if !additive {
+                            this.clear_selection(cx);
+                        }
+                        let base_selected = this.current_tab().selected_ids.clone();
+                        this.marquee = Some(MarqueeState {
+                            origin_local: local,
+                            current_local: local,
+                            start_scroll_y: scroll_y,
+                            additive,
+                            base_selected,
+                        });
+                    }),
+                )
+                .child(list)
+                .child(Scrollbar::list(
                     "gallery-bar",
-                    &self.content_scroll,
+                    &self.gallery_scroll,
                     ScrollbarMode::Hover,
                 ))
+                .when_some(marquee_rect, |d, (x, y, w, h)| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(px(x))
+                            .top(px(y))
+                            .w(px(w))
+                            .h(px(h))
+                            .rounded(px(2.))
+                            .bg(p.selection.opacity(0.35))
+                            .border(BORDER)
+                            .border_color(p.accent),
+                    )
+                })
+                .when(has_selection, |d| d.child(self.render_batch_bar(p, cx)))
+                .child(
+                    canvas(
+                        move |bounds, window, _cx| {
+                            let prev = gallery_bounds_cell.replace(bounds);
+                            if (f32::from(prev.size.width) - f32::from(bounds.size.width)).abs()
+                                > 1.5
+                            {
+                                let weak = weak_self.clone();
+                                window.on_next_frame(move |_, cx| {
+                                    let _ = weak.update(cx, |_, cx| cx.notify());
+                                });
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
                 .into_any_element()
         };
 
@@ -2450,6 +2998,41 @@ impl Render for SeiriShell {
                         let next = (100.0 + t * 260.0).round() as u32;
                         this.set_thumbnail_px(next, false, cx);
                     }
+                } else if let Some(ref mut marquee) = this.marquee {
+                    let bounds = this.gallery_bounds.get();
+                    let cur = gpui::point(
+                        (ev.position.x - bounds.origin.x).clamp(px(0.), bounds.size.width),
+                        (ev.position.y - bounds.origin.y).clamp(px(0.), bounds.size.height),
+                    );
+                    marquee.current_local = cur;
+                    let origin = marquee.origin_local;
+                    let y0 = f32::from(origin.y) + marquee.start_scroll_y;
+                    let scroll_y =
+                        -f32::from(this.gallery_scroll.0.borrow().base_handle.offset().y);
+                    let y1 = f32::from(cur.y) + scroll_y;
+                    let x0 = f32::from(origin.x);
+                    let x1 = f32::from(cur.x);
+                    let additive = marquee.additive;
+                    let base = marquee.base_selected.clone();
+                    if (x1 - x0).abs() >= 4.0
+                        || (f32::from(cur.y) - f32::from(origin.y)).abs() >= 4.0
+                    {
+                        this.ensure_gallery_layout();
+                        let hits = this.cached_layout.hit_marquee(x0, y0, x1, y1);
+                        let tab = this.current_tab_mut();
+                        if additive {
+                            tab.selected_ids = base;
+                        } else {
+                            tab.selected_ids.clear();
+                        }
+                        for id in &hits {
+                            tab.selected_ids.insert(*id);
+                        }
+                        if tab.anchor_id.is_none() {
+                            tab.anchor_id = hits.first().copied();
+                        }
+                    }
+                    cx.notify();
                 }
             }))
             .on_mouse_up(
@@ -2458,6 +3041,10 @@ impl Render for SeiriShell {
                     if this.slider_dragging {
                         this.slider_dragging = false;
                         this.persist_settings();
+                        cx.notify();
+                    }
+                    if this.marquee.take().is_some() {
+                        this.refresh_preview_sidecar(cx);
                         cx.notify();
                     }
                 }),
