@@ -6,8 +6,8 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Role, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, AppContext as _, Context, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Role, ScrollHandle, StatefulInteractiveElement, Styled, Window, canvas, div, px,
 };
 use seiri_core::ExecutionProvider;
 use seiri_db::LibraryDb;
@@ -28,13 +28,14 @@ use seiri_ui::scrollbar::{Scrollbar, ScrollbarMode};
 use seiri_ui::tokens::{BORDER, icon, radius, space, typography};
 use seiri_ui::{FluentBuilder as _, Icon, IconName, Palette, h_flex, v_flex};
 
+use crate::settings_view::fluent_switch;
 use crate::shell::SeiriShell;
 use crate::win_dialogs::pick_file;
 use seiri_app::library::{
     collect_missing_clip_work_items, collect_untagged_work_items, collect_work_items_by_ids,
     load_danbooru_counts,
 };
-use seiri_app::state::format_bytes;
+use seiri_app::state::{format_bytes, format_count};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActiveTaggerJob {
@@ -55,6 +56,7 @@ pub(crate) struct TaggerUiState {
     pub queue_handle: Option<TagQueueHandle>,
     pub progress: Option<QueueProgress>,
     pub logs: Vec<String>,
+    pub logs_open: bool,
     pub downloads: HashMap<String, ActiveModelDownload>,
     pub danbooru_syncing: bool,
     pub danbooru_counts: (usize, usize),
@@ -72,6 +74,7 @@ impl TaggerUiState {
             queue_handle: None,
             progress: None,
             logs: Vec::new(),
+            logs_open: false,
             downloads: HashMap::new(),
             danbooru_syncing: false,
             danbooru_counts: (0, 0),
@@ -729,19 +732,14 @@ pub(crate) fn render_tagging_view(
                             typography::TITLE
                                 .apply(div())
                                 .text_color(p.text)
-                                .child("AI Tagging Queue & Model Manager"),
+                                .child("Tagging Queue"),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text_secondary)
-                                .child(format!(
-                                    "{} untagged items · {} aliases · {} implications · manual tags are never overwritten",
-                                    shell.snapshot.counts.untagged,
-                                    st.danbooru_counts.0,
-                                    st.danbooru_counts.1
-                                )),
-                        ),
+                        .child(div().text_xs().text_color(p.text_secondary).child(format!(
+                            "{} untagged · {} aliases · {} implications",
+                            format_count(shell.snapshot.counts.untagged),
+                            format_count(st.danbooru_counts.0),
+                            format_count(st.danbooru_counts.1)
+                        ))),
                 )
                 .child(
                     h_flex()
@@ -749,7 +747,10 @@ pub(crate) fn render_tagging_view(
                         .flex_wrap()
                         .child(tag_action_btn(
                             "tg-tag-untagged",
-                            &format!("Tag Untagged ({})", shell.snapshot.counts.untagged),
+                            &format!(
+                                "Tag Untagged ({})",
+                                format_count(shell.snapshot.counts.untagged)
+                            ),
                             IconName::Sparkles,
                             true,
                             is_busy,
@@ -777,7 +778,7 @@ pub(crate) fn render_tagging_view(
                         })
                         .child(tag_action_btn(
                             "tg-compute-clip",
-                            "Compute CLIP Embeddings",
+                            "Compute CLIP",
                             IconName::Images,
                             false,
                             is_busy,
@@ -787,9 +788,9 @@ pub(crate) fn render_tagging_view(
                         .child(tag_action_btn(
                             "tg-sync-danbooru",
                             if st.danbooru_syncing {
-                                "Syncing Danbooru…"
+                                "Syncing…"
                             } else {
-                                "Sync Danbooru Graph"
+                                "Sync Graph"
                             },
                             IconName::RefreshCw,
                             false,
@@ -948,7 +949,7 @@ pub(crate) fn render_tagging_view(
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(p.text)
-                        .child("Execution & Confidence Thresholds"),
+                        .child("Thresholds & Options"),
                 )
                 .child(
                     h_flex()
@@ -956,7 +957,7 @@ pub(crate) fn render_tagging_view(
                         .flex_wrap()
                         .child(provider_pill(
                             "ep-auto",
-                            "Auto (DirectML → CPU)",
+                            "Auto",
                             ExecutionProvider::Auto,
                             provider,
                             p,
@@ -982,42 +983,56 @@ pub(crate) fn render_tagging_view(
         )
         .child(
             h_flex()
-                .gap(px(8.))
+                .gap(px(14.))
                 .flex_wrap()
-                .child(toggle_pill(
-                    "tg-opt-overwrite",
-                    if ts.overwrite_existing {
-                        "Overwrite model tags: On"
-                    } else {
-                        "Overwrite model tags: Off"
-                    },
-                    ts.overwrite_existing,
-                    p,
-                    cx.listener(|this, _, _, cx| {
-                        this.settings.tagger.overwrite_existing =
-                            !this.settings.tagger.overwrite_existing;
-                        this.persist_settings();
-                        cx.notify();
-                    }),
-                ))
-                .child(toggle_pill(
-                    "tg-opt-sidecar",
-                    if ts.write_sidecar {
-                        "Export .txt sidecar: On"
-                    } else {
-                        "Export .txt sidecar: Off"
-                    },
-                    ts.write_sidecar,
-                    p,
-                    cx.listener(|this, _, _, cx| {
-                        this.settings.tagger.write_sidecar = !this.settings.tagger.write_sidecar;
-                        this.persist_settings();
-                        cx.notify();
-                    }),
-                ))
+                .items_center()
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .child("Overwrite AI tags"),
+                        )
+                        .child(fluent_switch(
+                            "tg-opt-overwrite",
+                            ts.overwrite_existing,
+                            p,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.tagger.overwrite_existing =
+                                    !this.settings.tagger.overwrite_existing;
+                                this.persist_settings();
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .child("Export .txt sidecars"),
+                        )
+                        .child(fluent_switch(
+                            "tg-opt-sidecar",
+                            ts.write_sidecar,
+                            p,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.tagger.write_sidecar =
+                                    !this.settings.tagger.write_sidecar;
+                                this.persist_settings();
+                                cx.notify();
+                            }),
+                        )),
+                )
                 .child(toggle_pill(
                     "tg-opt-kf",
-                    &format!("Video keyframes: {}", ts.video_keyframes),
+                    &format!("Keyframes: {}", ts.video_keyframes),
                     true,
                     p,
                     cx.listener(|this, _, _, cx| {
@@ -1031,6 +1046,7 @@ pub(crate) fn render_tagging_view(
                         cx.notify();
                     }),
                 ))
+                .child(div().flex_1())
                 .child(preset_btn(
                     "tg-preset-bal",
                     "Balanced",
@@ -1105,7 +1121,7 @@ pub(crate) fn render_tagging_view(
             .text_sm()
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(p.text)
-            .child("ONNX Models (Built-in & Custom)"),
+            .child("Models"),
     );
 
     for entry in catalog {
@@ -1156,7 +1172,7 @@ pub(crate) fn render_tagging_view(
 
         let card = v_flex()
             .p(px(12.))
-            .gap(px(6.))
+            .gap(px(4.))
             .rounded(radius::MEDIUM)
             .bg(p.card_bg)
             .border(BORDER)
@@ -1172,6 +1188,7 @@ pub(crate) fn render_tagging_view(
                     .child(
                         h_flex()
                             .gap(px(8.))
+                            .items_baseline()
                             .child(
                                 div()
                                     .text_sm()
@@ -1179,16 +1196,18 @@ pub(crate) fn render_tagging_view(
                                     .text_color(p.text)
                                     .child(entry.display_name.clone()),
                             )
-                            .child(
-                                div()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(radius::SMALL)
-                                    .bg(p.hover)
-                                    .text_xs()
-                                    .text_color(p.text_secondary)
-                                    .child(entry.preprocess.as_str()),
-                            ),
+                            .when(entry.is_custom(), |d| {
+                                d.child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(radius::SMALL)
+                                        .bg(p.hover)
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .child(entry.preprocess.as_str()),
+                                )
+                            }),
                     )
                     .child(
                         h_flex()
@@ -1339,8 +1358,9 @@ pub(crate) fn render_tagging_view(
     models_section = models_section.child(custom_card);
     content = content.child(models_section);
 
-    // 4. Activity & Error Log
-    let log_card = v_flex()
+    // 4. Activity Log (collapsible when idle)
+    let logs_expanded = st.logs_open || is_busy;
+    let mut log_card = v_flex()
         .max_w(px(920.))
         .p(px(12.))
         .gap(px(6.))
@@ -1351,12 +1371,33 @@ pub(crate) fn render_tagging_view(
         .child(
             h_flex()
                 .justify_between()
+                .items_center()
                 .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(p.text_secondary)
-                        .child(format!("Worker Log ({})", st.logs.len())),
+                    h_flex()
+                        .id("tg-toggle-logs")
+                        .gap(px(6.))
+                        .items_center()
+                        .cursor_pointer()
+                        .child(
+                            Icon::new(if logs_expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .size(icon::XS)
+                            .text_color(p.text_tertiary),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.text_secondary)
+                                .child(format!("Worker Log ({})", st.logs.len())),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.tagger_ui.logs_open = !this.tagger_ui.logs_open;
+                            cx.notify();
+                        })),
                 )
                 .when(!st.logs.is_empty(), |d| {
                     d.child(
@@ -1373,12 +1414,13 @@ pub(crate) fn render_tagging_view(
                             })),
                     )
                 }),
-        )
-        .child(if st.logs.is_empty() {
+        );
+    if logs_expanded {
+        log_card = log_card.child(if st.logs.is_empty() {
             div()
                 .text_xs()
                 .text_color(p.text_tertiary)
-                .child("No AI tagging activity yet.")
+                .child("No tagging activity yet.")
                 .into_any_element()
         } else {
             v_flex()
@@ -1391,6 +1433,7 @@ pub(crate) fn render_tagging_view(
                 }))
                 .into_any_element()
         });
+    }
     content = content.child(log_card);
 
     div()
@@ -1541,6 +1584,8 @@ fn threshold_row(
 ) -> impl IntoElement {
     let clamped = value.clamp(0.05, 0.95);
     let frac = ((clamped - 0.05) / 0.90).clamp(0.0, 1.0);
+    let track_bounds = std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::default()));
+    let track_paint = track_bounds.clone();
     h_flex()
         .gap(px(10.))
         .items_center()
@@ -1571,12 +1616,43 @@ fn threshold_row(
         )
         .child(
             div()
+                .id((id_prefix, 3u64))
+                .relative()
                 .w(px(220.))
-                .h(px(6.))
-                .rounded_full()
-                .bg(p.hover)
-                .overflow_hidden()
-                .child(div().h_full().w(gpui::relative(frac)).bg(p.accent)),
+                .h(px(16.))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        let b = track_bounds.get();
+                        if f32::from(b.size.width) > 1.0 {
+                            let t = ((f32::from(ev.position.x - b.left()))
+                                / f32::from(b.size.width))
+                            .clamp(0.0, 1.0);
+                            let raw = 0.05 + t * 0.90;
+                            let next = ((raw * 20.0).round() / 20.0).clamp(0.05, 0.95);
+                            set_fn(this, next);
+                            this.persist_settings();
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(p.hover)
+                        .overflow_hidden()
+                        .child(div().h_full().w(gpui::relative(frac)).bg(p.accent)),
+                )
+                .child(
+                    canvas(move |b, _, _| track_paint.set(b), |_, _, _, _| {})
+                        .absolute()
+                        .inset_0(),
+                ),
         )
         .child(
             div()

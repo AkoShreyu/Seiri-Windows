@@ -212,7 +212,9 @@ pub struct SeiriShell {
     pub(crate) recent_searches: Vec<Vec<SearchTagChip>>,
     pub(crate) tag_filter_text: String,
     pub(crate) tag_category_filter: Option<TagCategory>,
+    pub(crate) tag_sort_alpha: bool,
     pub(crate) tag_directory: Vec<TagExplorerRow>,
+    pub(crate) settings_section: crate::settings_view::SettingsSection,
     pub(crate) tags_scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 
@@ -256,7 +258,7 @@ pub struct SeiriShell {
     slider_dragging: bool,
     sort_btn_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     filter_btn_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
-    viewport: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    pub(crate) viewport: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
 
     focus: FocusHandle,
     gallery_focus: FocusHandle,
@@ -418,7 +420,9 @@ impl SeiriShell {
             recent_searches: Vec::new(),
             tag_filter_text: String::new(),
             tag_category_filter: None,
+            tag_sort_alpha: false,
             tag_directory: Vec::new(),
+            settings_section: crate::settings_view::SettingsSection::Appearance,
             tags_scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
             sidebar_scroll: ScrollHandle::new(),

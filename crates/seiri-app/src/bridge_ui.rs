@@ -628,20 +628,20 @@ pub(crate) fn render_bridge_settings_card(
     };
     let status_line = if running {
         format!(
-            "Listening on https://{}:{port} · mDNS _seiribridge._tcp.local · SPKI {fp_short}",
+            "Active · https://{}:{port} · Fingerprint {fp_short}",
             shell.bridge_ui.lan_ip.as_deref().unwrap_or("127.0.0.1")
         )
     } else if enabled {
-        "Starting Bridge server…".to_string()
+        "Starting server…".to_string()
     } else {
-        format!("Stopped · SPKI fingerprint: {fp_short}")
+        format!("Stopped · Fingerprint {fp_short}")
     };
 
     let mut card = v_flex()
-        .max_w(px(780.))
+        .max_w(px(740.))
         .p(px(16.))
         .gap(px(12.))
-        .rounded(radius::LARGE)
+        .rounded(radius::MEDIUM)
         .bg(p.card_bg)
         .border(BORDER)
         .border_color(p.border)
@@ -654,46 +654,52 @@ pub(crate) fn render_bridge_settings_card(
                         .gap(px(2.))
                         .child(
                             div()
-                                .text_base()
+                                .text_sm()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(p.text)
-                                .child("Android Companion Bridge"),
+                                .child("Companion Bridge"),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text_secondary)
-                                .child("Exact seiri-bridge-contract/1.0 HTTPS server, SPKI TLS pinning, mDNS, remote AI tagging, and phone backup."),
-                        ),
+                        .child(div().text_xs().text_color(p.text_secondary).child(
+                            "Connect Seiri Android over Wi-Fi for remote tagging and phone backup.",
+                        )),
                 )
-                .child(pill_btn(
+                .child(crate::settings_view::fluent_switch(
                     "br-toggle-enabled",
-                    if enabled { "Enabled" } else { "Disabled" },
-                    if enabled { IconName::Wifi } else { IconName::WifiOff },
                     enabled,
                     p,
                     cx.listener(|this, _, _, cx| this.toggle_bridge_enabled(cx)),
                 )),
         )
-        .child(div().text_xs().text_color(if running { p.accent } else { p.text_secondary }).child(status_line))
+        .child(
+            div()
+                .text_xs()
+                .text_color(if running { p.accent } else { p.text_secondary })
+                .child(status_line),
+        )
         .when_some(shell.bridge_ui.last_error.clone(), |d, err| {
-            d.child(div().text_xs().text_color(p.danger).child(format!("Error: {err}")))
+            d.child(
+                div()
+                    .text_xs()
+                    .text_color(p.danger)
+                    .child(format!("Error: {err}")),
+            )
         })
         .when_some(shell.bridge_ui.low_disk_warning.clone(), |d, warn| {
             d.child(div().text_xs().text_color(p.danger).child(warn))
         })
         .child(
             h_flex()
-                .gap(px(8.))
+                .gap(px(10.))
                 .items_center()
                 .flex_wrap()
-                .child(div().text_xs().text_color(p.text_secondary).child("HTTPS Port:"))
-                .child(div().w(px(100.)).child(
-                    seiri_ui::input::Input::new(&shell.bridge_ui.port_input, port_input_menu),
-                ))
+                .child(div().text_xs().text_color(p.text_secondary).child("Port"))
+                .child(div().w(px(90.)).child(seiri_ui::input::Input::new(
+                    &shell.bridge_ui.port_input,
+                    port_input_menu,
+                )))
                 .child(pill_btn(
                     "br-apply-port",
-                    "Apply Port",
+                    "Apply",
                     IconName::Check,
                     false,
                     p,
@@ -702,76 +708,71 @@ pub(crate) fn render_bridge_settings_card(
                         this.apply_bridge_port(&txt, cx);
                     }),
                 ))
-                .child(pill_btn(
-                    "br-tailscale",
-                    if allow_tailscale {
-                        "Tailscale: Allowed"
-                    } else {
-                        "Tailscale: Off"
-                    },
-                    IconName::Network,
-                    allow_tailscale,
-                    p,
-                    cx.listener(|this, _, _, cx| {
-                        this.settings.bridge.allow_tailscale =
-                            !this.settings.bridge.allow_tailscale;
-                        this.persist_settings();
-                        cx.notify();
-                    }),
-                )),
+                .child(div().flex_1())
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .child("Allow Tailscale"),
+                        )
+                        .child(crate::settings_view::fluent_switch(
+                            "br-tailscale",
+                            allow_tailscale,
+                            p,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.bridge.allow_tailscale =
+                                    !this.settings.bridge.allow_tailscale;
+                                this.persist_settings();
+                                cx.notify();
+                            }),
+                        )),
+                ),
         )
         .child(
             h_flex()
-                .gap(px(8.))
+                .gap(px(10.))
                 .items_center()
                 .flex_wrap()
-                .child(pill_btn(
-                    "br-backup-toggle",
-                    if backup_on {
-                        "Phone Backup: On"
-                    } else {
-                        "Phone Backup: Off"
-                    },
-                    IconName::Server,
-                    backup_on,
-                    p,
-                    cx.listener(|this, _, _, cx| {
-                        this.settings.bridge.backup_enabled =
-                            !this.settings.bridge.backup_enabled;
-                        this.persist_settings();
-                        cx.notify();
-                    }),
-                ))
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .child("Phone backup"),
+                        )
+                        .child(crate::settings_view::fluent_switch(
+                            "br-backup-toggle",
+                            backup_on,
+                            p,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.bridge.backup_enabled =
+                                    !this.settings.bridge.backup_enabled;
+                                this.persist_settings();
+                                cx.notify();
+                            }),
+                        )),
+                )
                 .child(pill_btn(
                     "br-pick-backup",
-                    "Choose Backup Folder",
+                    "Backup Folder…",
                     IconName::FolderOpen,
                     false,
                     p,
                     cx.listener(|this, _, _, cx| this.pick_bridge_backup_folder(cx)),
                 ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_tertiary)
-                            .child(if backup_root.trim().is_empty() {
-                                "Backup folder not set".to_string()
-                            } else {
-                                seiri_core::strip_verbatim_str(&backup_root)
-                            }),
-                    ),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(p.text_tertiary)
-                .child(format!(
-                    "Certificate SPKI SHA-256: {}",
-                    if shell.bridge_ui.fingerprint_hex.is_empty() {
-                        "—"
+                .child(div().text_xs().text_color(p.text_tertiary).child(
+                    if backup_root.trim().is_empty() {
+                        "Not set".to_string()
                     } else {
-                        &shell.bridge_ui.fingerprint_hex
-                    }
+                        seiri_core::strip_verbatim_str(&backup_root)
+                    },
                 )),
         );
 

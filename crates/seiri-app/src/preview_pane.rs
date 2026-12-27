@@ -30,7 +30,10 @@ fn noop_ctx_menu(
 ) {
 }
 
-fn chip_tint(category: TagCategory, p: &Palette) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla) {
+pub(crate) fn chip_tint(
+    category: TagCategory,
+    p: &Palette,
+) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla) {
     let base = category_color(category, p);
     if p.dark {
         (base.opacity(0.16), base.opacity(0.36), p.text)

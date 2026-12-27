@@ -182,7 +182,8 @@ pub fn built_in_catalog() -> Vec<ModelCatalogEntry> {
             display_name: "WD EVA02-Large v3".to_string(),
             repo: "SmilingWolf/wd-eva02-large-tagger-v3".to_string(),
             license: "Apache-2.0".to_string(),
-            description: "Best WD accuracy. Trained on Danbooru-style anime and illustration — it will mis-tag vacation photos. ~1.26 GB; a discrete GPU is more comfortable than CPU.".to_string(),
+            description: "High-accuracy anime & illustration tagger (~1.26 GB, GPU recommended)."
+                .to_string(),
             preprocess: PreprocessKind::WdV3,
             size_bytes: 1_260_000_000,
             files: vec![
@@ -210,7 +211,8 @@ pub fn built_in_catalog() -> Vec<ModelCatalogEntry> {
             display_name: "WD SwinV2 v3".to_string(),
             repo: "SmilingWolf/wd-swinv2-tagger-v3".to_string(),
             license: "Apache-2.0".to_string(),
-            description: "Faster WD default for weaker GPUs and CPU. Same Danbooru-style vocabulary as EVA02. ~450 MB.".to_string(),
+            description: "Fast, lightweight default anime tagger (~450 MB, GPU or CPU)."
+                .to_string(),
             preprocess: PreprocessKind::WdV3,
             size_bytes: 467_460_978,
             files: vec![
@@ -235,10 +237,11 @@ pub fn built_in_catalog() -> Vec<ModelCatalogEntry> {
         },
         ModelCatalogEntry {
             id: "pixai-tagger-v0.9".to_string(),
-            display_name: "PixAI Tagger v0.9".to_string(),
+            display_name: "PixAI v0.9".to_string(),
             repo: "deepghs/pixai-tagger-v0.9-onnx".to_string(),
             license: "Apache-2.0".to_string(),
-            description: "Newer Danbooru (2025-01) with stronger character tags. ONNX export from DeepGHS; finetuned head on WD EVA02. ~1.27 GB.".to_string(),
+            description: "Modern Danbooru tagger with strong character recognition (~1.27 GB)."
+                .to_string(),
             preprocess: PreprocessKind::PixaiV09,
             size_bytes: 1_271_365_854,
             files: vec![
@@ -263,10 +266,12 @@ pub fn built_in_catalog() -> Vec<ModelCatalogEntry> {
         },
         ModelCatalogEntry {
             id: "pixai-tagger-v1.0".to_string(),
-            display_name: "PixAI Tagger v1.0".to_string(),
+            display_name: "PixAI v1.0".to_string(),
             repo: "nocturna/pixai-tagger-v1.0-onnx".to_string(),
             license: "Apache-2.0".to_string(),
-            description: "PixAI anime tagger v1.0 (May 2026 cutoff, 30,877 tags across 6 categories, 1008×1008). FP16 ONNX export by nocturna; ~982 MB, GPU recommended.".to_string(),
+            description:
+                "High-resolution anime tagger covering 30k+ tags (~982 MB, GPU recommended)."
+                    .to_string(),
             preprocess: PreprocessKind::PixaiV10,
             size_bytes: 982_084_976,
             files: vec![
@@ -291,10 +296,12 @@ pub fn built_in_catalog() -> Vec<ModelCatalogEntry> {
         },
         ModelCatalogEntry {
             id: "clip-vit-b32-openai".to_string(),
-            display_name: "CLIP ViT-B/32 (OpenAI)".to_string(),
+            display_name: "CLIP ViT-B/32".to_string(),
             repo: "Xenova/clip-vit-base-patch32".to_string(),
             license: "MIT".to_string(),
-            description: "Similar-images encoder. OpenAI CLIP trained on web photos and illustration, so it works for both real life and anime. Quantized vision tower ~90 MB. Used only by Find Similar — not a tagger.".to_string(),
+            description:
+                "Visual similarity encoder for Find Similar across photos and anime (~90 MB)."
+                    .to_string(),
             preprocess: PreprocessKind::Clip224,
             size_bytes: 90_000_000,
             files: vec![ModelFile {
