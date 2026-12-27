@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0-beta.1] - 2026-12-27
+
 ### Added
 - **`seiri-bridge` Android Companion Protocol Parity (`M7-T01`–`M7-T03`):**
   - Added `crates/seiri-bridge` with SQLite `JobStore` (`bridge_meta`, `devices`, `jobs`, `job_items`, `results`, `backup_index`), persistent ECDSA P-256 `CertStore` (Windows DPAPI key protection + SPKI SHA-256 pinning), and `_seiribridge._tcp.local` mDNS LAN advertisement (`BridgeSettings` in `seiri-core`).

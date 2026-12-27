@@ -4828,7 +4828,7 @@ checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
 
 [[package]]
 name = "seiri-app"
-version = "0.2.0-beta.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -4849,7 +4849,7 @@ dependencies = [
 
 [[package]]
 name = "seiri-bridge"
-version = "0.2.0-beta.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -4886,7 +4886,7 @@ dependencies = [
 
 [[package]]
 name = "seiri-core"
-version = "0.2.0-beta.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "serde",
  "toml 0.8.23",
@@ -4894,7 +4894,7 @@ dependencies = [
 
 [[package]]
 name = "seiri-db"
-version = "0.2.0-beta.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "rusqlite",
  "seiri-core",
@@ -4903,7 +4903,7 @@ dependencies = [
 
 [[package]]
 name = "seiri-media"
-version = "0.2.0-beta.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "blake3",
  "image",
@@ -4920,7 +4920,7 @@ dependencies = [
 
 [[package]]
 name = "seiri-tagger"
-version = "0.2.0-beta.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "hex",
  "seiri-core",
@@ -4935,7 +4935,7 @@ dependencies = [
 
 [[package]]
 name = "seiri-tagger-worker"
-version = "0.2.0-beta.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "half",
  "ort",
@@ -4947,7 +4947,7 @@ dependencies = [
 
 [[package]]
 name = "seiri-ui"
-version = "0.2.0-beta.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "data-url",
  "gpui",
@@ -4963,7 +4963,7 @@ dependencies = [
 
 [[package]]
 name = "seiri-update-helper"
-version = "0.2.0-beta.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "hex",
  "seiri-core",
@@ -4975,7 +4975,7 @@ dependencies = [
 
 [[package]]
 name = "seiri-updater"
-version = "0.2.0-beta.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "hex",
  "seiri-core",

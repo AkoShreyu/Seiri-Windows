@@ -1,7 +1,7 @@
 # STATUS.md — Live Multi-Agent Tracker
 
-> **Last Updated:** 2026-12-27 14:20 IST (2026-12-27 08:50 UTC)  
-> **Current Version:** `0.2.0-beta.0` (Windows pre-release tagged `v0.2.0-beta.0` with local AI tagging & CLIP Find Similar)  
+> **Last Updated:** 2026-12-27 14:29 IST (2026-12-27 08:59 UTC)  
+> **Current Version:** `0.2.0-beta.1` (Windows pre-release tagged `v0.2.0-beta.1` with `.txt` sidecar import fix & `seiri-bridge` companion protocol)  
 > **Current Milestone:** `M7 Complete — seiri-bridge Android Companion Protocol Parity` (M0–M7 complete; ready for `v0.2.0-beta.1` & M8)
 
 ---
@@ -12,7 +12,7 @@
 
 | Task ID | Agent | Branch | Started (UTC / IST) | Notes |
 | --- | --- | --- | --- | --- |
-| *(none)* | — | — | — | Ready for `v0.2.0-beta.1` cut or M8 |
+| *(none)* | — | — | — | `v0.2.0-beta.1` tagged; ready for M8 |
 
 ---
 
