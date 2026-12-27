@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0-beta.3] - 2026-12-27
+
 ### Fixed
 - **O(1) tag `use_count` delta updates & chunked library scans (`seiri-db`, `seiri-media`):**
   - Replaced `recompute_use_counts`'s `O(N)` per-tag `COUNT(DISTINCT media_id)` scan with `O(1)` per-image `before`/`after` distinct-tag delta updates (`replace_tags_conn`, `batch_add_manual_tag`, `remove_media_tag`, `batch_remove_manual_tag`, `delete_media`) and added a single-pass `recompute_all_use_counts` helper (also invoked by `remove_folder`).
