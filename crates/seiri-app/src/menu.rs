@@ -86,6 +86,19 @@ impl OpenMenu {
     }
 }
 
+/// Estimate vertical height in pixels for an [`OpenMenu`] item list.
+#[must_use]
+pub fn estimate_menu_height(items: &[MenuItem]) -> f32 {
+    items
+        .iter()
+        .map(|item| match item {
+            MenuItem::Action { .. } => 32.0,
+            MenuItem::Separator => 9.0,
+        })
+        .sum::<f32>()
+        + 12.0
+}
+
 /// Render an active [`OpenMenu`] as an overlay with backdrop dismissal.
 pub fn render_menu_overlay(
     menu: &OpenMenu,
@@ -93,15 +106,7 @@ pub fn render_menu_overlay(
     p: &Palette,
     close: impl Fn(&mut Window, &mut App) + Clone + 'static,
 ) -> AnyElement {
-    let estimated_h = menu
-        .items
-        .iter()
-        .map(|item| match item {
-            MenuItem::Action { .. } => 32.0,
-            MenuItem::Separator => 9.0,
-        })
-        .sum::<f32>()
-        + 12.0;
+    let estimated_h = estimate_menu_height(&menu.items);
     let margin = 8.0_f32;
     let width = f32::from(menu.min_width).max(200.0);
     let max_x = (f32::from(viewport.size.width) - width - margin).max(margin);

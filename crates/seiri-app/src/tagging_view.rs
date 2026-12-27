@@ -20,7 +20,7 @@ use seiri_tagger::download::{DownloadProgress, download_model};
 use seiri_tagger::models_directory;
 use seiri_tagger::queue::{
     BatchTagConfig, QueuePhase, QueueProgress, TagPriority, TagQueueHandle, TagWorkItem,
-    run_clip_embedding_batch, run_tagging_batch,
+    resolve_installed_taggers, run_clip_embedding_batch, run_tagging_batch,
 };
 use seiri_tagger::supervisor::resolve_worker_exe_path;
 use seiri_ui::input::{Input, InputState};
@@ -236,15 +236,27 @@ impl SeiriShell {
                         match res {
                             Ok(()) => {
                                 shell.tagger_ui.push_log(format!("Installed {mname}"));
-                                if !shell
-                                    .settings
-                                    .tagger
-                                    .enabled_model_ids
-                                    .iter()
-                                    .any(|id| id.eq_ignore_ascii_case(&mid))
-                                    && mid != "clip-vit-b32-openai"
-                                {
-                                    shell.settings.tagger.enabled_model_ids.push(mid);
+                                if mid != "clip-vit-b32-openai" {
+                                    let models_dir_chk =
+                                        models_directory(&seiri_app::data_directory());
+                                    let catalog_chk =
+                                        merged_catalog(&shell.settings.tagger.custom_models);
+                                    shell.settings.tagger.enabled_model_ids.retain(|id| {
+                                        catalog_chk.iter().any(|m| {
+                                            m.is_tagger()
+                                                && m.id.eq_ignore_ascii_case(id)
+                                                && is_model_installed(&models_dir_chk, m)
+                                        })
+                                    });
+                                    if !shell
+                                        .settings
+                                        .tagger
+                                        .enabled_model_ids
+                                        .iter()
+                                        .any(|id| id.eq_ignore_ascii_case(&mid))
+                                    {
+                                        shell.settings.tagger.enabled_model_ids.push(mid);
+                                    }
                                     shell.persist_settings();
                                 }
                             }
@@ -503,15 +515,18 @@ impl SeiriShell {
         cx: &mut Context<Self>,
     ) {
         if self.tagger_ui.running_job.is_some() {
-            self.tagger_ui
-                .push_log("A tagging or CLIP job is already running.");
+            let msg = "A tagging or CLIP job is already running.";
+            self.tagger_ui.push_log(msg);
+            self.status_notice = Some(msg.to_string());
             cx.notify();
             return;
         }
         let worker_exe = match resolve_worker_exe_path(None) {
             Ok(p) => p,
             Err(err) => {
-                self.tagger_ui.push_log(err.to_string());
+                let msg = err.to_string();
+                self.tagger_ui.push_log(&msg);
+                self.status_notice = Some(msg);
                 cx.notify();
                 return;
             }
@@ -524,37 +539,39 @@ impl SeiriShell {
                 return;
             };
             if !is_model_installed(&models_dir, clip_entry) {
-                self.tagger_ui
-                    .push_log("Install CLIP ViT-B/32 first before computing embeddings.");
+                let msg = "Install CLIP ViT-B/32 first before computing embeddings.";
+                self.tagger_ui.push_log(msg);
+                self.status_notice = Some(msg.to_string());
                 cx.notify();
                 return;
             }
         } else {
-            let enabled: Vec<_> = catalog
-                .iter()
-                .filter(|m| {
-                    m.is_tagger()
-                        && self
-                            .settings
-                            .tagger
-                            .enabled_model_ids
-                            .iter()
-                            .any(|id| id.eq_ignore_ascii_case(&m.id))
-                })
-                .collect();
-            if enabled.is_empty() {
-                self.tagger_ui
-                    .push_log("Enable at least one downloaded tagger model first.");
+            let selection = resolve_installed_taggers(&self.settings, &models_dir);
+            if selection.active.is_empty() {
+                let msg = "Download a tagger model in Tagging Queue before tagging.";
+                self.tagger_ui.push_log(msg);
+                self.status_notice = Some(msg.to_string());
                 cx.notify();
                 return;
             }
-            if let Some(missing) = enabled.iter().find(|m| !is_model_installed(&models_dir, m)) {
-                self.tagger_ui.push_log(format!(
-                    "Model '{}' is enabled but not downloaded yet.",
-                    missing.display_name
-                ));
-                cx.notify();
-                return;
+            if !selection.skipped_missing_ids.is_empty()
+                || !selection.fallback_activated_ids.is_empty()
+            {
+                self.settings.tagger.enabled_model_ids =
+                    selection.active.iter().map(|m| m.id.clone()).collect();
+                self.persist_settings();
+                if !selection.skipped_missing_ids.is_empty() {
+                    self.tagger_ui.push_log(format!(
+                        "Skipped undownloaded model(s): {}",
+                        selection.skipped_missing_ids.join(", ")
+                    ));
+                }
+                if !selection.fallback_activated_ids.is_empty() {
+                    self.tagger_ui.push_log(format!(
+                        "Auto-enabled installed model: {}",
+                        selection.fallback_activated_ids.join(", ")
+                    ));
+                }
             }
         }
 

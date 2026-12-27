@@ -2,7 +2,7 @@
 //! Union-Max model persistence preserving `source = 'manual'`, `M6-T03`).
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ use seiri_core::{Settings, TagSource};
 use seiri_db::{LibraryDb, ScoredTag};
 use seiri_media::{SidecarTag, sidecar_path_for, write_sidecar};
 
-use crate::catalog::{ModelCatalogEntry, merged_catalog};
+use crate::catalog::{ModelCatalogEntry, is_model_installed, merged_catalog};
 use crate::labels::{TagThresholdConfig, scores_to_tag_result};
 use crate::protocol::{HelloModelSpec, ReadyModelInfo, WorkerRequest};
 use crate::supervisor::{
@@ -212,12 +212,68 @@ pub fn resolve_enabled_taggers(settings: &Settings) -> Vec<ModelCatalogEntry> {
         .collect()
 }
 
+/// Outcome of resolving runnable tagger models against `models_dir`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaggerSelectionOutcome {
+    pub active: Vec<ModelCatalogEntry>,
+    pub skipped_missing_ids: Vec<String>,
+    pub fallback_activated_ids: Vec<String>,
+}
+
+/// Resolve enabled tagger models that are actually installed in `models_dir`.
+///
+/// Undownloaded IDs in `settings.tagger.enabled_model_ids` are recorded in
+/// `skipped_missing_ids` rather than blocking installed models. If no enabled
+/// tagger is installed, falls back to the first installed tagger on disk so
+/// one-click Retag works out of the box when any tagger model is present.
+#[must_use]
+pub fn resolve_installed_taggers(settings: &Settings, models_dir: &Path) -> TaggerSelectionOutcome {
+    let catalog = merged_catalog(&settings.tagger.custom_models);
+    let mut active = Vec::new();
+    let mut skipped_missing_ids = Vec::new();
+
+    for entry in &catalog {
+        if !entry.is_tagger() {
+            continue;
+        }
+        let is_enabled = settings
+            .tagger
+            .enabled_model_ids
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&entry.id));
+        if !is_enabled {
+            continue;
+        }
+        if is_model_installed(models_dir, entry) {
+            active.push(entry.clone());
+        } else {
+            skipped_missing_ids.push(entry.id.clone());
+        }
+    }
+
+    let mut fallback_activated_ids = Vec::new();
+    if active.is_empty()
+        && let Some(installed) = catalog
+            .into_iter()
+            .find(|m| m.is_tagger() && is_model_installed(models_dir, m))
+    {
+        fallback_activated_ids.push(installed.id.clone());
+        active.push(installed);
+    }
+
+    TaggerSelectionOutcome {
+        active,
+        skipped_missing_ids,
+        fallback_activated_ids,
+    }
+}
+
 /// Run an AI tagging batch across `items`, persisting `source = 'model'` tags cleanly
 /// without ever removing `source = 'manual'` tags, restarting crashed workers automatically.
 ///
 /// # Errors
 ///
-/// Returns [`TaggerError`] if no tagger model is enabled, worker fails startup, or restarts exceed cap.
+/// Returns [`TaggerError`] if no tagger model is installed, worker fails startup, or restarts exceed cap.
 pub fn run_tagging_batch(
     cfg: &BatchTagConfig,
     items: Vec<TagWorkItem>,
@@ -752,4 +808,76 @@ fn pop_next_item(handle: &TagQueueHandle) -> Option<TagWorkItem> {
 fn rate(done: usize, started_at: Instant) -> f32 {
     let secs = started_at.elapsed().as_secs_f32();
     if secs < 0.05 { 0.0 } else { done as f32 / secs }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::built_in_catalog;
+
+    fn touch_model(models_dir: &Path, entry: &ModelCatalogEntry) {
+        let dir = models_dir.join(&entry.id);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        for f in &entry.files {
+            std::fs::write(dir.join(&f.name), b"stub").expect("model file");
+        }
+    }
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("seiri-queue-{label}-{nanos}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn installed_enabled_model_is_not_blocked_by_undownloaded_default() {
+        let tmp = unique_temp_dir("installed-enabled");
+        let pixai = built_in_catalog()
+            .into_iter()
+            .find(|m| m.id == "pixai-tagger-v1.0")
+            .expect("pixai catalog entry");
+        touch_model(&tmp, &pixai);
+
+        let mut settings = Settings::default();
+        settings.tagger.enabled_model_ids = vec![
+            "wd-swinv2-tagger-v3".to_string(),
+            "pixai-tagger-v1.0".to_string(),
+        ];
+
+        let outcome = resolve_installed_taggers(&settings, &tmp);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(outcome.active.len(), 1);
+        assert_eq!(outcome.active[0].id, "pixai-tagger-v1.0");
+        assert_eq!(
+            outcome.skipped_missing_ids,
+            vec!["wd-swinv2-tagger-v3".to_string()]
+        );
+        assert!(outcome.fallback_activated_ids.is_empty());
+    }
+
+    #[test]
+    fn falls_back_to_installed_tagger_when_no_enabled_model_is_installed() {
+        let tmp = unique_temp_dir("fallback-installed");
+        let pixai = built_in_catalog()
+            .into_iter()
+            .find(|m| m.id == "pixai-tagger-v1.0")
+            .expect("pixai catalog entry");
+        touch_model(&tmp, &pixai);
+
+        let mut settings = Settings::default();
+        settings.tagger.enabled_model_ids = vec!["wd-swinv2-tagger-v3".to_string()];
+
+        let outcome = resolve_installed_taggers(&settings, &tmp);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(outcome.active.len(), 1);
+        assert_eq!(outcome.active[0].id, "pixai-tagger-v1.0");
+        assert_eq!(
+            outcome.fallback_activated_ids,
+            vec!["pixai-tagger-v1.0".to_string()]
+        );
+    }
 }

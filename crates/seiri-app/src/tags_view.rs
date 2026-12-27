@@ -182,6 +182,39 @@ pub(crate) fn render_tags_explorer(
     }
     header = header.child(pills);
 
+    if !shell.current_tab().search_chips.is_empty() {
+        let mut staged_row = h_flex().gap(px(6.)).items_center().flex_wrap();
+        staged_row = shell.append_search_chip_pills(staged_row, "tags-staged", true, p, cx);
+        staged_row = staged_row.child(
+            h_flex()
+                .id("tags-view-in-gallery")
+                .role(Role::Button)
+                .aria_label("View in Gallery")
+                .h(px(24.))
+                .px(px(10.))
+                .gap(px(5.))
+                .items_center()
+                .rounded(radius::SMALL)
+                .bg(p.accent)
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(p.accent_text)
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.9))
+                .tooltip(|_, cx| seiri_ui::tooltip::label("View matching items in Gallery", cx))
+                .child(
+                    Icon::new(IconName::Search)
+                        .size(icon::XS)
+                        .text_color(p.accent_text),
+                )
+                .child("View in Gallery")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_staged_search_in_gallery(window, cx);
+                })),
+        );
+        header = header.child(staged_row);
+    }
+
     let body: AnyElement = if shell.tag_directory.is_empty() {
         v_flex()
             .flex_1()
@@ -264,7 +297,7 @@ pub(crate) fn render_tags_explorer(
                                                 category: Some(tag_cat),
                                                 polarity,
                                             },
-                                            true,
+                                            false,
                                             window,
                                             cx,
                                         );

@@ -15,7 +15,7 @@ use seiri_core::{MediaItem, MediaKind};
 use seiri_ui::tokens::{BORDER, icon, radius, space};
 use seiri_ui::{FluentBuilder as _, Icon, IconName, Palette, h_flex, v_flex};
 
-use crate::preview_pane::{render_rating_bar, render_tags_section, render_video_controls};
+use crate::preview_pane::{render_tags_section, render_video_controls};
 use crate::shell::SeiriShell;
 use crate::video_host;
 use seiri_app::library::abs_path_for;
@@ -654,15 +654,10 @@ pub(crate) fn render_lightbox(
                                         format_bytes(item.byte_size),
                                     )),
                             )
-                            .child(render_rating_bar(
-                                vec![item_id],
-                                Some(item.rating.as_deref()),
-                                p,
-                                cx,
-                            ))
                             .child(render_tags_section(
                                 shell,
                                 vec![item_id],
+                                Some(item.rating.as_deref()),
                                 &inspector.tags,
                                 p,
                                 cx,

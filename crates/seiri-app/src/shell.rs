@@ -258,6 +258,8 @@ pub struct SeiriShell {
     slider_dragging: bool,
     sort_btn_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     filter_btn_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    pub(crate) inspector_more_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    pub(crate) batch_more_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub(crate) viewport: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
 
     focus: FocusHandle,
@@ -463,6 +465,8 @@ impl SeiriShell {
             slider_dragging: false,
             sort_btn_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             filter_btn_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            inspector_more_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            batch_more_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             viewport: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             focus: cx.focus_handle(),
             gallery_focus: cx.focus_handle(),
@@ -844,8 +848,28 @@ impl SeiriShell {
         upsert_search_chip(&mut tab.search_chips, chip);
         tab.search_text = serialize_search_chips(&tab.search_chips);
         let chips_snapshot = tab.search_chips.clone();
-        self.record_recent_chip_search(chips_snapshot);
         self.query_validation = validate_query("");
+        if switch_to_gallery || self.current_tab().section.is_gallery() {
+            self.record_recent_chip_search(chips_snapshot);
+            self.reload_active_tab(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_staged_search_in_gallery(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.lightbox.is_some() {
+            self.close_lightbox(window, cx);
+        }
+        if !self.current_tab().section.is_gallery() {
+            self.current_tab_mut().section = NavSection::AllMedia;
+        }
+        let chips_snapshot = self.current_tab().search_chips.clone();
+        self.record_recent_chip_search(chips_snapshot);
         self.reload_active_tab(cx);
     }
 
@@ -871,7 +895,11 @@ impl SeiriShell {
         let tab = self.current_tab_mut();
         remove_search_chip(&mut tab.search_chips, index);
         tab.search_text = serialize_search_chips(&tab.search_chips);
-        self.reload_active_tab(cx);
+        if self.current_tab().section.is_gallery() {
+            self.reload_active_tab(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     pub(crate) fn set_active_search_chip_polarity(
@@ -883,14 +911,144 @@ impl SeiriShell {
         let tab = self.current_tab_mut();
         set_search_chip_polarity(&mut tab.search_chips, index, polarity);
         tab.search_text = serialize_search_chips(&tab.search_chips);
-        self.reload_active_tab(cx);
+        if self.current_tab().section.is_gallery() {
+            self.reload_active_tab(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     pub(crate) fn clear_all_search_chips(&mut self, cx: &mut Context<Self>) {
         let tab = self.current_tab_mut();
         tab.search_chips.clear();
         tab.search_text.clear();
-        self.reload_active_tab(cx);
+        if self.current_tab().section.is_gallery() {
+            self.reload_active_tab(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn append_search_chip_pills(
+        &self,
+        mut row: gpui::Div,
+        id_prefix: &'static str,
+        show_clear_if_single: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let chips_vec = self.current_tab().search_chips.clone();
+        for (ix, chip) in chips_vec.iter().enumerate() {
+            let (chip_bg, chip_border, chip_fg, prefix_badge) = match chip.polarity {
+                SearchChipPolarity::Include => (p.selection, p.selection_border, p.accent, None),
+                SearchChipPolarity::Exclude => (
+                    p.danger.opacity(0.14),
+                    p.danger.opacity(0.45),
+                    p.danger,
+                    Some("−"),
+                ),
+                SearchChipPolarity::AnyOf => (
+                    hsla(0.76, 0.55, 0.62, 0.16),
+                    hsla(0.76, 0.55, 0.62, 0.45),
+                    hsla(0.76, 0.68, 0.72, 1.0),
+                    Some("~"),
+                ),
+            };
+            let chip_id = SharedString::from(format!("{id_prefix}-chip-{ix}"));
+            let mode_id = SharedString::from(format!("{id_prefix}-mode-{ix}"));
+            let rm_id = SharedString::from(format!("{id_prefix}-rm-{ix}"));
+            row = row.child(
+                h_flex()
+                    .id(chip_id)
+                    .h(px(24.))
+                    .pl(px(8.))
+                    .pr(px(4.))
+                    .gap(px(4.))
+                    .items_center()
+                    .rounded(px(12.))
+                    .bg(chip_bg)
+                    .border(BORDER)
+                    .border_color(chip_border)
+                    .child(
+                        h_flex()
+                            .id(mode_id)
+                            .gap(px(4.))
+                            .items_center()
+                            .cursor_pointer()
+                            .tooltip(|_, cx| {
+                                seiri_ui::tooltip::label(
+                                    "Click to switch Include / Exclude / Any of",
+                                    cx,
+                                )
+                            })
+                            .when_some(prefix_badge, |d, badge| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(chip_fg)
+                                        .child(badge),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .child(chip.name.clone()),
+                            )
+                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                                this.open_search_chip_polarity_menu(ix, ev.position(), cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(rm_id)
+                            .role(Role::Button)
+                            .aria_label("Remove search tag")
+                            .size(px(16.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover))
+                            .tooltip(|_, cx| seiri_ui::tooltip::label("Remove tag", cx))
+                            .child(
+                                Icon::new(IconName::X)
+                                    .size(px(10.))
+                                    .text_color(p.text_secondary),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_active_search_chip(ix, cx);
+                            })),
+                    ),
+            );
+        }
+
+        if chips_vec.len() > 1 || (show_clear_if_single && !chips_vec.is_empty()) {
+            let clear_id = SharedString::from(format!("{id_prefix}-clear-all"));
+            row = row.child(
+                div()
+                    .id(clear_id)
+                    .role(Role::Button)
+                    .h(px(22.))
+                    .px(px(8.))
+                    .rounded(radius::SMALL)
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover).text_color(p.text))
+                    .child("Clear all")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_all_search_chips(cx);
+                    })),
+            );
+        }
+
+        row
     }
 
     pub(crate) fn open_search_chip_polarity_menu(
@@ -2678,6 +2836,7 @@ impl SeiriShell {
             .role(Role::Button)
             .aria_label("Toggle sidebar")
             .size(px(28.))
+            .items_center()
             .justify_center()
             .rounded(radius::SMALL)
             .text_color(p.text_secondary)
@@ -2706,7 +2865,7 @@ impl SeiriShell {
             .id("titlebar-tabs")
             .role(Role::TabList)
             .h_full()
-            .items_end()
+            .items_center()
             .gap(px(4.))
             .pl(px(6.))
             .min_w_0()
@@ -2727,12 +2886,12 @@ impl SeiriShell {
                     .id(("shell-tab", tab.id))
                     .role(Role::Tab)
                     .aria_selected(is_active)
-                    .h(px(30.))
+                    .h(px(28.))
                     .min_w(px(108.))
                     .max_w(px(200.))
                     .pl(px(10.))
                     .pr(px(6.))
-                    .mb(px(2.))
+                    .items_center()
                     .gap(px(7.))
                     .rounded(radius::MEDIUM)
                     .text_sm()
@@ -2792,9 +2951,9 @@ impl SeiriShell {
             .id("new-tab-btn")
             .role(Role::Button)
             .aria_label("New tab")
-            .size(px(26.))
-            .mb(px(4.))
-            .ml(px(4.))
+            .size(px(28.))
+            .ml(px(2.))
+            .items_center()
             .justify_center()
             .rounded(radius::SMALL)
             .text_color(p.text_secondary)
@@ -3138,7 +3297,6 @@ impl SeiriShell {
             .tooltip(|_, cx| seiri_ui::tooltip::label("Toggle Inspector (Ctrl+P)", cx));
 
         let has_chips = !tab.search_chips.is_empty();
-        let chips_vec = tab.search_chips.clone();
 
         v_flex()
             .flex_shrink_0()
@@ -3249,119 +3407,7 @@ impl SeiriShell {
                         )
                     });
 
-                for (ix, chip) in chips_vec.iter().enumerate() {
-                    let (chip_bg, chip_border, chip_fg, prefix_badge) = match chip.polarity {
-                        SearchChipPolarity::Include => {
-                            (p.selection, p.selection_border, p.accent, None)
-                        }
-                        SearchChipPolarity::Exclude => (
-                            p.danger.opacity(0.14),
-                            p.danger.opacity(0.45),
-                            p.danger,
-                            Some("−"),
-                        ),
-                        SearchChipPolarity::AnyOf => (
-                            hsla(0.76, 0.55, 0.62, 0.16),
-                            hsla(0.76, 0.55, 0.62, 0.45),
-                            hsla(0.76, 0.68, 0.72, 1.0),
-                            Some("~"),
-                        ),
-                    };
-                    row = row.child(
-                        h_flex()
-                            .id(("active-search-chip", ix))
-                            .h(px(24.))
-                            .pl(px(8.))
-                            .pr(px(4.))
-                            .gap(px(4.))
-                            .items_center()
-                            .rounded(px(12.))
-                            .bg(chip_bg)
-                            .border(BORDER)
-                            .border_color(chip_border)
-                            .child(
-                                h_flex()
-                                    .id(("active-search-chip-mode", ix))
-                                    .gap(px(4.))
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .tooltip(|_, cx| {
-                                        seiri_ui::tooltip::label(
-                                            "Click to switch Include / Exclude / Any of",
-                                            cx,
-                                        )
-                                    })
-                                    .when_some(prefix_badge, |d, badge| {
-                                        d.child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(chip_fg)
-                                                .child(badge),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(p.text)
-                                            .child(chip.name.clone()),
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, ev: &gpui::ClickEvent, _, cx| {
-                                            this.open_search_chip_polarity_menu(
-                                                ix,
-                                                ev.position(),
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id(("active-search-chip-rm", ix))
-                                    .role(Role::Button)
-                                    .aria_label("Remove search tag")
-                                    .size(px(16.))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(p.hover))
-                                    .tooltip(|_, cx| seiri_ui::tooltip::label("Remove tag", cx))
-                                    .child(
-                                        Icon::new(IconName::X)
-                                            .size(px(10.))
-                                            .text_color(p.text_secondary),
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.remove_active_search_chip(ix, cx);
-                                    })),
-                            ),
-                    );
-                }
-
-                if chips_vec.len() > 1 {
-                    row = row.child(
-                        div()
-                            .id("active-search-clear-all")
-                            .role(Role::Button)
-                            .h(px(22.))
-                            .px(px(8.))
-                            .rounded(radius::SMALL)
-                            .text_xs()
-                            .text_color(p.text_secondary)
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(p.hover).text_color(p.text))
-                            .child("Clear all")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.clear_all_search_chips(cx);
-                            })),
-                    );
-                }
+                row = self.append_search_chip_pills(row, "active-search", false, p, cx);
 
                 if query_bad {
                     row = row.child(
@@ -3658,7 +3704,7 @@ impl SeiriShell {
                     gallery_focus.focus(window, cx);
                     this.select_item(item_id, ev.modifiers.control, ev.modifiers.shift, cx);
                     if ev.click_count == 2 {
-                        this.open_lightbox_for(item_id, window, cx);
+                        quick_actions::execute_quick_action(this, QuickAction::Open, window, cx);
                     }
                 }),
             )
@@ -3748,10 +3794,12 @@ impl SeiriShell {
             );
         }
 
+        let batch_more_cell = self.batch_more_bounds.clone();
         bar = bar
             .child(
                 h_flex()
                     .id("batch-more")
+                    .relative()
                     .role(Role::Button)
                     .aria_label("More actions")
                     .size(px(30.))
@@ -3767,11 +3815,22 @@ impl SeiriShell {
                             .size(icon::SM)
                             .text_color(p.text_secondary),
                     )
+                    .child(
+                        canvas(
+                            move |bounds, _, _| batch_more_cell.set(bounds),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
                         quick_actions::open_overflow_menu(
                             this,
                             &overflow_visible,
-                            ev.position(),
+                            quick_actions::OverflowPlacement::AboveBar {
+                                bounds: this.batch_more_bounds.get(),
+                                fallback: ev.position(),
+                            },
                             cx,
                         );
                     })),

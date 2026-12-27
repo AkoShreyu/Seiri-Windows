@@ -354,9 +354,11 @@ fn render_quick_action_row(
         );
     }
 
+    let more_bounds_cell = shell.inspector_more_bounds.clone();
     row = row.child(
         h_flex()
             .id("pv-qa-more")
+            .relative()
             .role(Role::Button)
             .aria_label("More actions")
             .w(px(32.))
@@ -377,8 +379,24 @@ fn render_quick_action_row(
                     .size(icon::SM)
                     .text_color(p.text_secondary),
             )
+            .child(
+                canvas(
+                    move |bounds, _, _| more_bounds_cell.set(bounds),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
-                quick_actions::open_overflow_menu(this, &overflow_visible, ev.position(), cx);
+                quick_actions::open_overflow_menu(
+                    this,
+                    &overflow_visible,
+                    quick_actions::OverflowPlacement::BelowButton {
+                        bounds: this.inspector_more_bounds.get(),
+                        fallback: ev.position(),
+                    },
+                    cx,
+                );
             })),
     );
 
@@ -651,15 +669,10 @@ fn render_single_inspector(
                 .child(summary_line),
         )
         .child(render_quick_action_row(shell, p, cx))
-        .child(render_rating_bar(
-            vec![item_id],
-            Some(item.rating.as_deref()),
-            p,
-            cx,
-        ))
         .child(render_tags_section(
             shell,
             vec![item_id],
+            Some(item.rating.as_deref()),
             &inspector.tags,
             p,
             cx,
@@ -826,8 +839,14 @@ fn render_multi_inspector(
                 .child(summary),
         )
         .child(render_quick_action_row(shell, p, cx))
-        .child(render_rating_bar(ids.clone(), common_rating, p, cx))
-        .child(render_tags_section(shell, ids, &common_tags, p, cx));
+        .child(render_tags_section(
+            shell,
+            ids,
+            common_rating,
+            &common_tags,
+            p,
+            cx,
+        ));
 
     if let Some(notice) = shell.status_notice.as_ref() {
         stack = stack.child(div().text_xs().text_color(p.accent).child(notice.clone()));
@@ -854,12 +873,27 @@ pub(crate) fn render_rating_bar(
     p: &Palette,
     cx: &mut Context<SeiriShell>,
 ) -> AnyElement {
-    let options: &[(Option<&'static str>, &'static str)] = &[
-        (None, "None"),
-        (Some(Rating::General.as_str()), "G"),
-        (Some(Rating::Sensitive.as_str()), "S"),
-        (Some(Rating::Questionable.as_str()), "Q"),
-        (Some(Rating::Explicit.as_str()), "E"),
+    let options: &[(
+        Option<&'static str>,
+        &'static str,
+        &'static str,
+        &'static str,
+    )] = &[
+        (Some(Rating::General.as_str()), "G", "General", "General"),
+        (
+            Some(Rating::Sensitive.as_str()),
+            "S",
+            "Sensitive",
+            "Sensitive",
+        ),
+        (
+            Some(Rating::Questionable.as_str()),
+            "Q",
+            "Questionable",
+            "Questionable",
+        ),
+        (Some(Rating::Explicit.as_str()), "E", "Explicit", "Explicit"),
+        (None, "None", "None", "Clear rating (None)"),
     ];
     let mut row = h_flex()
         .flex_shrink_0()
@@ -874,12 +908,15 @@ pub(crate) fn render_rating_bar(
                 .pr(px(4.))
                 .child("Rating"),
         );
-    for (ix, &(val, label)) in options.iter().enumerate() {
+    for (ix, &(val, short_label, full_label, tip)) in options.iter().enumerate() {
         let active = current == Some(val);
+        let display_label = if active { full_label } else { short_label };
         let ids = target_ids.clone();
         row = row.child(
             div()
                 .id(("pv-rate", ix))
+                .role(Role::Button)
+                .aria_label(tip)
                 .h(px(24.))
                 .px(px(8.))
                 .rounded(radius::SMALL)
@@ -887,12 +924,14 @@ pub(crate) fn render_rating_bar(
                 .border_color(if active { p.selection_border } else { p.border })
                 .bg(if active { p.selection } else { p.tile_bg })
                 .text_xs()
+                .when(active, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
                 .text_color(if active { p.accent } else { p.text })
                 .flex()
                 .items_center()
                 .cursor_pointer()
                 .hover(|s| s.bg(p.hover))
-                .child(label)
+                .tooltip(move |_, cx| seiri_ui::tooltip::label(tip, cx))
+                .child(display_label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.apply_rating_edit(ids.clone(), val.map(str::to_string), cx);
                 })),
@@ -904,6 +943,7 @@ pub(crate) fn render_rating_bar(
 pub(crate) fn render_tags_section(
     shell: &SeiriShell,
     target_ids: Vec<i64>,
+    current_rating: Option<Option<&str>>,
     tags: &[TagLink],
     p: &Palette,
     cx: &mut Context<SeiriShell>,
@@ -1122,6 +1162,12 @@ pub(crate) fn render_tags_section(
             box_div = box_div.child(sug_wrap);
         }
     }
+
+    let rating_ids = target_ids.clone();
+    box_div = box_div
+        .child(div().h(px(1.)).bg(p.divider))
+        .child(render_rating_bar(rating_ids, current_rating, p, cx))
+        .child(div().h(px(1.)).bg(p.divider));
 
     // Clean Legacy-style Danbooru tag chips (no colored dot, no S/M source badge)
     let categories = [

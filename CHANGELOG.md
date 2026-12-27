@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Tags Tab Query Staging (`seiri-app`):** Clicking `+`, `~`, or `−` on tags in the Tags tab now stages active query chips directly in the Tags header (`Clear all` + **View in Gallery** button) without immediately leaving the tab, while clicking the tag name still opens the gallery search directly.
+- **Inspector Rating Placement & Compact Labels (`seiri-app`):** Moved the **Rating** selector inside the Inspector and Lightbox **Tags** card above the tag chips, showing the full name for the selected rating and single-letter chips (`G` / `S` / `Q` / `E` + `None`) with full-name tooltips for unselected options.
+- **Double-Click Opens External Viewer (`seiri-app`):** Changed gallery tile double-click to launch Windows Photos (`QuickAction::Open`) with Prev/Next folder navigation, keeping the in-app Lightbox on quick action, context menu, and `Space` / `Enter`.
+- **Titlebar Alignment (`seiri-app`):** Centered the sidebar toggle, tab pills, and `+` new-tab button on the same vertical centerline.
+
+### Fixed
+- **Tagger Retag Blocked by Undownloaded Defaults (`seiri-tagger`, `seiri-app`):** Added `resolve_installed_taggers` so tagging jobs run against installed enabled models instead of aborting when another enabled default (such as `wd-swinv2-tagger-v3`) is not downloaded, falling back to any installed tagger on disk, pruning stale undownloaded IDs on job launch or model download, and showing a visible toast notice when no tagger models exist.
+- **Overflow `⋯` Menu Overlap (`seiri-app`):** Anchored Inspector `⋯` overflow menus cleanly below the button row and bottom floating selection bar `⋯` menus cleanly above the bar using live painted bounds and estimated menu height.
+
 ## [0.2.0-beta.5] - 2026-12-27
 
 ### Added

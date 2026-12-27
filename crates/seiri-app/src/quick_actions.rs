@@ -1,7 +1,7 @@
 //! Shared quick-action metadata, execution, and overflow menu builder for both
 //! the Inspector action row and the bottom floating selection bar.
 
-use gpui::{Context, Pixels, Point, Window};
+use gpui::{Bounds, Context, Pixels, Point, Window};
 use seiri_core::QuickAction;
 use seiri_media::DeleteMode;
 use seiri_ui::IconName;
@@ -179,10 +179,24 @@ pub(crate) fn execute_quick_action(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum OverflowPlacement {
+    /// Open cleanly below the Inspector `⋯` button, right-aligned with it.
+    BelowButton {
+        bounds: Bounds<Pixels>,
+        fallback: Point<Pixels>,
+    },
+    /// Open cleanly above the bottom floating bar, clear of its `⋯` button.
+    AboveBar {
+        bounds: Bounds<Pixels>,
+        fallback: Point<Pixels>,
+    },
+}
+
 pub(crate) fn open_overflow_menu(
     shell: &mut SeiriShell,
     visible_actions: &[QuickAction],
-    pos: Point<Pixels>,
+    placement: OverflowPlacement,
     cx: &mut Context<SeiriShell>,
 ) {
     let selection_count = shell.current_tab().selected_ids.len();
@@ -231,6 +245,37 @@ pub(crate) fn open_overflow_menu(
     if menu_items.is_empty() {
         return;
     }
+
+    let menu_w = f32::from(px_width());
+    let est_h = crate::menu::estimate_menu_height(&menu_items);
+    let pos = match placement {
+        OverflowPlacement::BelowButton { bounds, fallback } => {
+            if f32::from(bounds.size.width) > 0.0 && f32::from(bounds.size.height) > 0.0 {
+                gpui::point(
+                    gpui::px((f32::from(bounds.right()) - menu_w).max(8.0)),
+                    gpui::px(f32::from(bounds.bottom()) + 6.0),
+                )
+            } else {
+                gpui::point(
+                    gpui::px((f32::from(fallback.x) - menu_w * 0.5).max(8.0)),
+                    gpui::px(f32::from(fallback.y) + 18.0),
+                )
+            }
+        }
+        OverflowPlacement::AboveBar { bounds, fallback } => {
+            if f32::from(bounds.size.width) > 0.0 && f32::from(bounds.size.height) > 0.0 {
+                gpui::point(
+                    gpui::px((f32::from(bounds.right()) - menu_w).max(8.0)),
+                    gpui::px((f32::from(bounds.top()) - est_h - 8.0).max(8.0)),
+                )
+            } else {
+                gpui::point(
+                    gpui::px((f32::from(fallback.x) - menu_w * 0.5).max(8.0)),
+                    gpui::px((f32::from(fallback.y) - est_h - 24.0).max(8.0)),
+                )
+            }
+        }
+    };
 
     shell.open_popover = None;
     shell.search_popup_open = false;
