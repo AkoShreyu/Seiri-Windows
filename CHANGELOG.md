@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0-beta.2] - 2026-12-27
+
 ### Added
 - **Keyboard Shortcuts Cheat Sheet, Accessibility & Packaging (`M8-T01`–`M8-T04`):**
   - Added categorized Keyboard Shortcuts modal (`F1`, `?`, `Ctrl+/`, command bar button, and Settings link) covering Navigation & Window, Gallery & Selection, Lightbox (`+`/`=`/`-` zoom keys added), and Search & Manual Tagging.
