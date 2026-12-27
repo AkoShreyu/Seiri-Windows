@@ -1,0 +1,755 @@
+//! Batch queue manager (pause, resume, cancel, priority, crash recovery,
+//! Union-Max model persistence preserving `source = 'manual'`, `M6-T03`).
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use seiri_core::{Settings, TagSource};
+use seiri_db::{LibraryDb, ScoredTag};
+use seiri_media::{SidecarTag, sidecar_path_for, write_sidecar};
+
+use crate::catalog::{ModelCatalogEntry, merged_catalog};
+use crate::labels::{TagThresholdConfig, scores_to_tag_result};
+use crate::protocol::{HelloModelSpec, ReadyModelInfo, WorkerRequest};
+use crate::supervisor::{
+    DEFAULT_ITEM_TIMEOUT, DEFAULT_READY_TIMEOUT, MAX_RESTARTS_PER_JOB, WorkerCallError,
+    WorkerSupervisor, WorkerTagOutput,
+};
+use crate::{TaggerError, models_directory};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TagPriority {
+    Normal = 0,
+    High = 1,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagWorkItem {
+    pub media_id: i64,
+    pub path: PathBuf,
+    pub display_name: String,
+    pub priority: TagPriority,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueuePhase {
+    Loading,
+    Tagging,
+    Embedding,
+    Paused,
+    Done,
+    Cancelled,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueueProgress {
+    pub phase: QueuePhase,
+    pub done: usize,
+    pub total: usize,
+    pub tagged: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub restarts: usize,
+    pub items_per_sec: f32,
+    pub current_file: String,
+    pub ready_models: Vec<ReadyModelInfo>,
+    pub log_line: Option<String>,
+    pub updated_media_id: Option<i64>,
+}
+
+/// Thread-safe handle allowing UI to pause, resume, cancel, or prepend priority items mid-batch.
+#[derive(Debug, Clone)]
+pub struct TagQueueHandle {
+    inner: Arc<QueueControl>,
+}
+
+#[derive(Debug)]
+struct QueueControl {
+    paused: Mutex<bool>,
+    cv: Condvar,
+    cancel: Arc<AtomicBool>,
+    pending: Mutex<VecDeque<TagWorkItem>>,
+}
+
+impl Default for TagQueueHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TagQueueHandle {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(QueueControl {
+                paused: Mutex::new(false),
+                cv: Condvar::new(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                pending: Mutex::new(VecDeque::new()),
+            }),
+        }
+    }
+
+    pub fn pause(&self) {
+        if let Ok(mut g) = self.inner.paused.lock() {
+            *g = true;
+            self.inner.cv.notify_all();
+        }
+    }
+
+    pub fn resume(&self) {
+        if let Ok(mut g) = self.inner.paused.lock() {
+            *g = false;
+            self.inner.cv.notify_all();
+        }
+    }
+
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.inner.paused.lock().map(|g| *g).unwrap_or(false)
+    }
+
+    pub fn cancel(&self) {
+        self.inner.cancel.store(true, Ordering::SeqCst);
+        self.resume();
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancel.load(Ordering::Relaxed)
+    }
+
+    /// Push urgent items to the front of the active batch queue.
+    pub fn push_priority(&self, items: Vec<TagWorkItem>) {
+        if let Ok(mut q) = self.inner.pending.lock() {
+            for item in items.into_iter().rev() {
+                q.push_front(TagWorkItem {
+                    priority: TagPriority::High,
+                    ..item
+                });
+            }
+        }
+    }
+
+    fn wait_while_paused(&self, on_paused: &mut dyn FnMut()) -> bool {
+        let Ok(mut paused) = self.inner.paused.lock() else {
+            return !self.is_cancelled();
+        };
+        if *paused && !self.is_cancelled() {
+            on_paused();
+        }
+        while *paused && !self.is_cancelled() {
+            if let Ok(next) = self
+                .inner
+                .cv
+                .wait_timeout(paused, Duration::from_millis(100))
+            {
+                paused = next.0;
+            } else {
+                break;
+            }
+        }
+        !self.is_cancelled()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchRunSummary {
+    pub tagged: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub restarts: usize,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchTagConfig {
+    pub db_path: PathBuf,
+    pub data_dir: PathBuf,
+    pub worker_exe: PathBuf,
+    pub settings: Settings,
+    pub ready_timeout: Duration,
+    pub item_timeout: Duration,
+}
+
+impl BatchTagConfig {
+    #[must_use]
+    pub fn new(
+        db_path: PathBuf,
+        data_dir: PathBuf,
+        worker_exe: PathBuf,
+        settings: Settings,
+    ) -> Self {
+        Self {
+            db_path,
+            data_dir,
+            worker_exe,
+            settings,
+            ready_timeout: DEFAULT_READY_TIMEOUT,
+            item_timeout: DEFAULT_ITEM_TIMEOUT,
+        }
+    }
+}
+
+/// Resolve enabled tagger models from settings against the merged catalog.
+#[must_use]
+pub fn resolve_enabled_taggers(settings: &Settings) -> Vec<ModelCatalogEntry> {
+    let catalog = merged_catalog(&settings.tagger.custom_models);
+    catalog
+        .into_iter()
+        .filter(|m| {
+            m.is_tagger()
+                && settings
+                    .tagger
+                    .enabled_model_ids
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(&m.id))
+        })
+        .collect()
+}
+
+/// Run an AI tagging batch across `items`, persisting `source = 'model'` tags cleanly
+/// without ever removing `source = 'manual'` tags, restarting crashed workers automatically.
+///
+/// # Errors
+///
+/// Returns [`TaggerError`] if no tagger model is enabled, worker fails startup, or restarts exceed cap.
+pub fn run_tagging_batch(
+    cfg: &BatchTagConfig,
+    items: Vec<TagWorkItem>,
+    handle: &TagQueueHandle,
+    on_progress: &mut dyn FnMut(QueueProgress),
+) -> Result<BatchRunSummary, TaggerError> {
+    let enabled = resolve_enabled_taggers(&cfg.settings);
+    if enabled.is_empty() {
+        return Err(TaggerError::InvalidModel(
+            "enable at least one tagger model before starting AI tagging".to_string(),
+        ));
+    }
+
+    let thresholds = TagThresholdConfig {
+        general: cfg.settings.tagger.general_threshold,
+        character: cfg.settings.tagger.character_threshold,
+        copyright: cfg.settings.tagger.copyright_threshold,
+        artist: cfg.settings.tagger.artist_threshold,
+        meta: cfg.settings.tagger.meta_threshold,
+        max_tags: cfg.settings.tagger.max_tags.clamp(1, 128) as usize,
+    };
+
+    let models_dir = models_directory(&cfg.data_dir);
+    let log_dir = cfg.data_dir.join("logs");
+    let hello_models: Vec<HelloModelSpec> = enabled
+        .iter()
+        .map(|m| HelloModelSpec {
+            id: m.id.clone(),
+            preprocess: m.preprocess,
+            thresholds,
+        })
+        .collect();
+    let hello = WorkerRequest::Hello {
+        models_dir,
+        log_dir: Some(log_dir),
+        provider: cfg.settings.tagger.execution_provider,
+        max_tags: thresholds.max_tags,
+        video_keyframes: cfg.settings.tagger.video_keyframes.clamp(1, 8),
+        models: hello_models,
+    };
+
+    seed_pending_queue(handle, items);
+    let mut initial_total = queue_len(handle);
+
+    on_progress(QueueProgress {
+        phase: QueuePhase::Loading,
+        done: 0,
+        total: initial_total,
+        tagged: 0,
+        failed: 0,
+        skipped: 0,
+        restarts: 0,
+        items_per_sec: 0.0,
+        current_file: "Starting ONNX tagger worker…".to_string(),
+        ready_models: Vec::new(),
+        log_line: Some(format!("Loading {} model(s)…", enabled.len())),
+        updated_media_id: None,
+    });
+
+    let mut supervisor = WorkerSupervisor::new(cfg.worker_exe.clone(), hello)
+        .with_timeouts(cfg.ready_timeout, cfg.item_timeout);
+    let ready_models = match supervisor.start(&handle.inner.cancel) {
+        Ok(m) => m,
+        Err(WorkerCallError::Cancelled) => {
+            return Ok(BatchRunSummary {
+                tagged: 0,
+                failed: 0,
+                skipped: 0,
+                restarts: 0,
+                cancelled: true,
+            });
+        }
+        Err(err) => {
+            return Err(TaggerError::InvalidModel(err.to_string()));
+        }
+    };
+
+    let provider_summary: Vec<String> = ready_models
+        .iter()
+        .map(|m| format!("{}: {}", m.id, m.provider))
+        .collect();
+    on_progress(QueueProgress {
+        phase: QueuePhase::Tagging,
+        done: 0,
+        total: initial_total,
+        tagged: 0,
+        failed: 0,
+        skipped: 0,
+        restarts: 0,
+        items_per_sec: 0.0,
+        current_file: "Ready".to_string(),
+        ready_models: ready_models.clone(),
+        log_line: Some(format!("Worker ready ({})", provider_summary.join(", "))),
+        updated_media_id: None,
+    });
+
+    let db = LibraryDb::open(&cfg.db_path)?;
+    let started_at = Instant::now();
+    let mut done = 0usize;
+    let mut tagged = 0usize;
+    let mut failed = 0usize;
+    let skipped = 0usize;
+    let mut restarts = 0usize;
+    let mut current_ready = ready_models;
+
+    loop {
+        if !handle.wait_while_paused(&mut || {
+            on_progress(QueueProgress {
+                phase: QueuePhase::Paused,
+                done,
+                total: initial_total,
+                tagged,
+                failed,
+                skipped,
+                restarts,
+                items_per_sec: rate(done, started_at),
+                current_file: "Paused".to_string(),
+                ready_models: current_ready.clone(),
+                log_line: Some("Batch paused".to_string()),
+                updated_media_id: None,
+            });
+        }) {
+            supervisor.stop();
+            on_progress(QueueProgress {
+                phase: QueuePhase::Cancelled,
+                done,
+                total: initial_total,
+                tagged,
+                failed,
+                skipped,
+                restarts,
+                items_per_sec: rate(done, started_at),
+                current_file: String::new(),
+                ready_models: current_ready,
+                log_line: Some("Tagging cancelled".to_string()),
+                updated_media_id: None,
+            });
+            return Ok(BatchRunSummary {
+                tagged,
+                failed,
+                skipped,
+                restarts,
+                cancelled: true,
+            });
+        }
+
+        let Some(item) = pop_next_item(handle) else {
+            break;
+        };
+        initial_total = done + 1 + queue_len(handle);
+        let req_id = item.media_id.to_string();
+
+        let mut retried = false;
+        loop {
+            match supervisor.tag_item(&req_id, &item.path, &handle.inner.cancel) {
+                Ok(output) => {
+                    persist_tag_output(&db, &item, &output, cfg.settings.tagger.write_sidecar)?;
+                    tagged += 1;
+                    done += 1;
+                    on_progress(QueueProgress {
+                        phase: QueuePhase::Tagging,
+                        done,
+                        total: initial_total,
+                        tagged,
+                        failed,
+                        skipped,
+                        restarts,
+                        items_per_sec: rate(done, started_at),
+                        current_file: item.display_name.clone(),
+                        ready_models: current_ready.clone(),
+                        log_line: None,
+                        updated_media_id: Some(item.media_id),
+                    });
+                    break;
+                }
+                Err(WorkerCallError::Cancelled) => {
+                    supervisor.stop();
+                    return Ok(BatchRunSummary {
+                        tagged,
+                        failed,
+                        skipped,
+                        restarts,
+                        cancelled: true,
+                    });
+                }
+                Err(WorkerCallError::Failed {
+                    message,
+                    retryable: false,
+                }) => {
+                    let _ = db.set_tag_error(item.media_id, Some(&message));
+                    failed += 1;
+                    done += 1;
+                    on_progress(QueueProgress {
+                        phase: QueuePhase::Tagging,
+                        done,
+                        total: initial_total,
+                        tagged,
+                        failed,
+                        skipped,
+                        restarts,
+                        items_per_sec: rate(done, started_at),
+                        current_file: item.display_name.clone(),
+                        ready_models: current_ready.clone(),
+                        log_line: Some(format!("Failed {}: {message}", item.display_name)),
+                        updated_media_id: Some(item.media_id),
+                    });
+                    break;
+                }
+                Err(err) => {
+                    restarts += 1;
+                    let msg = err.to_string();
+                    if restarts > MAX_RESTARTS_PER_JOB {
+                        let _ = db.set_tag_error(item.media_id, Some(&msg));
+                        return Err(TaggerError::InvalidModel(format!(
+                            "worker crashed repeatedly ({restarts} restarts): {msg}"
+                        )));
+                    }
+                    on_progress(QueueProgress {
+                        phase: QueuePhase::Loading,
+                        done,
+                        total: initial_total,
+                        tagged,
+                        failed,
+                        skipped,
+                        restarts,
+                        items_per_sec: rate(done, started_at),
+                        current_file: item.display_name.clone(),
+                        ready_models: current_ready.clone(),
+                        log_line: Some(format!(
+                            "Worker restart {restarts}/{MAX_RESTARTS_PER_JOB}: {msg}"
+                        )),
+                        updated_media_id: None,
+                    });
+                    match supervisor.start(&handle.inner.cancel) {
+                        Ok(models) => current_ready = models,
+                        Err(WorkerCallError::Cancelled) => {
+                            return Ok(BatchRunSummary {
+                                tagged,
+                                failed,
+                                skipped,
+                                restarts,
+                                cancelled: true,
+                            });
+                        }
+                        Err(start_err) => {
+                            return Err(TaggerError::InvalidModel(start_err.to_string()));
+                        }
+                    }
+                    if retried {
+                        let _ = db.set_tag_error(item.media_id, Some(&msg));
+                        failed += 1;
+                        done += 1;
+                        on_progress(QueueProgress {
+                            phase: QueuePhase::Tagging,
+                            done,
+                            total: initial_total,
+                            tagged,
+                            failed,
+                            skipped,
+                            restarts,
+                            items_per_sec: rate(done, started_at),
+                            current_file: item.display_name.clone(),
+                            ready_models: current_ready.clone(),
+                            log_line: Some(format!(
+                                "Failed {} after worker restart: {msg}",
+                                item.display_name
+                            )),
+                            updated_media_id: Some(item.media_id),
+                        });
+                        break;
+                    }
+                    retried = true;
+                }
+            }
+        }
+    }
+
+    supervisor.stop();
+    on_progress(QueueProgress {
+        phase: QueuePhase::Done,
+        done,
+        total: initial_total,
+        tagged,
+        failed,
+        skipped,
+        restarts,
+        items_per_sec: rate(done, started_at),
+        current_file: String::new(),
+        ready_models: current_ready,
+        log_line: Some(format!("Finished: {tagged} tagged, {failed} failed")),
+        updated_media_id: None,
+    });
+    Ok(BatchRunSummary {
+        tagged,
+        failed,
+        skipped,
+        restarts,
+        cancelled: false,
+    })
+}
+
+/// Compute CLIP ViT-B/32 embeddings across `items` and store them in `seiri-db`'s `embeddings` table (`M6-T04`/`M6-T05`).
+///
+/// # Errors
+///
+/// Returns [`TaggerError`] if the CLIP model is not installed or the worker fails startup.
+pub fn run_clip_embedding_batch(
+    cfg: &BatchTagConfig,
+    clip_model_id: &str,
+    items: Vec<TagWorkItem>,
+    handle: &TagQueueHandle,
+    on_progress: &mut dyn FnMut(QueueProgress),
+) -> Result<BatchRunSummary, TaggerError> {
+    let catalog = merged_catalog(&cfg.settings.tagger.custom_models);
+    let entry = catalog
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(clip_model_id))
+        .ok_or_else(|| {
+            TaggerError::InvalidModel(format!("unknown CLIP model '{clip_model_id}'"))
+        })?;
+    let models_dir = models_directory(&cfg.data_dir);
+    let hello = WorkerRequest::Hello {
+        models_dir,
+        log_dir: Some(cfg.data_dir.join("logs")),
+        provider: seiri_core::ExecutionProvider::Cpu,
+        max_tags: 1,
+        video_keyframes: 1,
+        models: vec![HelloModelSpec {
+            id: entry.id.clone(),
+            preprocess: entry.preprocess,
+            thresholds: TagThresholdConfig::default(),
+        }],
+    };
+
+    seed_pending_queue(handle, items);
+    let mut total = queue_len(handle);
+    on_progress(QueueProgress {
+        phase: QueuePhase::Loading,
+        done: 0,
+        total,
+        tagged: 0,
+        failed: 0,
+        skipped: 0,
+        restarts: 0,
+        items_per_sec: 0.0,
+        current_file: "Loading CLIP ViT-B/32…".to_string(),
+        ready_models: Vec::new(),
+        log_line: Some(format!("Loading {}…", entry.display_name)),
+        updated_media_id: None,
+    });
+
+    let mut supervisor = WorkerSupervisor::new(cfg.worker_exe.clone(), hello)
+        .with_timeouts(cfg.ready_timeout, cfg.item_timeout);
+    let ready_models = supervisor
+        .start(&handle.inner.cancel)
+        .map_err(|e| TaggerError::InvalidModel(e.to_string()))?;
+
+    let db = LibraryDb::open(&cfg.db_path)?;
+    let started_at = Instant::now();
+    let mut done = 0usize;
+    let mut tagged = 0usize;
+    let mut failed = 0usize;
+    let mut restarts = 0usize;
+
+    while let Some(item) = pop_next_item(handle) {
+        if !handle.wait_while_paused(&mut || {}) {
+            supervisor.stop();
+            return Ok(BatchRunSummary {
+                tagged,
+                failed,
+                skipped: 0,
+                restarts,
+                cancelled: true,
+            });
+        }
+        total = done + 1 + queue_len(handle);
+        let req_id = item.media_id.to_string();
+        match supervisor.embed_item(&req_id, &item.path, &entry.id, &handle.inner.cancel) {
+            Ok(vec) => {
+                db.upsert_embedding(item.media_id, &entry.id, &vec)?;
+                tagged += 1;
+                done += 1;
+                on_progress(QueueProgress {
+                    phase: QueuePhase::Embedding,
+                    done,
+                    total,
+                    tagged,
+                    failed,
+                    skipped: 0,
+                    restarts,
+                    items_per_sec: rate(done, started_at),
+                    current_file: item.display_name.clone(),
+                    ready_models: ready_models.clone(),
+                    log_line: None,
+                    updated_media_id: Some(item.media_id),
+                });
+            }
+            Err(WorkerCallError::Cancelled) => {
+                supervisor.stop();
+                return Ok(BatchRunSummary {
+                    tagged,
+                    failed,
+                    skipped: 0,
+                    restarts,
+                    cancelled: true,
+                });
+            }
+            Err(err) => {
+                if restarts < MAX_RESTARTS_PER_JOB {
+                    restarts += 1;
+                    let _ = supervisor.start(&handle.inner.cancel);
+                }
+                failed += 1;
+                done += 1;
+                on_progress(QueueProgress {
+                    phase: QueuePhase::Embedding,
+                    done,
+                    total,
+                    tagged,
+                    failed,
+                    skipped: 0,
+                    restarts,
+                    items_per_sec: rate(done, started_at),
+                    current_file: item.display_name.clone(),
+                    ready_models: ready_models.clone(),
+                    log_line: Some(format!("Embed failed {}: {err}", item.display_name)),
+                    updated_media_id: None,
+                });
+            }
+        }
+    }
+
+    supervisor.stop();
+    on_progress(QueueProgress {
+        phase: QueuePhase::Done,
+        done,
+        total,
+        tagged,
+        failed,
+        skipped: 0,
+        restarts,
+        items_per_sec: rate(done, started_at),
+        current_file: String::new(),
+        ready_models,
+        log_line: Some(format!(
+            "Embeddings finished: {tagged} saved, {failed} failed"
+        )),
+        updated_media_id: None,
+    });
+    Ok(BatchRunSummary {
+        tagged,
+        failed,
+        skipped: 0,
+        restarts,
+        cancelled: false,
+    })
+}
+
+/// Apply scored tags (`source = 'model'`) while preserving all `source = 'manual'` and `sidecar` tags.
+pub(crate) fn persist_tag_output(
+    db: &LibraryDb,
+    item: &TagWorkItem,
+    output: &WorkerTagOutput,
+    export_sidecar: bool,
+) -> Result<(), TaggerError> {
+    let scored: Vec<ScoredTag> = output.tags.iter().map(ScoredTag::from).collect();
+    // Passing `model_id = None` clears old `source = 'model'` rows cleanly for Union-Max
+    // replacement without ever deleting `source = 'manual'` or `source = 'sidecar'`.
+    db.replace_tags(item.media_id, TagSource::Model, None, &scored)?;
+    if let Some(ref rating) = output.rating {
+        db.set_rating(item.media_id, Some(&rating.name))?;
+    }
+    db.set_tag_error(item.media_id, None)?;
+
+    if export_sidecar {
+        let links = db.tags_for(item.media_id)?;
+        let sidecar_tags: Vec<SidecarTag> = links
+            .into_iter()
+            .map(|l| SidecarTag {
+                name: l.name,
+                category: l.category,
+            })
+            .collect();
+        let sidecar = sidecar_path_for(&item.path);
+        let _ = write_sidecar(&sidecar, &sidecar_tags);
+    }
+    Ok(())
+}
+
+/// Pure helper retained for callers merging pre-computed thresholded score slices across models.
+#[must_use]
+pub fn merge_thresholded_models(
+    per_model: &[crate::labels::TagResult],
+    max_tags: usize,
+) -> crate::labels::TagResult {
+    crate::labels::union_max_tag_results(per_model, max_tags)
+}
+
+/// Pure helper converting raw score vector with per-category thresholds.
+#[must_use]
+pub fn filter_model_scores(
+    model_id: &str,
+    scores: &[f32],
+    vocab: &[crate::labels::ModelTag],
+    thresholds: TagThresholdConfig,
+) -> crate::labels::TagResult {
+    scores_to_tag_result(model_id, scores, vocab, thresholds)
+}
+
+fn seed_pending_queue(handle: &TagQueueHandle, mut items: Vec<TagWorkItem>) {
+    // High-priority items go before Normal items while keeping relative order.
+    items.sort_by_key(|i| std::cmp::Reverse(i.priority));
+    if let Ok(mut q) = handle.inner.pending.lock() {
+        q.clear();
+        q.extend(items);
+    }
+}
+
+fn queue_len(handle: &TagQueueHandle) -> usize {
+    handle.inner.pending.lock().map(|q| q.len()).unwrap_or(0)
+}
+
+fn pop_next_item(handle: &TagQueueHandle) -> Option<TagWorkItem> {
+    handle
+        .inner
+        .pending
+        .lock()
+        .ok()
+        .and_then(|mut q| q.pop_front())
+}
+
+fn rate(done: usize, started_at: Instant) -> f32 {
+    let secs = started_at.elapsed().as_secs_f32();
+    if secs < 0.05 { 0.0 } else { done as f32 / secs }
+}

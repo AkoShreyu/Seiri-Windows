@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 seiri-core = { path = "../seiri-core" }
 seiri-db = { path = "../seiri-db" }
+seiri-media = { path = "../seiri-media" }
 hex = "0.4"
 serde = { workspace = true }
 serde_json = "1"

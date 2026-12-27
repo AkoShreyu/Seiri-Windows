@@ -6,6 +6,8 @@
 //! - [`dml_sanitizer`]: Strips `allowzero` from `Reshape` nodes for DirectML compatibility (`RSK-004`).
 //! - [`preprocess`]: Model-specific `WdV3`, `PixaiV09`, `PixaiV10`, and `Clip224` tensor preprocessors.
 //! - [`protocol`]: Newline-delimited JSON IPC messages for `seiri-tagger-worker`.
+//! - [`supervisor`]: Worker child-process IPC client with crash restart & timeout handling.
+//! - [`queue`]: Pause/resume/cancel/priority batch queue manager and Union-Max persistence.
 
 pub mod catalog;
 pub mod danbooru;
@@ -14,6 +16,8 @@ pub mod download;
 pub mod labels;
 pub mod preprocess;
 pub mod protocol;
+pub mod queue;
+pub mod supervisor;
 
 use std::path::{Path, PathBuf};
 
