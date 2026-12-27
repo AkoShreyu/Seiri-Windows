@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0-beta.5] - 2026-12-27
+
 ### Added
 - **Animated media filter (`seiri-core`, `seiri-db`, `seiri-app`):** Added `QueryExpr::Animated` (`type:animated` / `is:animated`) matching animated GIF and WebP images.
 - **Display path helper (`seiri-core`):** Added `strip_verbatim_str`, `strip_verbatim_path`, and `display_path` to remove Windows `\\?\` prefixes (normalizing `\\?\UNC\` to `\\`) across UI labels, tooltips, and shell invocations.
