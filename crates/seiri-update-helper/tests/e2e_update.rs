@@ -291,3 +291,71 @@ fn helper_rejects_missing_or_unwritable_install_dir_cleanly() {
     assert!(log.contains(seiri_update_helper::RELEASES_PAGE_URL));
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn full_bundle_swap_replaces_all_release_files_and_rolls_back_on_error() {
+    let root = temp_dir("full-bundle");
+    let install = root.join("install");
+    let staging = root.join("staging");
+    fs::create_dir_all(&install).unwrap();
+    fs::create_dir_all(&staging).unwrap();
+
+    let bundle_files = [
+        ("seiri.exe", b"v1-seiri".as_slice(), b"v2-seiri".as_slice()),
+        (
+            "seiri-update-helper.exe",
+            b"v1-helper".as_slice(),
+            b"v2-helper".as_slice(),
+        ),
+        (
+            "seiri-tagger-worker.exe",
+            b"v1-worker".as_slice(),
+            b"v2-worker".as_slice(),
+        ),
+        ("DirectML.dll", b"v1-dml".as_slice(), b"v2-dml".as_slice()),
+        (
+            "THIRD-PARTY-NOTICES.md",
+            b"v1-notices".as_slice(),
+            b"v2-notices".as_slice(),
+        ),
+        ("LICENSE", b"v1-lic".as_slice(), b"v2-lic".as_slice()),
+        (
+            "README.md",
+            b"v1-readme".as_slice(),
+            b"v2-readme".as_slice(),
+        ),
+    ];
+
+    for (name, old_bytes, new_bytes) in bundle_files {
+        fs::write(install.join(name), old_bytes).unwrap();
+        fs::write(staging.join(name), new_bytes).unwrap();
+    }
+
+    let swapped = seiri_update_helper::swap_staged_files(&install, &staging).unwrap();
+    assert_eq!(swapped.len(), bundle_files.len());
+    for (name, _, new_bytes) in bundle_files {
+        assert_eq!(fs::read(install.join(name)).unwrap(), new_bytes);
+        assert!(!install.join(format!("{name}.old")).exists());
+    }
+
+    // Now simulate a failed swap where `zzz_parent` is an existing file on disk while staging
+    // expects `zzz_parent/child.txt` directory, forcing rollback of every earlier swapped file.
+    fs::write(install.join("zzz_parent"), b"file-not-dir").unwrap();
+    fs::create_dir_all(staging.join("zzz_parent")).unwrap();
+    fs::write(staging.join("zzz_parent").join("child.txt"), b"fail").unwrap();
+    for (name, old_bytes, _) in bundle_files {
+        fs::write(staging.join(name), old_bytes).unwrap();
+    }
+    let err = seiri_update_helper::swap_staged_files(&install, &staging).unwrap_err();
+    assert!(err.contains("rolled back"), "unexpected error: {err}");
+    for (name, _, new_bytes) in bundle_files {
+        assert_eq!(
+            fs::read(install.join(name)).unwrap(),
+            new_bytes,
+            "{name} was not rolled back cleanly"
+        );
+        assert!(!install.join(format!("{name}.old")).exists());
+    }
+
+    let _ = fs::remove_dir_all(root);
+}
