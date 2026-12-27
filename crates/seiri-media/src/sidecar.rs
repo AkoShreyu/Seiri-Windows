@@ -190,6 +190,11 @@ mod tests {
             ]
         );
         assert_eq!(sidecar_rel_for("album/photo.jpg"), "album/photo.txt");
+        assert_eq!(sidecar_rel_for("clips/clip.mp4"), "clips/clip.txt");
+        assert_eq!(
+            sidecar_path_for(Path::new("clips/clip.mp4")),
+            PathBuf::from("clips/clip.txt")
+        );
         let dir = std::env::temp_dir().join(format!(
             "seiri-side-{}",
             std::time::SystemTime::now()

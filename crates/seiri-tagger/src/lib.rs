@@ -15,6 +15,7 @@ pub mod danbooru;
 pub mod dml_sanitizer;
 pub mod download;
 pub mod labels;
+pub mod nudenet;
 pub mod preprocess;
 pub mod protocol;
 pub mod queue;

@@ -135,7 +135,9 @@ pub fn download_model_with_url_builder(
     url_for: &dyn Fn(&str, &str) -> String,
     on_progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<(), TaggerError> {
-    if entry.files.is_empty() || entry.repo.trim().is_empty() {
+    if entry.files.is_empty()
+        || (entry.repo.trim().is_empty() && entry.files.iter().any(|f| f.url.is_none()))
+    {
         return Err(TaggerError::InvalidModel(format!(
             "model '{}' has no repository or file manifest",
             entry.id
@@ -162,7 +164,10 @@ pub fn download_model_with_url_builder(
             "{}.partial",
             dest.extension().and_then(|e| e.to_str()).unwrap_or("bin")
         ));
-        let url = url_for(&entry.repo, &file.name);
+        let url = file
+            .url
+            .clone()
+            .unwrap_or_else(|| url_for(&entry.repo, &file.name));
         let mut resume = true;
 
         for attempt in 0..2 {
@@ -350,10 +355,12 @@ mod tests {
                 ModelFile {
                     name: "model.onnx".to_string(),
                     sha256: Some(sha256_bytes(&full_onnx)),
+                    url: None,
                 },
                 ModelFile {
                     name: "selected_tags.csv".to_string(),
                     sha256: None,
+                    url: None,
                 },
             ],
             balanced_general: 0.35,
@@ -452,6 +459,7 @@ mod tests {
             files: vec![ModelFile {
                 name: "model.onnx".to_string(),
                 sha256: Some("0".repeat(64)),
+                url: None,
             }],
             balanced_general: 0.35,
             balanced_character: 0.85,

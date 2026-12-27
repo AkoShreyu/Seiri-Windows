@@ -18,6 +18,9 @@ pub enum PreprocessKind {
     WdV3,
     PixaiV09,
     PixaiV10,
+    JoyTag448,
+    NudeNet320,
+    NudeNet640,
     Clip224,
 }
 
@@ -28,6 +31,9 @@ impl PreprocessKind {
             Self::WdV3 => "WdV3",
             Self::PixaiV09 => "PixaiV09",
             Self::PixaiV10 => "PixaiV10",
+            Self::JoyTag448 => "JoyTag448",
+            Self::NudeNet320 => "NudeNet320",
+            Self::NudeNet640 => "NudeNet640",
             Self::Clip224 => "Clip224",
         }
     }
@@ -38,6 +44,9 @@ impl PreprocessKind {
             "wdv3" | "wd-v3" | "wd_v3" => Some(Self::WdV3),
             "pixaiv09" | "pixai-v0.9" | "pixai_v09" => Some(Self::PixaiV09),
             "pixaiv10" | "pixai-v1.0" | "pixai_v10" => Some(Self::PixaiV10),
+            "joytag448" | "joytag_448" | "joytag-448" | "joytag" => Some(Self::JoyTag448),
+            "nudenet320" | "nudenet_320" | "nudenet-320" | "nudenet_320n" => Some(Self::NudeNet320),
+            "nudenet640" | "nudenet_640" | "nudenet-640" | "nudenet_640m" => Some(Self::NudeNet640),
             "clip224" | "clip" => Some(Self::Clip224),
             _ => None,
         }
@@ -46,6 +55,17 @@ impl PreprocessKind {
     #[must_use]
     pub fn is_tagger(self) -> bool {
         self != Self::Clip224
+    }
+
+    /// Whether this model requires an external label file (`selected_tags.csv`, `config.json`, or `top_tags.txt`).
+    #[must_use]
+    pub fn requires_label_file(self) -> bool {
+        !matches!(self, Self::Clip224 | Self::NudeNet320 | Self::NudeNet640)
+    }
+
+    #[must_use]
+    pub fn is_nudenet(self) -> bool {
+        matches!(self, Self::NudeNet320 | Self::NudeNet640)
     }
 }
 
@@ -62,6 +82,8 @@ pub struct ModelFile {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -114,7 +136,7 @@ impl ModelCatalogEntry {
             .iter()
             .find(|f| {
                 let low = f.name.to_ascii_lowercase();
-                low.ends_with(".csv") || low.ends_with(".json")
+                low.ends_with(".csv") || low.ends_with(".json") || low.ends_with(".txt")
             })
             .map(|f| f.name.clone());
         CustomModelSetting {
@@ -137,17 +159,20 @@ impl ModelCatalogEntry {
                 .clone()
                 .unwrap_or_else(|| "model.onnx".to_string()),
             sha256: None,
+            url: None,
         });
         let preprocess = PreprocessKind::parse(&custom.preprocess).unwrap_or_default();
         if let Some(labels) = custom.labels_rel.as_ref() {
             files.push(ModelFile {
                 name: labels.clone(),
                 sha256: None,
+                url: None,
             });
-        } else if preprocess.is_tagger() {
+        } else if preprocess.requires_label_file() {
             files.push(ModelFile {
                 name: "selected_tags.csv".to_string(),
                 sha256: None,
+                url: None,
             });
         }
         Self {
@@ -193,10 +218,12 @@ pub fn built_in_catalog() -> Vec<ModelCatalogEntry> {
                         "9e768793060c7939b277ccb382783e8670e8a042d29d77aa736be0c8cc898bfc"
                             .to_string(),
                     ),
+                    url: None,
                 },
                 ModelFile {
                     name: "selected_tags.csv".to_string(),
                     sha256: None,
+                    url: None,
                 },
             ],
             balanced_general: 0.35,
@@ -222,10 +249,12 @@ pub fn built_in_catalog() -> Vec<ModelCatalogEntry> {
                         "e6774bff34d43bd49f75a47db4ef217dce701c9847b546523eb85ff6dbba1db1"
                             .to_string(),
                     ),
+                    url: None,
                 },
                 ModelFile {
                     name: "selected_tags.csv".to_string(),
                     sha256: None,
+                    url: None,
                 },
             ],
             balanced_general: 0.35,
@@ -251,10 +280,12 @@ pub fn built_in_catalog() -> Vec<ModelCatalogEntry> {
                         "a8d479098b5e23f253543c93df42391736abbb77c21c2efd3a513b9cda7b3657"
                             .to_string(),
                     ),
+                    url: None,
                 },
                 ModelFile {
                     name: "selected_tags.csv".to_string(),
                     sha256: None,
+                    url: None,
                 },
             ],
             balanced_general: 0.30,
@@ -281,10 +312,12 @@ pub fn built_in_catalog() -> Vec<ModelCatalogEntry> {
                         "b92931bb37dc464697be6e79c963d4cb456dc260936e936a040b0a79845df31c"
                             .to_string(),
                     ),
+                    url: None,
                 },
                 ModelFile {
                     name: "config.json".to_string(),
                     sha256: None,
+                    url: None,
                 },
             ],
             balanced_general: 0.17,
@@ -293,6 +326,84 @@ pub fn built_in_catalog() -> Vec<ModelCatalogEntry> {
             precise_character: 0.37,
             recall_general: 0.12,
             recall_character: 0.20,
+        },
+        ModelCatalogEntry {
+            id: "joytag".to_string(),
+            display_name: "JoyTag".to_string(),
+            repo: "fancyfeast/joytag".to_string(),
+            license: "Apache-2.0".to_string(),
+            description: "Real photos, video clips & NSFW Danbooru tagger (~366 MB).".to_string(),
+            preprocess: PreprocessKind::JoyTag448,
+            size_bytes: 366_116_154,
+            files: vec![
+                ModelFile {
+                    name: "model.onnx".to_string(),
+                    sha256: Some(
+                        "f85b7130e6e549b5b0822537007b7482e8c4c8e754c8d9a5bee08e27050e1097"
+                            .to_string(),
+                    ),
+                    url: None,
+                },
+                ModelFile {
+                    name: "top_tags.txt".to_string(),
+                    sha256: None,
+                    url: None,
+                },
+            ],
+            balanced_general: 0.40,
+            balanced_character: 0.85,
+            precise_general: 0.55,
+            precise_character: 0.85,
+            recall_general: 0.25,
+            recall_character: 0.70,
+        },
+        ModelCatalogEntry {
+            id: "nudenet-v3-320n".to_string(),
+            display_name: "NudeNet v3 (320n)".to_string(),
+            repo: "zhangsongbo365/nudenet_onnx".to_string(),
+            license: "AGPL-3.0 (weights on demand)".to_string(),
+            description:
+                "Reliable fast explicit/NSFW rating detector for real photos & videos (~12 MB)."
+                    .to_string(),
+            preprocess: PreprocessKind::NudeNet320,
+            size_bytes: 12_150_158,
+            files: vec![ModelFile {
+                name: "320n.onnx".to_string(),
+                sha256: Some(
+                    "776773dd37d99aa2ffe63bec9f92a835d82f3e40d627ffb47d9c3455aec600aa".to_string(),
+                ),
+                url: None,
+            }],
+            balanced_general: 0.25,
+            balanced_character: 0.85,
+            precise_general: 0.40,
+            precise_character: 0.85,
+            recall_general: 0.20,
+            recall_character: 0.70,
+        },
+        ModelCatalogEntry {
+            id: "nudenet-v3-640m".to_string(),
+            display_name: "NudeNet v3 (640m)".to_string(),
+            repo: "zhangsongbo365/nudenet_onnx".to_string(),
+            license: "AGPL-3.0 (weights on demand)".to_string(),
+            description:
+                "Higher-accuracy explicit/NSFW rating detector for real photos & videos (~104 MB)."
+                    .to_string(),
+            preprocess: PreprocessKind::NudeNet640,
+            size_bytes: 103_538_690,
+            files: vec![ModelFile {
+                name: "640m.onnx".to_string(),
+                sha256: Some(
+                    "5fd488c39acfb268efb4a92bce4fbc95967c059bd7ee1c01026fcaf81aec5c9e".to_string(),
+                ),
+                url: None,
+            }],
+            balanced_general: 0.25,
+            balanced_character: 0.85,
+            precise_general: 0.40,
+            precise_character: 0.85,
+            recall_general: 0.20,
+            recall_character: 0.70,
         },
         ModelCatalogEntry {
             id: "clip-vit-b32-openai".to_string(),
@@ -307,6 +418,7 @@ pub fn built_in_catalog() -> Vec<ModelCatalogEntry> {
             files: vec![ModelFile {
                 name: "onnx/vision_model_quantized.onnx".to_string(),
                 sha256: None,
+                url: None,
             }],
             balanced_general: 0.0,
             balanced_character: 0.0,
@@ -376,14 +488,14 @@ pub fn resolve_model_labels_path(models_dir: &Path, entry: &ModelCatalogEntry) -
     let dir = model_directory(models_dir, &entry.id);
     for file in &entry.files {
         let low = file.name.to_ascii_lowercase();
-        if low.ends_with(".csv") || low.ends_with(".json") {
+        if low.ends_with(".csv") || low.ends_with(".json") || low.ends_with(".txt") {
             let p = dir.join(&file.name);
             if p.is_file() {
                 return Some(p);
             }
         }
     }
-    for candidate in ["selected_tags.csv", "config.json"] {
+    for candidate in ["selected_tags.csv", "config.json", "top_tags.txt"] {
         let p = dir.join(candidate);
         if p.is_file() {
             return Some(p);
@@ -509,18 +621,20 @@ pub fn install_local_custom_model(
                 "tag file contains zero tag entries".to_string(),
             ));
         }
-        let is_json = lp
+        let ext = lp
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-        Some(if is_json {
-            "config.json".to_string()
-        } else {
-            "selected_tags.csv".to_string()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        Some(match ext.as_str() {
+            "json" => "config.json".to_string(),
+            "txt" => "top_tags.txt".to_string(),
+            _ => "selected_tags.csv".to_string(),
         })
-    } else if preprocess.is_tagger() {
+    } else if preprocess.requires_label_file() {
         return Err(TaggerError::InvalidModel(
-            "tagger models require a selected_tags.csv or config.json label file".to_string(),
+            "tagger models require a selected_tags.csv, config.json, or top_tags.txt label file"
+                .to_string(),
         ));
     } else {
         None
@@ -537,11 +651,13 @@ pub fn install_local_custom_model(
     let mut files = vec![ModelFile {
         name: "model.onnx".to_string(),
         sha256: None,
+        url: None,
     }];
     if let Some(rel) = labels_rel {
         files.push(ModelFile {
             name: rel,
             sha256: None,
+            url: None,
         });
     }
     let title = if display_name.trim().is_empty() {
@@ -588,15 +704,20 @@ pub fn build_custom_hf_entry(
     let mut files = vec![ModelFile {
         name: "model.onnx".to_string(),
         sha256: None,
+        url: None,
     }];
-    if preprocess.is_tagger() {
+    if preprocess.requires_label_file() {
+        let label_name = if use_config_json {
+            "config.json"
+        } else if preprocess == PreprocessKind::JoyTag448 {
+            "top_tags.txt"
+        } else {
+            "selected_tags.csv"
+        };
         files.push(ModelFile {
-            name: if use_config_json {
-                "config.json".to_string()
-            } else {
-                "selected_tags.csv".to_string()
-            },
+            name: label_name.to_string(),
             sha256: None,
+            url: None,
         });
     }
     let title = display_name
@@ -640,17 +761,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_catalog_has_all_five_legacy_models_and_sha256() {
+    fn builtin_catalog_has_all_models_and_sha256() {
         let cat = built_in_catalog();
-        assert_eq!(cat.len(), 5);
+        assert_eq!(cat.len(), 8);
         assert_eq!(cat[0].id, "wd-eva02-large-tagger-v3");
         assert_eq!(cat[1].id, "wd-swinv2-tagger-v3");
         assert_eq!(cat[2].id, "pixai-tagger-v0.9");
         assert_eq!(cat[3].id, "pixai-tagger-v1.0");
-        assert_eq!(cat[4].id, "clip-vit-b32-openai");
-        assert!(!cat[4].is_tagger());
-        assert!(cat[0..4].iter().all(|m| m.is_tagger()));
-        assert!(cat[0..4].iter().all(|m| m.files[0].sha256.is_some()));
+        assert_eq!(cat[4].id, "joytag");
+        assert_eq!(cat[5].id, "nudenet-v3-320n");
+        assert_eq!(cat[6].id, "nudenet-v3-640m");
+        assert_eq!(cat[7].id, "clip-vit-b32-openai");
+        assert!(!cat[7].is_tagger());
+        assert!(cat[0..7].iter().all(|m| m.is_tagger()));
+        assert!(cat[0..7].iter().all(|m| m.files[0].sha256.is_some()));
     }
 
     #[test]

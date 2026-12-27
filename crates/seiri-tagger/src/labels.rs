@@ -118,15 +118,52 @@ pub fn load_model_tags(path: &Path) -> Result<Vec<ModelTag>, TaggerError> {
 
 pub(crate) fn parse_labels_file(path: &Path) -> Result<Vec<ModelTag>, TaggerError> {
     let text = fs::read_to_string(path)?;
-    let is_json = path
+    let ext = path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-    if is_json {
-        parse_config_json_tags(&text)
-    } else {
-        parse_selected_tags_csv(&text)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "json" => parse_config_json_tags(&text),
+        "txt" => parse_top_tags_txt(&text),
+        _ => parse_selected_tags_csv(&text),
     }
+}
+
+/// Parse JoyTag `top_tags.txt` (one Danbooru tag name per line).
+///
+/// # Errors
+///
+/// Returns [`TaggerError::InvalidLabels`] when the file contains zero tags.
+pub fn parse_top_tags_txt(text: &str) -> Result<Vec<ModelTag>, TaggerError> {
+    let normalized = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut out = Vec::new();
+    for line in normalized.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idx = out.len();
+        let lower = trimmed.to_ascii_lowercase();
+        let (category, name) = if lower.starts_with("rating:") {
+            (TagCategory::Rating, normalize_rating_name(trimmed))
+        } else {
+            (TagCategory::General, normalize_tag_name(trimmed))
+        };
+        out.push(ModelTag {
+            index: idx,
+            tag_id: idx as i64,
+            name,
+            category,
+            count: 0,
+        });
+    }
+    if out.is_empty() {
+        return Err(TaggerError::InvalidLabels(
+            "top_tags.txt contains no tags".to_string(),
+        ));
+    }
+    Ok(out)
 }
 
 /// Parse WD v3 / PixAI v0.9 `selected_tags.csv` (matching Legacy `TagCsvParser.cs`).
@@ -334,7 +371,34 @@ pub fn scores_to_tag_result(
     )
 }
 
-/// Combine multiple model outputs (or multi-frame video samples) using **Union-Max** (`M6-T03`).
+/// Ordered Danbooru rating severity (`explicit` > `questionable` > `sensitive` > `general`).
+#[must_use]
+pub fn rating_severity(name: &str) -> u8 {
+    match normalize_rating_name(name).as_str() {
+        "explicit" => 3,
+        "questionable" => 2,
+        "sensitive" => 1,
+        _ => 0,
+    }
+}
+
+/// Pick the more explicit rating (`explicit > questionable > sensitive > general`), breaking
+/// ties by higher confidence score.
+fn is_rating_more_explicit(candidate: &RatingScore, current: &RatingScore) -> bool {
+    let cand_sev = rating_severity(&candidate.name);
+    let cur_sev = rating_severity(&current.name);
+    cand_sev > cur_sev || (cand_sev == cur_sev && candidate.score > current.score)
+}
+
+/// Apply sigmoid `1 / (1 + e^-x)` in place for raw-logit models such as JoyTag.
+pub fn apply_sigmoid_in_place(scores: &mut [f32]) {
+    for v in scores {
+        *v = 1.0 / (1.0 + (-*v).exp());
+    }
+}
+
+/// Combine multiple model outputs for a single frame using **Union-Max** (`M6-T03`).
+/// When models disagree on rating, the most explicit rating wins (`explicit > questionable > sensitive > general`).
 #[must_use]
 pub fn union_max_tag_results(results: &[TagResult], max_tags: usize) -> TagResult {
     if results.is_empty() {
@@ -357,7 +421,9 @@ pub fn union_max_tag_results(results: &[TagResult], max_tags: usize) -> TagResul
             model_ids.push(res.model_id.clone());
         }
         if let Some(ref r) = res.rating
-            && best_rating.as_ref().is_none_or(|cur| r.score > cur.score)
+            && best_rating
+                .as_ref()
+                .is_none_or(|cur| is_rating_more_explicit(r, cur))
         {
             best_rating = Some(r.clone());
         }
@@ -384,6 +450,66 @@ pub fn union_max_tag_results(results: &[TagResult], max_tags: usize) -> TagResul
             model_id: model_ids.join("+"),
             rating: best_rating,
             tags: by_name.into_values().collect(),
+        },
+        max_tags,
+    )
+}
+
+/// Merge per-frame video tagging results (`Phase D`):
+/// - Keeps tags seen in at least `min_frames` (`>= 2` when `frames >= 4`, `>= 1` otherwise) using their peak confidence.
+/// - Escalates rating to the **most explicit** rating seen on any frame (`explicit > questionable > sensitive > general`).
+#[must_use]
+pub fn merge_video_frame_results(frame_results: &[TagResult], max_tags: usize) -> TagResult {
+    let n = frame_results.len();
+    if n <= 1 {
+        return union_max_tag_results(frame_results, max_tags);
+    }
+    let min_frames = if n >= 4 { 2 } else { 1 };
+
+    let mut best_rating: Option<RatingScore> = None;
+    let mut by_name: HashMap<String, (usize, ModelScoredTag)> = HashMap::new();
+    let mut model_ids = Vec::new();
+
+    for frame in frame_results {
+        if !frame.model_id.is_empty() && !model_ids.contains(&frame.model_id) {
+            model_ids.push(frame.model_id.clone());
+        }
+        if let Some(ref r) = frame.rating
+            && best_rating
+                .as_ref()
+                .is_none_or(|cur| is_rating_more_explicit(r, cur))
+        {
+            best_rating = Some(r.clone());
+        }
+        for tag in &frame.tags {
+            if tag.category == TagCategory::Rating {
+                continue;
+            }
+            let key = tag.name.to_ascii_lowercase();
+            match by_name.get_mut(&key) {
+                Some((count, existing)) => {
+                    *count += 1;
+                    if tag.score > existing.score {
+                        *existing = tag.clone();
+                    }
+                }
+                None => {
+                    by_name.insert(key, (1, tag.clone()));
+                }
+            }
+        }
+    }
+
+    let tags = by_name
+        .into_values()
+        .filter_map(|(count, tag)| (count >= min_frames).then_some(tag))
+        .collect();
+
+    cap_tag_result(
+        TagResult {
+            model_id: model_ids.join("+"),
+            rating: best_rating,
+            tags,
         },
         max_tags,
     )
@@ -507,5 +633,50 @@ mod tests {
         let girl = merged.tags.iter().find(|t| t.name == "1girl").unwrap();
         assert!((girl.score - 0.93).abs() < 1e-6);
         assert_eq!(girl.model_id.as_deref(), Some("m2"));
+    }
+
+    #[test]
+    fn top_tags_txt_and_video_consensus_and_explicit_escalation() {
+        let txt = "1girl\nlong_hair\nrating:explicit\n";
+        let tags = parse_top_tags_txt(txt).unwrap();
+        assert_eq!(tags.len(), 3);
+        assert_eq!(tags[0].name, "1girl");
+        assert_eq!(tags[1].name, "long hair");
+        assert_eq!(tags[2].category, TagCategory::Rating);
+        assert_eq!(tags[2].name, "explicit");
+
+        let mk_frame = |rating: &str, score: f32, tag_names: &[&str]| TagResult {
+            model_id: "joytag+nudenet-v3-320n".to_string(),
+            rating: Some(RatingScore {
+                name: rating.to_string(),
+                score,
+                model_id: Some("nudenet-v3-320n".to_string()),
+            }),
+            tags: tag_names
+                .iter()
+                .map(|n| ModelScoredTag {
+                    name: (*n).to_string(),
+                    category: TagCategory::General,
+                    score: 0.75,
+                    model_id: Some("joytag".to_string()),
+                })
+                .collect(),
+        };
+
+        // 4 frames: tag in only 1 frame is dropped as motion-blur noise; 1 explicit frame wins rating.
+        let merged = merge_video_frame_results(
+            &[
+                mk_frame("general", 0.95, &["1girl", "blurry_noise"]),
+                mk_frame("sensitive", 0.70, &["1girl"]),
+                mk_frame("explicit", 0.62, &["solo"]),
+                mk_frame("general", 0.90, &["solo"]),
+            ],
+            128,
+        );
+        assert_eq!(merged.rating.unwrap().name, "explicit");
+        let names: Vec<&str> = merged.tags.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"1girl"));
+        assert!(names.contains(&"solo"));
+        assert!(!names.contains(&"blurry_noise"));
     }
 }

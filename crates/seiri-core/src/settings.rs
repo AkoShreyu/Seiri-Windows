@@ -430,7 +430,7 @@ impl Default for TaggerSettings {
             max_tags: 128,
             overwrite_existing: false,
             write_sidecar: false,
-            video_keyframes: 3,
+            video_keyframes: 8,
             use_danbooru_aliases: true,
         }
     }

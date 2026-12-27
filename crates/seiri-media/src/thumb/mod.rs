@@ -10,8 +10,8 @@ mod pool;
 #[cfg(windows)]
 pub use decode::fit_size;
 pub use decode::{
-    DEFAULT_EDGE_PX, DecodedFrame, RgbaThumb, decode_preview_frames, decode_thumbnail,
-    extract_video_keyframes,
+    DEFAULT_EDGE_PX, DecodedFrame, RgbaThumb, build_ffmpeg_scene_args, decode_preview_frames,
+    decode_thumbnail, extract_video_keyframes, find_ffmpeg_path, parse_ffmpeg_duration_secs,
 };
 pub use disk::{DiskStats, ThumbDisk, ThumbKey, decode_cached_thumb};
 pub use pool::{

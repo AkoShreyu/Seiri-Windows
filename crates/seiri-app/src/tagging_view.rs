@@ -76,6 +76,7 @@ pub(crate) struct TaggerUiState {
     pub cuda_installing: bool,
     pub cuda_progress: Option<CudaInstallProgress>,
     pub cuda_cancel: Option<Arc<AtomicBool>>,
+    pub ffmpeg_available: bool,
     pub danbooru_syncing: bool,
     pub danbooru_counts: (usize, usize),
     pub custom_repo_input: Entity<InputState>,
@@ -105,6 +106,8 @@ impl TaggerUiState {
             cuda_installing: false,
             cuda_progress: None,
             cuda_cancel: None,
+            ffmpeg_available: seiri_media::find_ffmpeg_path(Some(&seiri_app::data_directory()))
+                .is_some(),
             danbooru_syncing: false,
             danbooru_counts: (0, 0),
             custom_repo_input,
@@ -503,8 +506,8 @@ impl SeiriShell {
                     let Some(onnx) = pick_file(&[("ONNX Model", "*.onnx")]) else {
                         return Ok(None);
                     };
-                    let labels = if preprocess.is_tagger() {
-                        pick_file(&[("Tag Labels (CSV / JSON)", "*.csv;*.json")])
+                    let labels = if preprocess.requires_label_file() {
+                        pick_file(&[("Tag Labels (CSV / JSON / TXT)", "*.csv;*.json;*.txt")])
                     } else {
                         None
                     };

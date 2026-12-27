@@ -7,6 +7,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **Uncensored Video Tagging — Scene-Change Keyframes, JoyTag & NudeNet v3 (`seiri-core`, `seiri-media`, `seiri-tagger`, `seiri-tagger-worker`, `seiri-app`):**
+  - Raised `video_keyframes` range to `1..=16` (default `8`) in `TaggerSettings`, `seiri-tagger`, `seiri-tagger-worker`, and **Settings → Tagging & Models**.
+  - Added optional `ffmpeg` scene-change keyframe sampling (`find_ffmpeg_path` checking `%LOCALAPPDATA%\Seiri\bin\ffmpeg.exe` and `PATH`, `select='gt(scene,0.25)'` with evenly spaced frame supplementation on static/short clips), falling back seamlessly to Windows Media Foundation (`extract_video_keyframes_mf`), with a live extraction-mode indicator in **Settings → Tagging & Models**.
+  - Added multi-frame video consensus (`merge_video_frame_results`: requires `>= 2` frame appearances when `frames >= 4` to filter 1-frame motion-blur noise) and most-explicit rating escalation across frames and combined models (`Explicit > Questionable > Sensitive > General`), plus full `.txt` sidecar output (`clip.mp4` → `clip.txt`).
+  - Added **JoyTag** (`fancyfeast/joytag`, Apache-2.0, `PreprocessKind::JoyTag448`, verified SHA-256, `top_tags.txt` parser, sigmoid logit activation) to the built-in catalog for real photos, video clips, and NSFW Danbooru tagging.
+  - Added **NudeNet v3 (`320n` & `640m`)** (`zhangsongbo365/nudenet_onnx`, verified SHA-256, YOLOv8 `[1, 22, N]`/`[1, N, 22]` decoder with NMS and 18-class rating mapping) to the built-in catalog so real-life photos and videos upgrade reliably to `Explicit` / `Questionable` / `Sensitive` ratings alongside JoyTag or other taggers.
 - **CUDA GPU Acceleration for Tagging (`seiri-core`, `seiri-tagger-worker`, `seiri-tagger`, `seiri-app`, `seiri-bridge`, `release.yml`):**
   - Added `ExecutionProvider::Cuda` (maintaining backwards compatibility for `"auto"`, `"cuda"`, `"directml"`, `"direct-ml"`, and `"cpu"` in `settings.toml`).
   - Enabled `ort` `"cuda"` alongside `"directml"` in `seiri-tagger-worker` on Windows with `ArenaExtendStrategy::SameAsRequested`, a 4 GiB memory cap for 8 GB GPUs, heuristic cuDNN convolution search, and automatic **CUDA → DirectML → CPU** load-time and runtime inference fallback plus `%LOCALAPPDATA%\Seiri\cuda` DLL search path registration.

@@ -1347,7 +1347,12 @@ fn render_tagging_section(
                     }),
                 )),
         )
-        .child(keyframes_slider_row(ts.video_keyframes, p, cx))
+        .child(keyframes_slider_row(
+            ts.video_keyframes,
+            st.ffmpeg_available,
+            p,
+            cx,
+        ))
         .child(div().h(px(1.)).my(px(2.)).bg(p.divider))
         .child(
             h_flex()
@@ -1551,6 +1556,9 @@ fn render_tagging_section(
                                             PreprocessKind::WdV3,
                                             PreprocessKind::PixaiV09,
                                             PreprocessKind::PixaiV10,
+                                            PreprocessKind::JoyTag448,
+                                            PreprocessKind::NudeNet320,
+                                            PreprocessKind::NudeNet640,
                                             PreprocessKind::Clip224,
                                         ];
                                         let items = kinds
@@ -1720,114 +1728,131 @@ fn render_tagging_section(
 
 fn keyframes_slider_row(
     keyframes: u32,
+    ffmpeg_available: bool,
     p: &Palette,
     cx: &mut Context<SeiriShell>,
 ) -> impl IntoElement {
-    let clamped = keyframes.clamp(1, 8);
-    let frac = ((clamped - 1) as f32 / 7.0).clamp(0.0, 1.0);
+    let clamped = keyframes.clamp(1, 16);
+    let frac = ((clamped - 1) as f32 / 15.0).clamp(0.0, 1.0);
     let track_bounds = std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::default()));
     let track_paint = track_bounds.clone();
 
-    h_flex()
-        .justify_between()
-        .items_center()
-        .gap(px(12.))
+    v_flex()
+        .gap(px(2.))
         .py(px(2.))
         .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(p.text)
-                .child("Video keyframes"),
-        )
-        .child(
             h_flex()
-                .gap(px(8.))
+                .justify_between()
                 .items_center()
+                .gap(px(12.))
                 .child(
                     div()
-                        .id("st-kf-dec")
-                        .px(px(7.))
-                        .py(px(2.))
-                        .rounded(radius::SMALL)
-                        .bg(p.hover)
                         .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(p.text)
-                        .cursor_pointer()
-                        .child("−")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings.tagger.video_keyframes = clamped.saturating_sub(1).max(1);
-                            this.persist_settings();
-                            cx.notify();
-                        })),
+                        .child("Video keyframes"),
                 )
                 .child(
-                    div()
-                        .id("st-kf-track")
-                        .relative()
-                        .w(px(140.))
-                        .h(px(16.))
-                        .flex()
+                    h_flex()
+                        .gap(px(8.))
                         .items_center()
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                let b = track_bounds.get();
-                                if f32::from(b.size.width) > 1.0 {
-                                    let t = ((f32::from(ev.position.x - b.left()))
-                                        / f32::from(b.size.width))
-                                    .clamp(0.0, 1.0);
-                                    let next = (1.0 + t * 7.0).round() as u32;
-                                    this.settings.tagger.video_keyframes = next.clamp(1, 8);
+                        .child(
+                            div()
+                                .id("st-kf-dec")
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(radius::SMALL)
+                                .bg(p.hover)
+                                .text_xs()
+                                .text_color(p.text)
+                                .cursor_pointer()
+                                .child("−")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.tagger.video_keyframes =
+                                        clamped.saturating_sub(1).max(1);
                                     this.persist_settings();
                                     cx.notify();
-                                }
-                            }),
+                                })),
                         )
                         .child(
                             div()
-                                .w_full()
-                                .h(px(6.))
-                                .rounded_full()
-                                .bg(p.hover)
-                                .overflow_hidden()
-                                .child(div().h_full().w(gpui::relative(frac)).bg(p.accent)),
+                                .id("st-kf-track")
+                                .relative()
+                                .w(px(140.))
+                                .h(px(16.))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        let b = track_bounds.get();
+                                        if f32::from(b.size.width) > 1.0 {
+                                            let t = ((f32::from(ev.position.x - b.left()))
+                                                / f32::from(b.size.width))
+                                            .clamp(0.0, 1.0);
+                                            let next = (1.0 + t * 15.0).round() as u32;
+                                            this.settings.tagger.video_keyframes =
+                                                next.clamp(1, 16);
+                                            this.persist_settings();
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(6.))
+                                        .rounded_full()
+                                        .bg(p.hover)
+                                        .overflow_hidden()
+                                        .child(div().h_full().w(gpui::relative(frac)).bg(p.accent)),
+                                )
+                                .child(
+                                    canvas(move |b, _, _| track_paint.set(b), |_, _, _, _| {})
+                                        .absolute()
+                                        .inset_0(),
+                                ),
                         )
                         .child(
-                            canvas(move |b, _, _| track_paint.set(b), |_, _, _, _| {})
-                                .absolute()
-                                .inset_0(),
+                            div()
+                                .id("st-kf-inc")
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(radius::SMALL)
+                                .bg(p.hover)
+                                .text_xs()
+                                .text_color(p.text)
+                                .cursor_pointer()
+                                .child("+")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.tagger.video_keyframes = (clamped + 1).min(16);
+                                    this.persist_settings();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .w(px(56.))
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .child(if clamped == 1 {
+                                    "1 frame".to_string()
+                                } else {
+                                    format!("{clamped} frames")
+                                }),
                         ),
-                )
-                .child(
-                    div()
-                        .id("st-kf-inc")
-                        .px(px(7.))
-                        .py(px(2.))
-                        .rounded(radius::SMALL)
-                        .bg(p.hover)
-                        .text_xs()
-                        .text_color(p.text)
-                        .cursor_pointer()
-                        .child("+")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings.tagger.video_keyframes = (clamped + 1).min(8);
-                            this.persist_settings();
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .w(px(56.))
-                        .text_xs()
-                        .text_color(p.text_secondary)
-                        .child(if clamped == 1 {
-                            "1 frame".to_string()
-                        } else {
-                            format!("{clamped} frames")
-                        }),
                 ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .child(if ffmpeg_available {
+                    "Scene-change sampling active via ffmpeg"
+                } else {
+                    "Using Windows Media Foundation (install ffmpeg for scene-change sampling)"
+                }),
         )
 }
 

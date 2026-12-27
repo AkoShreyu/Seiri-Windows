@@ -749,7 +749,7 @@ pub fn extract_video_keyframes_mf(
     const GUID_NULL: GUID = GUID::zeroed();
 
     ensure_mta();
-    let count = count.clamp(1, 8);
+    let count = count.clamp(1, 16);
 
     // SAFETY: balanced MFStartup/MFShutdown pairing for this synchronous worker call.
     unsafe { MFStartup(MF_API_VERSION, MFSTARTUP_NOSOCKET) }

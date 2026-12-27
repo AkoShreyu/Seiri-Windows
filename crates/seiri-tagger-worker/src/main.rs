@@ -23,7 +23,11 @@ use seiri_tagger::catalog::{
 };
 use seiri_tagger::dml_sanitizer::try_prepare_dml_model;
 use seiri_tagger::labels::{
-    ModelTag, TagThresholdConfig, load_model_tags, scores_to_tag_result, union_max_tag_results,
+    ModelTag, TagResult, TagThresholdConfig, apply_sigmoid_in_place, load_model_tags,
+    merge_video_frame_results, scores_to_tag_result, union_max_tag_results,
+};
+use seiri_tagger::nudenet::{
+    NUDENET_DEFAULT_CONF_THRESHOLD, NUDENET_DEFAULT_IOU_THRESHOLD, decode_nudenet_yolov8,
 };
 use seiri_tagger::preprocess::{decode_edge_for, preprocess_rgba};
 use seiri_tagger::protocol::{
@@ -91,11 +95,11 @@ impl LoadedModel {
             )
         })?;
 
-        let tags = if spec.preprocess.is_tagger() {
+        let tags = if spec.preprocess.requires_label_file() {
             let labels_path = if let Some(ref e) = entry {
                 resolve_model_labels_path(models_dir, e)
             } else {
-                ["selected_tags.csv", "config.json"]
+                ["selected_tags.csv", "config.json", "top_tags.txt"]
                     .into_iter()
                     .map(|f| model_dir.join(f))
                     .find(|p| p.is_file())
@@ -159,14 +163,14 @@ impl LoadedModel {
         Ok(())
     }
 
-    fn run_tensor(
+    fn run_tensor_with_shape(
         &mut self,
         env: &Environment,
         shape: Vec<i64>,
         data: Vec<f32>,
-    ) -> Result<Vec<f32>, String> {
-        match self.run_once(&shape, &data) {
-            Ok(scores) => Ok(scores),
+    ) -> Result<(Vec<i64>, Vec<f32>), String> {
+        match self.run_once_with_shape(&shape, &data) {
+            Ok(out) => Ok(out),
             Err(err) if self.active_provider != ActiveProvider::Cpu => {
                 // Runtime GPU inference error: cleanly recreate the session on fallback EP and retry once.
                 let from = self.active_provider.label();
@@ -176,13 +180,17 @@ impl LoadedModel {
                     "{from} inference failed for '{}', falling back to {to}: {err}",
                     self.id
                 ));
-                self.run_once(&shape, &data)
+                self.run_once_with_shape(&shape, &data)
             }
             Err(err) => Err(err),
         }
     }
 
-    fn run_once(&mut self, shape: &[i64], data: &[f32]) -> Result<Vec<f32>, String> {
+    fn run_once_with_shape(
+        &mut self,
+        shape: &[i64],
+        data: &[f32],
+    ) -> Result<(Vec<i64>, Vec<f32>), String> {
         let shape_vec = shape.to_vec();
         let input_val = if self.input_is_f16 {
             let f16_data: Vec<f16> = data.iter().copied().map(f16::from_f32).collect();
@@ -202,25 +210,28 @@ impl LoadedModel {
             .run(vec![(input_name.as_str(), input_val)])
             .map_err(|e| format!("ONNX run '{}': {e}", self.id))?;
         if let Some(out) = outputs.get(&output_name) {
-            extract_scores_from_value(out, &self.id, &output_name)
+            extract_tensor_with_shape(out, &self.id, &output_name)
         } else if let Some(out) = outputs.values().next() {
-            extract_scores_from_value(&out, &self.id, &output_name)
+            extract_tensor_with_shape(&out, &self.id, &output_name)
         } else {
             Err(format!("model '{}' returned no outputs", self.id))
         }
     }
 }
 
-fn extract_scores_from_value(
+fn extract_tensor_with_shape(
     out: &ort::value::Value,
     model_id: &str,
     output_name: &str,
-) -> Result<Vec<f32>, String> {
-    if let Ok((_, slice)) = out.try_extract_tensor::<f32>() {
-        return Ok(slice.to_vec());
+) -> Result<(Vec<i64>, Vec<f32>), String> {
+    if let Ok((shape, slice)) = out.try_extract_tensor::<f32>() {
+        return Ok((shape.iter().copied().collect(), slice.to_vec()));
     }
-    if let Ok((_, slice)) = out.try_extract_tensor::<f16>() {
-        return Ok(slice.iter().map(|v| v.to_f32()).collect());
+    if let Ok((shape, slice)) = out.try_extract_tensor::<f16>() {
+        return Ok((
+            shape.iter().copied().collect(),
+            slice.iter().map(|v| v.to_f32()).collect(),
+        ));
     }
     Err(format!(
         "model '{model_id}' output '{output_name}' is neither float32 nor float16"
@@ -565,7 +576,7 @@ fn main() {
     let mut loaded: Vec<LoadedModel> = Vec::new();
     let mut max_tags = 128usize;
     let mut decode_edge = 448u32;
-    let mut video_keyframes = 3u32;
+    let mut video_keyframes = 8u32;
     let mut saw_hello = false;
 
     for line_res in stdin.lock().lines() {
@@ -615,7 +626,7 @@ fn main() {
                         std::process::exit(1);
                     }
                     max_tags = mt.clamp(1, 128);
-                    video_keyframes = vk.clamp(1, 8);
+                    video_keyframes = vk.clamp(1, 16);
                     loaded.clear();
                     let mut ready_models = Vec::with_capacity(models.len());
                     let mut kinds = Vec::with_capacity(models.len());
@@ -701,9 +712,10 @@ fn main() {
                     },
                 );
 
-                let mut per_frame_results = Vec::new();
+                let mut frame_results: Vec<TagResult> = Vec::with_capacity(frames.len());
                 let mut err_out: Option<(String, bool)> = None;
                 'frames: for frame in &frames {
+                    let mut per_model_results = Vec::new();
                     for model in &mut loaded {
                         if !model.preprocess.is_tagger() {
                             continue;
@@ -720,14 +732,28 @@ fn main() {
                                 break 'frames;
                             }
                         };
-                        match model.run_tensor(&ort_env, shape, data) {
-                            Ok(scores) => {
-                                per_frame_results.push(scores_to_tag_result(
-                                    &model.id,
-                                    &scores,
-                                    &model.tags,
-                                    model.thresholds,
-                                ));
+                        match model.run_tensor_with_shape(&ort_env, shape, data) {
+                            Ok((out_shape, mut scores)) => {
+                                let res = if model.preprocess.is_nudenet() {
+                                    decode_nudenet_yolov8(
+                                        &model.id,
+                                        &scores,
+                                        &out_shape,
+                                        NUDENET_DEFAULT_CONF_THRESHOLD,
+                                        NUDENET_DEFAULT_IOU_THRESHOLD,
+                                    )
+                                } else {
+                                    if model.preprocess == PreprocessKind::JoyTag448 {
+                                        apply_sigmoid_in_place(&mut scores);
+                                    }
+                                    scores_to_tag_result(
+                                        &model.id,
+                                        &scores,
+                                        &model.tags,
+                                        model.thresholds,
+                                    )
+                                };
+                                per_model_results.push(res);
                             }
                             Err(msg) => {
                                 err_out = Some((msg, true));
@@ -735,6 +761,7 @@ fn main() {
                             }
                         }
                     }
+                    frame_results.push(union_max_tag_results(&per_model_results, max_tags));
                 }
                 if let Some((message, retryable)) = err_out {
                     send(
@@ -747,7 +774,7 @@ fn main() {
                         },
                     );
                 } else {
-                    let merged = union_max_tag_results(&per_frame_results, max_tags);
+                    let merged = merge_video_frame_results(&frame_results, max_tags);
                     send(
                         &mut out,
                         &WorkerResponse::Ok {
@@ -815,8 +842,8 @@ fn main() {
                         continue;
                     }
                 };
-                match model.run_tensor(&ort_env, shape, data) {
-                    Ok(raw) => {
+                match model.run_tensor_with_shape(&ort_env, shape, data) {
+                    Ok((_, raw)) => {
                         let vector = extract_clip_vector(&raw);
                         send(
                             &mut out,

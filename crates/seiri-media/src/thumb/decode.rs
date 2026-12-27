@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
@@ -181,8 +181,217 @@ pub fn decode_thumbnail(path: &Path, edge: u32) -> Result<RgbaThumb, MediaError>
     )))
 }
 
-/// Extract `count` evenly spaced RGB/RGBA keyframes for video tagging (`M6-T03`).
-/// Uses Media Foundation on Windows when available and falls back to `decode_thumbnail`.
+/// Locate `ffmpeg` under `<data_dir>/bin/ffmpeg(.exe)` (or `SEIRI_DATA_DIR` / `%LOCALAPPDATA%\Seiri\bin`) or `PATH`.
+#[must_use]
+pub fn find_ffmpeg_path(data_dir: Option<&Path>) -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+
+    let candidate_data_dir = data_dir.map(Path::to_path_buf).or_else(|| {
+        std::env::var_os("SEIRI_DATA_DIR")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Seiri")))
+    });
+    if let Some(dir) = candidate_data_dir {
+        let bundled = dir.join("bin").join(exe_name);
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
+
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(exe_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Build the `ffmpeg` CLI arguments for scene-change keyframe extraction.
+#[must_use]
+pub fn build_ffmpeg_scene_args(
+    input: &Path,
+    out_pattern: &Path,
+    target_count: u32,
+    edge: u32,
+) -> Vec<String> {
+    let count = target_count.clamp(1, 16);
+    let edge = edge.max(224);
+    vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-y".to_string(),
+        "-i".to_string(),
+        input.to_string_lossy().into_owned(),
+        "-vf".to_string(),
+        format!(
+            "select='gt(scene,0.25)',scale=w={edge}:h={edge}:force_original_aspect_ratio=decrease"
+        ),
+        "-vsync".to_string(),
+        "vfr".to_string(),
+        "-frames:v".to_string(),
+        count.to_string(),
+        out_pattern.to_string_lossy().into_owned(),
+    ]
+}
+
+/// Parse `Duration: HH:MM:SS.xx` from `ffmpeg -i <input>` stderr output.
+#[must_use]
+pub fn parse_ffmpeg_duration_secs(stderr: &str) -> Option<f64> {
+    for line in stderr.lines() {
+        let Some(pos) = line.find("Duration:") else {
+            continue;
+        };
+        let rest = line[pos + "Duration:".len()..].trim_start();
+        let token = rest.split(',').next()?.trim();
+        if token.eq_ignore_ascii_case("N/A") {
+            continue;
+        }
+        let mut parts = token.split(':');
+        let hours = parts.next()?.parse::<f64>().ok()?;
+        let mins = parts.next()?.parse::<f64>().ok()?;
+        let secs = parts.next()?.parse::<f64>().ok()?;
+        let total = hours * 3600.0 + mins * 60.0 + secs;
+        if total.is_finite() && total > 0.0 {
+            return Some(total);
+        }
+    }
+    None
+}
+
+fn new_ffmpeg_command(ffmpeg: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(ffmpeg);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn extract_video_keyframes_ffmpeg(
+    ffmpeg: &Path,
+    path: &Path,
+    target_count: u32,
+    edge: u32,
+) -> Result<Vec<RgbaThumb>, MediaError> {
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("seiri-ffmpeg-kf-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let _guard = TempDirGuard(tmp_dir.clone());
+
+    let scene_pattern = tmp_dir.join("scene_%04d.png");
+    let scene_args = build_ffmpeg_scene_args(path, &scene_pattern, target_count, edge);
+    let scene_out = new_ffmpeg_command(ffmpeg).args(&scene_args).output()?;
+    if !scene_out.status.success() && scene_out.stderr.is_empty() {
+        return Err(MediaError::message("ffmpeg scene extraction failed"));
+    }
+
+    let mut frames = decode_sorted_pngs(&tmp_dir, "scene_")?;
+    let min_expected = (target_count as usize).min(4);
+    if frames.len() < min_expected {
+        let needed = (target_count as usize).saturating_sub(frames.len());
+        if needed > 0
+            && let Some(duration) = probe_duration_ffmpeg(ffmpeg, path)
+        {
+            for i in 0..needed {
+                let frac = if needed == 1 {
+                    0.5
+                } else {
+                    0.10 + 0.80 * (i as f64 / (needed - 1) as f64)
+                };
+                let ts = (duration * frac).max(0.0);
+                let out_path = tmp_dir.join(format!("even_{i:04}.png"));
+                let _ = new_ffmpeg_command(ffmpeg)
+                    .args([
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-y",
+                        "-ss",
+                        &format!("{ts:.3}"),
+                        "-i",
+                    ])
+                    .arg(path)
+                    .args([
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        &format!("scale=w={edge}:h={edge}:force_original_aspect_ratio=decrease"),
+                    ])
+                    .arg(&out_path)
+                    .output();
+            }
+            let even_frames = decode_sorted_pngs(&tmp_dir, "even_")?;
+            for frame in even_frames {
+                if frames.len() >= target_count as usize {
+                    break;
+                }
+                frames.push(frame);
+            }
+        }
+    }
+
+    frames.truncate(target_count as usize);
+    if frames.is_empty() {
+        return Err(MediaError::message("ffmpeg yielded zero keyframes"));
+    }
+    Ok(frames)
+}
+
+fn probe_duration_ffmpeg(ffmpeg: &Path, path: &Path) -> Option<f64> {
+    let out = new_ffmpeg_command(ffmpeg)
+        .args(["-hide_banner", "-i"])
+        .arg(path)
+        .output()
+        .ok()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    parse_ffmpeg_duration_secs(&stderr)
+}
+
+fn decode_sorted_pngs(dir: &Path, prefix: &str) -> Result<Vec<RgbaThumb>, MediaError> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(prefix) && n.ends_with(".png"))
+        })
+        .collect();
+    paths.sort();
+
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        if let Ok(img) = image::open(&p) {
+            out.push(RgbaThumb::from_rgba(&img.to_rgba8()));
+        }
+    }
+    Ok(out)
+}
+
+/// Extract up to `count` keyframes (`1..=16`) for video tagging (`M6-T03`, `Phase D`).
+/// Prefers `ffmpeg` scene-change sampling (`select='gt(scene,0.25)'`, supplemented with
+/// evenly spaced frames on short/static clips) when `ffmpeg` is available, falling back
+/// cleanly to Windows Media Foundation (`extract_video_keyframes_mf`) and finally `decode_thumbnail`.
 ///
 /// # Errors
 ///
@@ -192,14 +401,20 @@ pub fn extract_video_keyframes(
     count: u32,
     edge: u32,
 ) -> Result<Vec<RgbaThumb>, MediaError> {
+    let count = count.clamp(1, 16);
     let edge = edge.max(224);
+    if let Some(ffmpeg) = find_ffmpeg_path(None)
+        && let Ok(frames) = extract_video_keyframes_ffmpeg(&ffmpeg, path, count, edge)
+        && !frames.is_empty()
+    {
+        return Ok(frames);
+    }
     #[cfg(windows)]
     if let Ok(frames) = crate::win::extract_video_keyframes_mf(path, count, edge)
         && !frames.is_empty()
     {
         return Ok(frames);
     }
-    let _ = count;
     Ok(vec![decode_thumbnail(path, edge)?])
 }
 
@@ -307,6 +522,45 @@ mod tests {
         let poster = decode_thumbnail(&mp4_path, 160).unwrap();
         assert_eq!(poster.width, 160);
         assert_eq!(poster.height, 90);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ffmpeg_duration_parser_and_scene_args_and_discovery() {
+        let stderr = "Input #0, mov,mp4,m4a:\n  Duration: 00:02:15.50, start: 0.000000, bitrate: 1200 kb/s\n";
+        let dur = parse_ffmpeg_duration_secs(stderr).unwrap();
+        assert!((dur - 135.5).abs() < 1e-6);
+        assert!(parse_ffmpeg_duration_secs("Duration: N/A, bitrate: N/A").is_none());
+
+        let args = build_ffmpeg_scene_args(
+            Path::new("C:/clips/sample.mp4"),
+            Path::new("C:/tmp/scene_%04d.png"),
+            12,
+            448,
+        );
+        assert!(args.iter().any(|a| a.contains("select='gt(scene,0.25)'")));
+        assert!(
+            args.iter()
+                .any(|a| a.contains("force_original_aspect_ratio=decrease"))
+        );
+        assert!(args.windows(2).any(|w| w == ["-frames:v", "12"]));
+
+        let dir = std::env::temp_dir().join(format!(
+            "seiri-ffmpeg-find-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join(if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        });
+        std::fs::write(&exe, b"stub").unwrap();
+        assert_eq!(find_ffmpeg_path(Some(&dir)), Some(exe));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

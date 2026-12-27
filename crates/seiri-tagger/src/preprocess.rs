@@ -1,8 +1,11 @@
-//! Model-specific ONNX image preprocessors (`M6-T02`, exact parity with Legacy C#).
+//! Model-specific ONNX image preprocessors (`M6-T02`, exact parity with Legacy C#, `Phase D`).
 //!
 //! - [`PreprocessKind::WdV3`]: NHWC `[1, 448, 448, 3]` BGR `f32` (`0.0..=255.0`), white padding, bicubic.
 //! - [`PreprocessKind::PixaiV09`]: NCHW `[1, 3, 448, 448]` RGB `f32` normalized to `[-1.0, 1.0]`.
 //! - [`PreprocessKind::PixaiV10`]: NCHW `[1, 3, 1008, 1008]` RGB `f32` letterboxed (`-1.0`) & normalized to `[-1.0, 1.0]`.
+//! - [`PreprocessKind::JoyTag448`]: NCHW `[1, 3, 448, 448]` RGB `f32`, white padding, bicubic, CLIP mean/std normalized.
+//! - [`PreprocessKind::NudeNet320`]: NCHW `[1, 3, 320, 320]` RGB `f32` in `[0.0, 1.0]`, bottom-right black padded square.
+//! - [`PreprocessKind::NudeNet640`]: NCHW `[1, 3, 640, 640]` RGB `f32` in `[0.0, 1.0]`, bottom-right black padded square.
 //! - [`PreprocessKind::Clip224`]: NCHW `[1, 3, 224, 224]` RGB `f32` normalized with OpenAI CLIP stats.
 
 use crate::TaggerError;
@@ -11,6 +14,9 @@ use crate::catalog::PreprocessKind;
 pub const WD_SIZE: usize = 448;
 pub const PIXAI_V09_SIZE: usize = 448;
 pub const PIXAI_V10_SIZE: usize = 1008;
+pub const JOYTAG_SIZE: usize = 448;
+pub const NUDENET_320_SIZE: usize = 320;
+pub const NUDENET_640_SIZE: usize = 640;
 pub const CLIP_SIZE: usize = 224;
 
 const MAX_FLATTEN_EDGE: u32 = 896;
@@ -20,6 +26,8 @@ const MAX_FLATTEN_EDGE: u32 = 896;
 pub fn decode_edge_for(kinds: &[PreprocessKind]) -> u32 {
     if kinds.contains(&PreprocessKind::PixaiV10) {
         PIXAI_V10_SIZE as u32
+    } else if kinds.contains(&PreprocessKind::NudeNet640) {
+        NUDENET_640_SIZE as u32
     } else {
         WD_SIZE as u32
     }
@@ -148,20 +156,65 @@ fn preprocess_rgb_flattened(
                 tensor,
             )
         }
+        PreprocessKind::JoyTag448 => {
+            let (lim_rgb, lw, lh) = limit_edge(rgb, width, height, MAX_FLATTEN_EDGE as usize);
+            let (padded, sq) = pad_to_square(&lim_rgb, lw, lh, 255);
+            let resized = bicubic_rgb(&padded, sq, sq, JOYTAG_SIZE, JOYTAG_SIZE);
+            normalize_clip_nchw(&resized, JOYTAG_SIZE)
+        }
+        PreprocessKind::NudeNet320 => preprocess_nudenet(rgb, width, height, NUDENET_320_SIZE),
+        PreprocessKind::NudeNet640 => preprocess_nudenet(rgb, width, height, NUDENET_640_SIZE),
         PreprocessKind::Clip224 => {
             let resized = bilinear_rgb(rgb, width, height, CLIP_SIZE, CLIP_SIZE);
-            let plane = CLIP_SIZE * CLIP_SIZE;
-            let mut tensor = vec![0.0f32; 3 * plane];
-            for i in 0..plane {
-                let s = i * 3;
-                tensor[i] = (f32::from(resized[s]) / 255.0 - 0.481_454_66) / 0.268_629_54;
-                tensor[plane + i] = (f32::from(resized[s + 1]) / 255.0 - 0.457_827_5) / 0.261_302_6;
-                tensor[plane * 2 + i] =
-                    (f32::from(resized[s + 2]) / 255.0 - 0.408_210_73) / 0.275_777_1;
-            }
-            (vec![1, 3, CLIP_SIZE as i64, CLIP_SIZE as i64], tensor)
+            normalize_clip_nchw(&resized, CLIP_SIZE)
         }
     }
+}
+
+fn normalize_clip_nchw(rgb: &[u8], size: usize) -> (Vec<i64>, Vec<f32>) {
+    let plane = size * size;
+    let mut tensor = vec![0.0f32; 3 * plane];
+    for i in 0..plane {
+        let s = i * 3;
+        tensor[i] = (f32::from(rgb[s]) / 255.0 - 0.481_454_66) / 0.268_629_54;
+        tensor[plane + i] = (f32::from(rgb[s + 1]) / 255.0 - 0.457_827_5) / 0.261_302_6;
+        tensor[plane * 2 + i] = (f32::from(rgb[s + 2]) / 255.0 - 0.408_210_73) / 0.275_777_1;
+    }
+    (vec![1, 3, size as i64, size as i64], tensor)
+}
+
+fn preprocess_nudenet(
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    target_size: usize,
+) -> (Vec<i64>, Vec<f32>) {
+    let (padded, sq) = pad_bottom_right(rgb, width, height, 0);
+    let resized = bilinear_rgb(&padded, sq, sq, target_size, target_size);
+    let plane = target_size * target_size;
+    let mut tensor = vec![0.0f32; 3 * plane];
+    for i in 0..plane {
+        let s = i * 3;
+        tensor[i] = f32::from(resized[s]) / 255.0;
+        tensor[plane + i] = f32::from(resized[s + 1]) / 255.0;
+        tensor[plane * 2 + i] = f32::from(resized[s + 2]) / 255.0;
+    }
+    (vec![1, 3, target_size as i64, target_size as i64], tensor)
+}
+
+fn pad_bottom_right(rgb: &[u8], width: usize, height: usize, fill: u8) -> (Vec<u8>, usize) {
+    let size = width.max(height);
+    if width == size && height == size {
+        return (rgb.to_vec(), size);
+    }
+    let mut dest = vec![fill; size * size * 3];
+    for y in 0..height {
+        let src_start = y * width * 3;
+        let dst_start = y * size * 3;
+        dest[dst_start..dst_start + width * 3]
+            .copy_from_slice(&rgb[src_start..src_start + width * 3]);
+    }
+    (dest, size)
 }
 
 fn flatten_rgba_to_rgb(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
@@ -341,5 +394,19 @@ mod tests {
         assert_eq!(shape, vec![1, 3, 224, 224]);
         let expected_white_r = (1.0 - 0.481_454_66) / 0.268_629_54;
         assert!((data[0] - expected_white_r).abs() < 1e-4);
+
+        // JoyTag448 pads non-square with white and outputs [1, 3, 448, 448] normalized with CLIP stats.
+        let black_wide = [0, 0, 0, 255].repeat(4 * 2);
+        let (shape, data) = preprocess_rgba(PreprocessKind::JoyTag448, &black_wide, 4, 2).unwrap();
+        assert_eq!(shape, vec![1, 3, 448, 448]);
+        assert!((data[0] - expected_white_r).abs() < 1e-4);
+
+        // NudeNet320 pads bottom/right black and scales RGB into [0.0, 1.0].
+        let (shape, data) = preprocess_rgba(PreprocessKind::NudeNet320, &red_rgba, 2, 2).unwrap();
+        assert_eq!(shape, vec![1, 3, 320, 320]);
+        let nn_plane = 320 * 320;
+        assert!((data[0] - 1.0).abs() < 1e-4);
+        assert!(data[nn_plane].abs() < 1e-4);
+        assert!(data[2 * nn_plane].abs() < 1e-4);
     }
 }

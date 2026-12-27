@@ -311,7 +311,7 @@ pub fn run_tagging_batch(
         log_dir: Some(log_dir),
         provider: cfg.settings.tagger.execution_provider,
         max_tags: thresholds.max_tags,
-        video_keyframes: cfg.settings.tagger.video_keyframes.clamp(1, 8),
+        video_keyframes: cfg.settings.tagger.video_keyframes.clamp(1, 16),
         models: hello_models,
     };
 
