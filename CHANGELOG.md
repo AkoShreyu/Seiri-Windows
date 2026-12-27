@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [0.2.0-beta.3] - 2026-12-27
+## [0.2.0-beta.4] - 2026-12-27
 
 ### Fixed
 - **O(1) tag `use_count` delta updates & chunked library scans (`seiri-db`, `seiri-media`):**

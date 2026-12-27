@@ -1,7 +1,7 @@
 # STATUS.md — Live Multi-Agent Tracker
 
-> **Last Updated:** 2026-12-27 16:35 IST (2026-12-27 11:05 UTC)  
-> **Current Version:** `0.2.0-beta.3` (Windows pre-release tagged `v0.2.0-beta.3` with M8 core gallery audit, 100k perf fix, app icon & shortcuts; awaiting post-M8 QA/polish pass before `v1.0.0`)  
+> **Last Updated:** 2026-12-27 17:06 IST (2026-12-27 11:36 UTC)  
+> **Current Version:** `0.2.0-beta.4` (Windows pre-release tagged `v0.2.0-beta.4` with M8 core gallery audit, 100k perf fix, app icon & shortcuts; awaiting post-M8 QA/polish pass before `v1.0.0`)  
 > **Current Milestone:** `M8 Complete — Packaging, Core Audit, Polish & v1.0 Release` (`M0`–`M8` complete)
 
 ---
@@ -12,7 +12,7 @@
 
 | Task ID | Agent | Branch | Started (UTC / IST) | Notes |
 | --- | --- | --- | --- | --- |
-| *(none)* | — | — | — | `v0.2.0-beta.3` tagged; `M0`–`M8` complete; ready for post-M8 QA & polish pass before `v1.0.0` |
+| *(none)* | — | — | — | `v0.2.0-beta.4` tagged; `M0`–`M8` complete; ready for post-M8 QA & polish pass before `v1.0.0` |
 
 ---
 
