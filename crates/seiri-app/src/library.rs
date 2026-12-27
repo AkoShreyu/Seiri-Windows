@@ -8,18 +8,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use seiri_core::{
-    ExecutionProvider, Group, MediaItem, QueryExpr, Settings, TagCategory, TagSource,
+    ExecutionProvider, Group, MediaItem, MediaKind, QueryExpr, Settings, TagCategory, TagSource,
 };
 use seiri_db::{
     DuplicateItem, ExactDuplicateGroup, FolderCoverage, FolderRecord, LibraryCounts, LibraryDb,
-    NearDuplicateGroup, TagExplorerRow, TagFailureRecord, TagHit, TagLink, TagSuggestion,
-    TaggingDashboardItem, TaggingListFilter,
+    NearDuplicateGroup, SimilarImageGroup, SmartAlbumQuery, SmartAlbumSummary, TagExplorerRow,
+    TagFailureRecord, TagHit, TagLink, TagSuggestion, TaggingDashboardItem, TaggingListFilter,
 };
 use seiri_media::{
     ConfirmedPermanent, DEFAULT_DEBOUNCE, DeleteMode, DeleteReport, LibraryChange, LibraryWatcher,
     ScanReport, ScanRoot, SidecarTag, TrashLayout, compute_dhash_for_media, delete_paths,
-    open_path, read_exif_summary, read_sidecar, recycle_media_with_sidecars, resolve_media_path,
-    reveal_path, scan_roots, sidecar_path_for, write_sidecar,
+    is_file_corrupt_or_unreadable, is_screenshot_candidate, open_path, read_exif_summary,
+    read_sidecar, recycle_empty_directories, recycle_media_with_sidecars, resolve_media_path,
+    reveal_path, scan_filesystem_cleanup, scan_roots, sidecar_path_for, write_sidecar,
 };
 use seiri_tagger::catalog::PreprocessKind;
 use seiri_tagger::labels::TagThresholdConfig;
@@ -40,6 +41,7 @@ pub struct LibrarySnapshot {
     pub folders: Vec<FolderRecord>,
     pub counts: LibraryCounts,
     pub folder_roots: HashMap<i64, PathBuf>,
+    pub smart_albums: Vec<SmartAlbumSummary>,
 }
 
 /// Active watchers for all configured library roots.
@@ -232,12 +234,17 @@ pub fn query_snapshot(
             tab.random_seed,
         )
     };
+    let smart_albums = db
+        .list_smart_album_summaries()
+        .map_err(|err| err.to_string())?;
+
     Ok(LibrarySnapshot {
         groups,
         total_matching,
         folders,
         counts,
         folder_roots,
+        smart_albums,
     })
 }
 
@@ -634,15 +641,98 @@ pub fn load_tagging_dashboard(
     })
 }
 
-/// Snapshot of Organize tab state (exact + near duplicates & perceptual hash coverage).
+/// Snapshot of Organize tab state (exact, near duplicates, similar CLIP groups, smart albums).
 #[derive(Debug, Clone, Default)]
 pub struct OrganizeSnapshot {
     pub exact_groups: Vec<ExactDuplicateGroup>,
     pub near_groups: Vec<NearDuplicateGroup>,
+    pub similar_groups: Vec<SimilarImageGroup>,
     pub phash_hashed: usize,
     pub phash_total: usize,
+    pub clip_indexed: usize,
+    pub clip_total: usize,
+    pub smart_albums: Vec<SmartAlbumSummary>,
+    pub suggested_albums: Vec<SuggestedSmartAlbum>,
     pub folder_roots: HashMap<i64, PathBuf>,
     pub folder_names: HashMap<i64, String>,
+}
+
+/// Auto-suggested single-tag Smart Album derived from top library Characters and Artists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuggestedSmartAlbum {
+    pub title: String,
+    pub tag_name: String,
+    pub category: TagCategory,
+    pub use_count: i64,
+}
+
+/// Cleanup finder categories for `Organize -> Cleanup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CleanupCategory {
+    Tiny,
+    Huge,
+    Corrupt,
+    Screenshot,
+    OrphanedSidecar,
+    EmptyFolder,
+}
+
+impl CleanupCategory {
+    pub const ALL: &[Self] = &[
+        Self::Tiny,
+        Self::Huge,
+        Self::Corrupt,
+        Self::Screenshot,
+        Self::OrphanedSidecar,
+        Self::EmptyFolder,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tiny => "Tiny / Low-Res",
+            Self::Huge => "Huge Files",
+            Self::Corrupt => "Corrupt / Unreadable",
+            Self::Screenshot => "Screenshots",
+            Self::OrphanedSidecar => "Orphaned .txt",
+            Self::EmptyFolder => "Empty Folders",
+        }
+    }
+
+    #[must_use]
+    pub const fn hint(self) -> Option<&'static str> {
+        match self {
+            Self::Screenshot => Some("Smart suggestion — review before recycling"),
+            Self::OrphanedSidecar => {
+                Some(".txt files with no matching media file in the same folder")
+            }
+            Self::EmptyFolder => Some("Subdirectories containing zero files anywhere inside"),
+            Self::Corrupt => Some("0-byte or unreadable files verified on disk"),
+            _ => None,
+        }
+    }
+}
+
+/// One candidate discovered by [`run_cleanup_scan`].
+#[derive(Debug, Clone)]
+pub struct CleanupCandidate {
+    pub key: String,
+    pub category: CleanupCategory,
+    pub media_id: Option<i64>,
+    pub media_stub: Option<MediaItem>,
+    pub path: PathBuf,
+    pub display_name: String,
+    pub detail: String,
+    pub byte_size: u64,
+    pub is_dir: bool,
+}
+
+/// Aggregated Cleanup scan results grouped by category.
+#[derive(Debug, Clone, Default)]
+pub struct CleanupScanResult {
+    pub items: Vec<CleanupCandidate>,
+    pub counts_by_cat: HashMap<CleanupCategory, (usize, u64)>,
+    pub errors: Vec<String>,
 }
 
 /// Progress emitted during background perceptual hash scanning.
@@ -697,10 +787,67 @@ pub fn duplicate_abs_path(
     Some(resolve_media_path(root, &item.rel_path))
 }
 
-/// Load exact duplicate groups, near-duplicate clusters, and perceptual hash coverage off the UI thread.
+const CLIP_SIMILAR_MODEL_ID: &str = "clip-vit-b32-openai";
+
+fn build_suggested_smart_albums(
+    db: &LibraryDb,
+    saved: &[SmartAlbumSummary],
+) -> Result<Vec<SuggestedSmartAlbum>, String> {
+    let mut existing_single_tags = std::collections::HashSet::new();
+    for s in saved {
+        if s.album.query.chips.len() == 1
+            && s.album.query.rating.is_none()
+            && s.album.query.media_type.is_none()
+            && !s.album.query.favorites_only
+        {
+            existing_single_tags
+                .insert(seiri_core::normalize_tag_name(&s.album.query.chips[0].name));
+        }
+    }
+    let chars = db
+        .top_tags_by_category(TagCategory::Character, 10)
+        .map_err(|err| err.to_string())?;
+    let artists = db
+        .top_tags_by_category(TagCategory::Artist, 8)
+        .map_err(|err| err.to_string())?;
+    let mut out = Vec::new();
+    for hit in chars.into_iter().chain(artists) {
+        if existing_single_tags.contains(&hit.name) {
+            continue;
+        }
+        out.push(SuggestedSmartAlbum {
+            title: prettify_tag_title(&hit.name),
+            tag_name: hit.name,
+            category: hit.category,
+            use_count: hit.use_count,
+        });
+        if out.len() >= 10 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn prettify_tag_title(tag: &str) -> String {
+    tag.split(['_', ' '])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Load exact duplicates, near-duplicate clusters, CLIP similarity groups, smart albums,
+/// and coverage counts off the UI thread.
 pub fn load_organize_snapshot(
     db_path: &Path,
     near_threshold: u32,
+    similar_threshold: f32,
 ) -> Result<OrganizeSnapshot, String> {
     let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
     let folders = db.list_folders().map_err(|err| err.to_string())?;
@@ -726,15 +873,354 @@ pub fn load_organize_snapshot(
     let near_groups = db
         .near_duplicate_groups(near_threshold)
         .map_err(|err| err.to_string())?;
+    let cov = db
+        .count_embedding_coverage(CLIP_SIMILAR_MODEL_ID)
+        .map_err(|err| err.to_string())?;
+    let similar_groups = if let Some(active_model) = db
+        .active_embedding_model_id(CLIP_SIMILAR_MODEL_ID)
+        .map_err(|err| err.to_string())?
+    {
+        db.similar_image_groups(&active_model, similar_threshold)
+            .map_err(|err| err.to_string())?
+    } else {
+        Vec::new()
+    };
+    let smart_albums = db
+        .list_smart_album_summaries()
+        .map_err(|err| err.to_string())?;
+    let suggested_albums = build_suggested_smart_albums(&db, &smart_albums)?;
 
     Ok(OrganizeSnapshot {
         exact_groups,
         near_groups,
+        similar_groups,
         phash_hashed,
         phash_total,
+        clip_indexed: cov.indexed,
+        clip_total: cov.total_images,
+        smart_albums,
+        suggested_albums,
         folder_roots,
         folder_names,
     })
+}
+
+/// Re-cluster CLIP similar images at `similar_threshold` off the UI thread.
+pub fn load_similar_groups_only(
+    db_path: &Path,
+    similar_threshold: f32,
+) -> Result<(usize, usize, Vec<SimilarImageGroup>), String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    let cov = db
+        .count_embedding_coverage(CLIP_SIMILAR_MODEL_ID)
+        .map_err(|err| err.to_string())?;
+    let groups = if let Some(active_model) = db
+        .active_embedding_model_id(CLIP_SIMILAR_MODEL_ID)
+        .map_err(|err| err.to_string())?
+    {
+        db.similar_image_groups(&active_model, similar_threshold)
+            .map_err(|err| err.to_string())?
+    } else {
+        Vec::new()
+    };
+    Ok((cov.indexed, cov.total_images, groups))
+}
+
+/// Reload saved Smart Albums with live counts and suggested Character/Artist albums.
+pub fn load_smart_albums_bundle(
+    db_path: &Path,
+) -> Result<(Vec<SmartAlbumSummary>, Vec<SuggestedSmartAlbum>), String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    let smart_albums = db
+        .list_smart_album_summaries()
+        .map_err(|err| err.to_string())?;
+    let suggested = build_suggested_smart_albums(&db, &smart_albums)?;
+    Ok((smart_albums, suggested))
+}
+
+/// Count matching items for a draft Smart Album query.
+pub fn count_smart_album_preview(db_path: &Path, query: &SmartAlbumQuery) -> Result<usize, String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    db.count_smart_album_matches(query)
+        .map_err(|err| err.to_string())
+}
+
+/// Scan the library database and roots for cleanup candidates (Tiny, Huge, Corrupt, Screenshots,
+/// Orphaned `.txt` sidecars, Empty folders) off the UI thread.
+pub fn run_cleanup_scan(
+    db_path: &Path,
+    tiny_max_edge_px: u32,
+    huge_min_bytes: u64,
+    cancel: &AtomicBool,
+) -> Result<CleanupScanResult, String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    let folders = db.list_folders().map_err(|err| err.to_string())?;
+    let mut folder_roots = HashMap::with_capacity(folders.len());
+    let mut folder_names = HashMap::with_capacity(folders.len());
+    let mut root_paths = Vec::with_capacity(folders.len());
+    for f in &folders {
+        let p = PathBuf::from(&f.root_path);
+        let name = f
+            .label
+            .clone()
+            .or_else(|| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| seiri_core::strip_verbatim_str(&f.root_path));
+        folder_names.insert(f.id, name);
+        root_paths.push(p.clone());
+        folder_roots.insert(f.id, p);
+    }
+
+    let present = db
+        .list_present_duplicate_items()
+        .map_err(|err| err.to_string())?;
+
+    let mut tiny_items: Vec<(u32, u64, CleanupCandidate)> = Vec::new();
+    let mut huge_items: Vec<(u64, CleanupCandidate)> = Vec::new();
+    let mut corrupt_items: Vec<CleanupCandidate> = Vec::new();
+    let mut screenshot_items: Vec<CleanupCandidate> = Vec::new();
+
+    for item in present {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Some(abs) = duplicate_abs_path(&item, &folder_roots) else {
+            continue;
+        };
+        let folder_label = item
+            .folder_id
+            .and_then(|fid| folder_names.get(&fid))
+            .cloned()
+            .unwrap_or_else(|| "Library".to_string());
+        let byte_size = u64::try_from(item.byte_size.max(0)).unwrap_or(0);
+        let is_image = item.kind == MediaKind::Image;
+        let w_pos = item.width.and_then(|v| (v > 0).then_some(v as u32));
+        let h_pos = item.height.and_then(|v| (v > 0).then_some(v as u32));
+        let res_str = match (w_pos, h_pos) {
+            (Some(w), Some(h)) => format!("{w}×{h}"),
+            _ => "Unknown size".to_string(),
+        };
+        let stub = duplicate_to_media_item(&item);
+
+        // 1. Corrupt / unreadable: 0-byte file OR missing/invalid image dimensions verified on disk
+        if (byte_size == 0 || (is_image && (w_pos.is_none() || h_pos.is_none())))
+            && is_file_corrupt_or_unreadable(&abs, is_image)
+        {
+            corrupt_items.push(CleanupCandidate {
+                key: format!("corrupt:{}", item.media_id),
+                category: CleanupCategory::Corrupt,
+                media_id: Some(item.media_id),
+                media_stub: Some(stub.clone()),
+                path: seiri_core::strip_verbatim_path(&abs),
+                display_name: item.file_name.clone(),
+                detail: format!(
+                    "{} • {} • {}",
+                    if byte_size == 0 {
+                        "0 bytes".to_string()
+                    } else {
+                        "Unreadable decode".to_string()
+                    },
+                    crate::state::format_bytes(item.byte_size),
+                    folder_label
+                ),
+                byte_size,
+                is_dir: false,
+            });
+            continue;
+        }
+
+        // 2. Tiny / low-res images
+        if is_image && let (Some(w), Some(h)) = (w_pos, h_pos) {
+            let longest = w.max(h);
+            if longest < tiny_max_edge_px {
+                tiny_items.push((
+                    longest,
+                    byte_size,
+                    CleanupCandidate {
+                        key: format!("tiny:{}", item.media_id),
+                        category: CleanupCategory::Tiny,
+                        media_id: Some(item.media_id),
+                        media_stub: Some(stub.clone()),
+                        path: seiri_core::strip_verbatim_path(&abs),
+                        display_name: item.file_name.clone(),
+                        detail: format!(
+                            "{res_str} • {} • {} • {folder_label}",
+                            crate::state::format_bytes(item.byte_size),
+                            item.ext.to_ascii_uppercase()
+                        ),
+                        byte_size,
+                        is_dir: false,
+                    },
+                ));
+            }
+        }
+
+        // 3. Huge files
+        if byte_size >= huge_min_bytes {
+            huge_items.push((
+                byte_size,
+                CleanupCandidate {
+                    key: format!("huge:{}", item.media_id),
+                    category: CleanupCategory::Huge,
+                    media_id: Some(item.media_id),
+                    media_stub: Some(stub.clone()),
+                    path: seiri_core::strip_verbatim_path(&abs),
+                    display_name: item.file_name.clone(),
+                    detail: format!(
+                        "{} • {res_str} • {} • {folder_label}",
+                        crate::state::format_bytes(item.byte_size),
+                        item.ext.to_ascii_uppercase()
+                    ),
+                    byte_size,
+                    is_dir: false,
+                },
+            ));
+        }
+
+        // 4. Screenshots (smart suggestion)
+        if is_image && is_screenshot_candidate(&item.file_name, &item.ext, w_pos, h_pos) {
+            screenshot_items.push(CleanupCandidate {
+                key: format!("shot:{}", item.media_id),
+                category: CleanupCategory::Screenshot,
+                media_id: Some(item.media_id),
+                media_stub: Some(stub),
+                path: seiri_core::strip_verbatim_path(&abs),
+                display_name: item.file_name,
+                detail: format!(
+                    "{res_str} • {} • {folder_label}",
+                    crate::state::format_bytes(item.byte_size)
+                ),
+                byte_size,
+                is_dir: false,
+            });
+        }
+    }
+
+    tiny_items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    huge_items.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let fs_scan = if cancel.load(Ordering::Relaxed) {
+        Default::default()
+    } else {
+        scan_filesystem_cleanup(&root_paths)
+    };
+
+    let mut all_items = Vec::with_capacity(
+        tiny_items.len()
+            + huge_items.len()
+            + corrupt_items.len()
+            + screenshot_items.len()
+            + fs_scan.orphaned_sidecars.len()
+            + fs_scan.empty_folders.len(),
+    );
+    all_items.extend(tiny_items.into_iter().map(|(_, _, c)| c));
+    all_items.extend(huge_items.into_iter().map(|(_, c)| c));
+    all_items.extend(corrupt_items);
+    all_items.extend(screenshot_items);
+
+    for txt in fs_scan.orphaned_sidecars {
+        let display = seiri_core::display_path(&txt.path);
+        all_items.push(CleanupCandidate {
+            key: format!("txt:{}", display),
+            category: CleanupCategory::OrphanedSidecar,
+            media_id: None,
+            media_stub: None,
+            path: txt.path,
+            display_name: txt.file_name,
+            detail: format!(
+                "{} • {}",
+                crate::state::format_bytes(i64::try_from(txt.byte_size).unwrap_or(i64::MAX)),
+                display
+            ),
+            byte_size: txt.byte_size,
+            is_dir: false,
+        });
+    }
+
+    for folder in fs_scan.empty_folders {
+        let display = seiri_core::display_path(&folder.path);
+        let sub_note = if folder.empty_subdir_count > 0 {
+            format!(" ({} empty subfolder(s))", folder.empty_subdir_count)
+        } else {
+            String::new()
+        };
+        all_items.push(CleanupCandidate {
+            key: format!("dir:{}", display),
+            category: CleanupCategory::EmptyFolder,
+            media_id: None,
+            media_stub: None,
+            path: folder.path,
+            display_name: folder.folder_name,
+            detail: format!("Empty folder{sub_note} • {display}"),
+            byte_size: 0,
+            is_dir: true,
+        });
+    }
+
+    let mut counts_by_cat: HashMap<CleanupCategory, (usize, u64)> = HashMap::new();
+    for &cat in CleanupCategory::ALL {
+        counts_by_cat.insert(cat, (0, 0));
+    }
+    for item in &all_items {
+        let entry = counts_by_cat.entry(item.category).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_add(item.byte_size);
+    }
+
+    Ok(CleanupScanResult {
+        items: all_items,
+        counts_by_cat,
+        errors: fs_scan.errors,
+    })
+}
+
+/// Move selected Cleanup candidates (files with paired `.txt` sidecars + verified empty folders)
+/// strictly to the Windows Recycle Bin (`DeleteMode::Recycle`), and delete any indexed DB rows.
+pub fn recycle_cleanup_candidates(
+    db_path: &Path,
+    targets: &[(Option<i64>, PathBuf, bool)],
+) -> Result<(usize, usize), String> {
+    if targets.is_empty() {
+        return Ok((0, 0));
+    }
+    let files: Vec<PathBuf> = targets
+        .iter()
+        .filter(|(_, _, is_dir)| !*is_dir)
+        .map(|(_, p, _)| p.clone())
+        .collect();
+    let dirs: Vec<PathBuf> = targets
+        .iter()
+        .filter(|(_, _, is_dir)| *is_dir)
+        .map(|(_, p, _)| p.clone())
+        .collect();
+
+    let trash = TrashLayout::new(crate::data_directory().join("trash"));
+    let mut recycled_total = 0usize;
+    if !files.is_empty() {
+        let r = recycle_media_with_sidecars(&files, &trash).map_err(|err| err.to_string())?;
+        recycled_total += r.recycled;
+    }
+    if !dirs.is_empty() {
+        let r = recycle_empty_directories(&dirs, &trash).map_err(|err| err.to_string())?;
+        recycled_total += r.recycled;
+    }
+
+    let media_ids: Vec<i64> = targets.iter().filter_map(|(id, _, _)| *id).collect();
+    if !media_ids.is_empty() {
+        let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+        db.in_transaction(|db| {
+            for id in media_ids {
+                db.delete_media(id)?;
+            }
+            Ok(())
+        })
+        .map_err(|err| err.to_string())?;
+    }
+
+    Ok((targets.len(), recycled_total))
 }
 
 /// Move Organize duplicate items AND any paired `.txt` sidecars to the Windows Recycle Bin
@@ -1191,6 +1677,158 @@ mod tests {
         let insp = load_item_inspector(&db_path, file2.id, Some(&p1)).unwrap();
         assert!(!insp.tags.iter().any(|t| t.name == "twintails"));
         assert!(insp.tags.iter().any(|t| t.name == "hatsune miku"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn organize_phase_b2_cleanup_scan_and_smart_albums_roundtrip() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("seiri-b2-org-{nanos}"));
+        let root = dir.join("lib");
+        let empty_dir = root.join("empty_folder");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let tiny_shot = root.join("Screenshot_tiny.png");
+        let tiny_txt = root.join("Screenshot_tiny.txt");
+        let orphan_txt = root.join("orphan.txt");
+        let zero_jpg = root.join("corrupt.jpg");
+        std::fs::write(&tiny_shot, PNG_1X1).unwrap();
+        std::fs::write(&tiny_txt, "character: hatsune_miku\n1girl\n").unwrap();
+        std::fs::write(&orphan_txt, "no_media_here\n").unwrap();
+        std::fs::write(&zero_jpg, b"").unwrap();
+
+        let db_path = dir.join("library.db");
+        let roots = vec![root.display().to_string()];
+        let _ = rescan_roots(&db_path, &roots).unwrap();
+
+        // Suggested album picks up character tag from tiny_txt before recycling
+        let (saved_before, suggested) = load_smart_albums_bundle(&db_path).unwrap();
+        assert!(saved_before.is_empty());
+        assert!(suggested.iter().any(|s| s.tag_name == "hatsune miku"));
+
+        // Save Smart Album & verify query_snapshot returns it for the sidebar
+        let db = LibraryDb::open(&db_path).unwrap();
+        let sa = db
+            .create_smart_album(
+                "Hatsune Miku",
+                &SmartAlbumQuery {
+                    chips: vec![seiri_db::SmartAlbumChip {
+                        name: "hatsune_miku".to_string(),
+                        category: Some(TagCategory::Character),
+                        mode: seiri_db::SmartAlbumChipMode::Include,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        drop(db);
+
+        let mut settings = Settings::default();
+        settings.library.roots = roots;
+        let tab = TabState::new(1, NavSection::AllMedia, seiri_core::GalleryLayoutMode::Grid);
+        let qsnap = query_snapshot(&db_path, &settings, &tab).unwrap();
+        assert_eq!(qsnap.smart_albums.len(), 1);
+        assert_eq!(qsnap.smart_albums[0].album.id, sa.id);
+        assert_eq!(qsnap.smart_albums[0].item_count, 1);
+
+        // Suggested list excludes tags already saved as a Smart Album
+        let (_, suggested_after) = load_smart_albums_bundle(&db_path).unwrap();
+        assert!(!suggested_after.iter().any(|s| s.tag_name == "hatsune miku"));
+
+        // Cleanup scan classifies Tiny, Corrupt, Screenshot, Orphaned .txt, and Empty folder
+        let cancel = AtomicBool::new(false);
+        let clean = run_cleanup_scan(&db_path, 400, 25 * 1024 * 1024, &cancel).unwrap();
+        assert_eq!(
+            clean
+                .counts_by_cat
+                .get(&CleanupCategory::Tiny)
+                .map(|v| v.0)
+                .unwrap_or(0),
+            1
+        );
+        assert_eq!(
+            clean
+                .counts_by_cat
+                .get(&CleanupCategory::Screenshot)
+                .map(|v| v.0)
+                .unwrap_or(0),
+            1
+        );
+        assert_eq!(
+            clean
+                .counts_by_cat
+                .get(&CleanupCategory::Corrupt)
+                .map(|v| v.0)
+                .unwrap_or(0),
+            1
+        );
+        assert_eq!(
+            clean
+                .counts_by_cat
+                .get(&CleanupCategory::OrphanedSidecar)
+                .map(|v| v.0)
+                .unwrap_or(0),
+            1
+        );
+        assert_eq!(
+            clean
+                .counts_by_cat
+                .get(&CleanupCategory::EmptyFolder)
+                .map(|v| v.0)
+                .unwrap_or(0),
+            1
+        );
+
+        // Recycle orphan sidecar + empty folder + tiny screenshot (paired sidecar moves along!)
+        let orphan_item = clean
+            .items
+            .iter()
+            .find(|c| c.category == CleanupCategory::OrphanedSidecar)
+            .unwrap();
+        let empty_item = clean
+            .items
+            .iter()
+            .find(|c| c.category == CleanupCategory::EmptyFolder)
+            .unwrap();
+        let shot_item = clean
+            .items
+            .iter()
+            .find(|c| c.category == CleanupCategory::Screenshot)
+            .unwrap();
+        let (items_n, files_n) = recycle_cleanup_candidates(
+            &db_path,
+            &[
+                (
+                    orphan_item.media_id,
+                    orphan_item.path.clone(),
+                    orphan_item.is_dir,
+                ),
+                (
+                    empty_item.media_id,
+                    empty_item.path.clone(),
+                    empty_item.is_dir,
+                ),
+                (shot_item.media_id, shot_item.path.clone(), shot_item.is_dir),
+            ],
+        )
+        .unwrap();
+        assert_eq!(items_n, 3);
+        assert_eq!(files_n, 4); // orphan.txt + empty_folder + Screenshot_tiny.png + Screenshot_tiny.txt
+        assert!(!orphan_txt.exists());
+        assert!(!empty_dir.exists());
+        assert!(!tiny_shot.exists());
+        assert!(!tiny_txt.exists());
 
         let _ = std::fs::remove_dir_all(dir);
     }

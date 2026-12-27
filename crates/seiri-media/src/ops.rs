@@ -153,27 +153,35 @@ fn recycle_to_trash(paths: &[PathBuf], trash: &TrashLayout) -> Result<DeleteRepo
     fs::create_dir_all(trash.files_dir())?;
     fs::create_dir_all(trash.info_dir())?;
     for path in paths {
-        if !path.is_file() {
+        if !path.is_file() && !path.is_dir() {
             return Err(MediaError::message(format!(
-                "{} is not a file",
+                "{} is neither a file nor a directory",
                 path.display()
             )));
         }
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "file".to_string());
+            .unwrap_or_else(|| "item".to_string());
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         let stored = format!("{stamp}-{name}");
         let dest = trash.files_dir().join(&stored);
-        fs::rename(path, &dest).or_else(|_| {
-            fs::copy(path, &dest)?;
-            fs::remove_file(path)?;
-            Ok::<(), std::io::Error>(())
-        })?;
+        if path.is_dir() {
+            fs::rename(path, &dest).or_else(|_| {
+                copy_dir_all(path, &dest)?;
+                fs::remove_dir_all(path)?;
+                Ok::<(), std::io::Error>(())
+            })?;
+        } else {
+            fs::rename(path, &dest).or_else(|_| {
+                fs::copy(path, &dest)?;
+                fs::remove_file(path)?;
+                Ok::<(), std::io::Error>(())
+            })?;
+        }
         let info = format!(
             "[Trash Info]\nPath={}\nDeletionDate={}\n",
             path.display(),
@@ -185,6 +193,21 @@ fn recycle_to_trash(paths: &[PathBuf], trash: &TrashLayout) -> Result<DeleteRepo
         recycled: paths.len(),
         deleted: 0,
     })
+}
+
+#[cfg(not(windows))]
+fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &dst.join(entry.file_name()))?;
+        } else {
+            fs::copy(entry.path(), dst.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Collect existing media file paths and any matching adjacent `.txt` sidecars,
@@ -218,6 +241,38 @@ pub fn recycle_media_with_sidecars(
     trash: &TrashLayout,
 ) -> Result<DeleteReport, MediaError> {
     let targets = collect_media_and_sidecar_paths(media_paths);
+    let mut total = DeleteReport::default();
+    for chunk in targets.chunks(100) {
+        let report = delete_paths(chunk, DeleteMode::Recycle, None, trash)?;
+        total.recycled += report.recycled;
+        total.deleted += report.deleted;
+    }
+    Ok(total)
+}
+
+/// Move verified empty directories to the Recycle Bin (`DeleteMode::Recycle`).
+///
+/// Skips any directory that still contains files anywhere in its subtree so non-empty folders
+/// are never swept accidentally. Never performs permanent deletion.
+///
+/// # Errors
+///
+/// Returns [`MediaError`] if recycling fails.
+pub fn recycle_empty_directories(
+    dirs: &[PathBuf],
+    trash: &TrashLayout,
+) -> Result<DeleteReport, MediaError> {
+    let mut seen = std::collections::HashSet::new();
+    let mut targets = Vec::new();
+    for raw in dirs {
+        let clean = seiri_core::strip_verbatim_path(raw);
+        if clean.is_dir()
+            && crate::cleanup::is_dir_subtree_empty(&clean)
+            && seen.insert(clean.clone())
+        {
+            targets.push(clean);
+        }
+    }
     let mut total = DeleteReport::default();
     for chunk in targets.chunks(100) {
         let report = delete_paths(chunk, DeleteMode::Recycle, None, trash)?;

@@ -14,6 +14,10 @@ mod lightbox;
 #[cfg(windows)]
 mod menu;
 #[cfg(windows)]
+mod organize_cleanup;
+#[cfg(windows)]
+mod organize_smart_albums;
+#[cfg(windows)]
 mod organize_view;
 #[cfg(windows)]
 mod preview_pane;

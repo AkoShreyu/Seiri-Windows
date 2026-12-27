@@ -93,6 +93,12 @@ CREATE TABLE IF NOT EXISTS ignored_duplicate_pairs (
     PRIMARY KEY (media_id_a, media_id_b),
     CHECK (media_id_a < media_id_b)
 );
+CREATE TABLE IF NOT EXISTS smart_albums (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL UNIQUE,
+    query_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS ix_media_taken ON media(taken_at);
 CREATE INDEX IF NOT EXISTS ix_media_kind ON media(kind);
 CREATE INDEX IF NOT EXISTS ix_media_rel ON media(rel_path);
@@ -213,6 +219,12 @@ fn migrate_v5_to_v6(conn: &Connection) -> Result<(), DbError> {
             ignored_at TEXT NOT NULL,
             PRIMARY KEY (media_id_a, media_id_b),
             CHECK (media_id_a < media_id_b)
+        );
+        CREATE TABLE IF NOT EXISTS smart_albums (
+            id         INTEGER PRIMARY KEY,
+            name       TEXT NOT NULL UNIQUE,
+            query_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
         );",
     )?;
     rebuild_media_tags(&tx)?;

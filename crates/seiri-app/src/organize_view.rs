@@ -1,5 +1,6 @@
-//! Organize tab (`Phase B1`): Exact Duplicates, Perceptual Hash Near-Duplicates,
-//! Side-by-Side Review, and Safe Paired-Sidecar Recycling.
+//! Organize tab (`Phase B1` + `Phase B2`): Exact Duplicates, Perceptual Hash Near-Duplicates,
+//! CLIP Visual Similar Images, Side-by-Side Review, Cleanup Finders, Smart Albums,
+//! and Safe Paired-Sidecar Recycling.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -8,22 +9,33 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, AppContext as _, Context, ImageFrame, InteractiveElement, IntoElement, MouseButton,
-    ObjectFit, ParentElement, RenderImage, Role, ScrollHandle, StatefulInteractiveElement, Styled,
-    StyledImage as _, Window, canvas, div, hsla, img, px,
+    AnyElement, AppContext as _, Context, Entity, ImageFrame, InteractiveElement, IntoElement,
+    MouseButton, ObjectFit, ParentElement, RenderImage, Role, ScrollHandle,
+    StatefulInteractiveElement, Styled, StyledImage as _, Window, canvas, div, hsla, img, px,
 };
-use seiri_db::{DuplicateItem, ExactDuplicateGroup, phash_distance, similarity_percent};
+use seiri_core::Rating;
+use seiri_db::{
+    DuplicateItem, ExactDuplicateGroup, SmartAlbumChip, SmartAlbumChipMode, SmartAlbumMediaType,
+    TagSuggestion, phash_distance, similarity_percent,
+};
 use seiri_media::decode_preview_frames;
+use seiri_tagger::catalog::{is_model_installed, merged_catalog};
+use seiri_tagger::models_directory;
+use seiri_ui::input::InputState;
 use seiri_ui::scrollbar::{Scrollbar, ScrollbarMode};
 use seiri_ui::tokens::{BORDER, icon, radius, space, typography};
 use seiri_ui::{FluentBuilder as _, Icon, IconName, Palette, h_flex, v_flex};
 
-use crate::settings_view::action_chip;
+use crate::organize_cleanup::render_cleanup_tab;
+use crate::organize_smart_albums::render_smart_albums_tab;
+use crate::settings_view::{SettingsSection, action_chip};
 use crate::shell::SeiriShell;
+use crate::tagging_view::ActiveTaggerJob;
 use seiri_app::library::{
-    OrganizeSnapshot, PhashScanProgress, compute_missing_phashes, duplicate_abs_path,
-    duplicate_to_media_item, ignore_near_duplicate_group, load_organize_snapshot,
-    recycle_organize_items,
+    CleanupCategory, CleanupScanResult, OrganizeSnapshot, PhashScanProgress,
+    compute_missing_phashes, duplicate_abs_path, duplicate_to_media_item,
+    ignore_near_duplicate_group, load_organize_snapshot, load_similar_groups_only,
+    recycle_cleanup_candidates,
 };
 use seiri_app::state::{NavSection, format_bytes, format_count};
 use seiri_app::thumb_cache::rgba_to_bgra;
@@ -33,12 +45,22 @@ pub(crate) enum OrganizeTab {
     #[default]
     ExactDuplicates,
     NearDuplicates,
+    Similar,
+    Cleanup,
+    SmartAlbums,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DuplicateReviewKind {
+    NearDuplicate,
+    SimilarImage,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct OrganizeConfirmRecycle {
     pub title: String,
-    pub items: Vec<(i64, PathBuf)>,
+    /// `(optional_media_id, path, is_dir)`
+    pub targets: Vec<(Option<i64>, PathBuf, bool)>,
     pub total_bytes: u64,
 }
 
@@ -49,18 +71,47 @@ pub(crate) struct OrganizeUiState {
     pub recycling: bool,
     pub exact_keep_overrides: HashMap<String, HashSet<i64>>,
     pub near_threshold: u32,
+    pub similar_threshold: f32,
+    pub similar_loading: bool,
     pub phash_scanning: bool,
     pub phash_progress: Option<PhashScanProgress>,
     pub phash_cancel: Option<Arc<AtomicBool>>,
-    pub review_group_idx: Option<usize>,
+    pub review_target: Option<(DuplicateReviewKind, usize)>,
     pub review_images: HashMap<i64, Arc<RenderImage>>,
     pub review_loaded_key: Option<String>,
     pub confirm_recycle: Option<OrganizeConfirmRecycle>,
+    pub cleanup_scanning: bool,
+    pub cleanup_cancel: Option<Arc<AtomicBool>>,
+    pub cleanup_result: Option<CleanupScanResult>,
+    pub cleanup_category: CleanupCategory,
+    pub cleanup_tiny_edge_px: u32,
+    pub cleanup_huge_min_mb: u64,
+    pub cleanup_selected_keys: HashSet<String>,
+    pub sa_builder_open: bool,
+    pub sa_name_input: Entity<InputState>,
+    pub sa_tag_input: Entity<InputState>,
+    pub sa_tag_draft: String,
+    pub sa_tag_polarity: SmartAlbumChipMode,
+    pub sa_tag_suggestions: Vec<TagSuggestion>,
+    pub sa_chips: Vec<SmartAlbumChip>,
+    pub sa_rating: Option<Rating>,
+    pub sa_media_type: Option<SmartAlbumMediaType>,
+    pub sa_favorites_only: bool,
+    pub sa_preview_count: usize,
+    pub sa_renaming_id: Option<i64>,
+    pub sa_rename_input: Entity<InputState>,
     pub scroll: ScrollHandle,
 }
 
-impl Default for OrganizeUiState {
-    fn default() -> Self {
+impl OrganizeUiState {
+    pub fn new(window: &mut Window, cx: &mut Context<SeiriShell>) -> Self {
+        let sa_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Miku Blue Hair"));
+        let sa_tag_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Type tag name (supports -exclude, ~any, character:)…")
+        });
+        let sa_rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("Album name…"));
         Self {
             active_tab: OrganizeTab::ExactDuplicates,
             snapshot: OrganizeSnapshot::default(),
@@ -68,19 +119,39 @@ impl Default for OrganizeUiState {
             recycling: false,
             exact_keep_overrides: HashMap::new(),
             near_threshold: 6,
+            similar_threshold: 0.90,
+            similar_loading: false,
             phash_scanning: false,
             phash_progress: None,
             phash_cancel: None,
-            review_group_idx: None,
+            review_target: None,
             review_images: HashMap::new(),
             review_loaded_key: None,
             confirm_recycle: None,
+            cleanup_scanning: false,
+            cleanup_cancel: None,
+            cleanup_result: None,
+            cleanup_category: CleanupCategory::Tiny,
+            cleanup_tiny_edge_px: 400,
+            cleanup_huge_min_mb: 25,
+            cleanup_selected_keys: HashSet::new(),
+            sa_builder_open: false,
+            sa_name_input,
+            sa_tag_input,
+            sa_tag_draft: String::new(),
+            sa_tag_polarity: SmartAlbumChipMode::Include,
+            sa_tag_suggestions: Vec::new(),
+            sa_chips: Vec::new(),
+            sa_rating: None,
+            sa_media_type: None,
+            sa_favorites_only: false,
+            sa_preview_count: 0,
+            sa_renaming_id: None,
+            sa_rename_input,
             scroll: ScrollHandle::new(),
         }
     }
-}
 
-impl OrganizeUiState {
     pub fn clear_review_images(&mut self, cx: &mut Context<SeiriShell>) {
         self.review_loaded_key = None;
         if self.review_images.is_empty() {
@@ -99,12 +170,15 @@ impl SeiriShell {
     pub(crate) fn refresh_organize_snapshot(&mut self, cx: &mut Context<Self>) {
         let db_path = self.db_path.clone();
         let threshold = self.organize_ui.near_threshold;
+        let sim_threshold = self.organize_ui.similar_threshold;
         self.organize_ui.loading = true;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let res = cx
-                .background_spawn(async move { load_organize_snapshot(&db_path, threshold) })
+                .background_spawn(async move {
+                    load_organize_snapshot(&db_path, threshold, sim_threshold)
+                })
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 shell.organize_ui.loading = false;
@@ -120,24 +194,69 @@ impl SeiriShell {
                             .exact_keep_overrides
                             .retain(|k, _| valid_hashes.contains(k));
 
-                        if let Some(ix) = shell.organize_ui.review_group_idx {
-                            if snap.near_groups.is_empty() {
-                                shell.organize_ui.review_group_idx = None;
+                        if let Some((kind, ix)) = shell.organize_ui.review_target {
+                            let len = match kind {
+                                DuplicateReviewKind::NearDuplicate => snap.near_groups.len(),
+                                DuplicateReviewKind::SimilarImage => snap.similar_groups.len(),
+                            };
+                            if len == 0 {
+                                shell.organize_ui.review_target = None;
                                 shell.organize_ui.clear_review_images(cx);
                             } else {
-                                let clamped = ix.min(snap.near_groups.len() - 1);
-                                shell.organize_ui.review_group_idx = Some(clamped);
+                                shell.organize_ui.review_target = Some((kind, ix.min(len - 1)));
                             }
                         }
+                        shell.snapshot.smart_albums = snap.smart_albums.clone();
                         shell.organize_ui.snapshot = snap;
                         if matches!(shell.current_tab().section, NavSection::Organize)
-                            && shell.organize_ui.review_group_idx.is_some()
+                            && shell.organize_ui.review_target.is_some()
                         {
                             shell.ensure_review_images_loaded(cx);
                         }
                     }
                     Err(err) => {
                         shell.status_notice = Some(format!("Organize load error: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_similar_groups(&mut self, cx: &mut Context<Self>) {
+        let db_path = self.db_path.clone();
+        let threshold = self.organize_ui.similar_threshold;
+        self.organize_ui.similar_loading = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { load_similar_groups_only(&db_path, threshold) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.organize_ui.similar_loading = false;
+                match res {
+                    Ok((indexed, total, groups)) => {
+                        shell.organize_ui.snapshot.clip_indexed = indexed;
+                        shell.organize_ui.snapshot.clip_total = total;
+                        shell.organize_ui.snapshot.similar_groups = groups;
+                        if let Some((DuplicateReviewKind::SimilarImage, ix)) =
+                            shell.organize_ui.review_target
+                        {
+                            let len = shell.organize_ui.snapshot.similar_groups.len();
+                            if len == 0 {
+                                shell.organize_ui.review_target = None;
+                                shell.organize_ui.clear_review_images(cx);
+                            } else {
+                                shell.organize_ui.review_target =
+                                    Some((DuplicateReviewKind::SimilarImage, ix.min(len - 1)));
+                                shell.ensure_review_images_loaded(cx);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        shell.status_notice = Some(format!("Similarity cluster error: {err}"));
                     }
                 }
                 cx.notify();
@@ -237,35 +356,53 @@ impl SeiriShell {
         cx.notify();
     }
 
-    pub(crate) fn open_near_review(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if idx >= self.organize_ui.snapshot.near_groups.len() {
+    pub(crate) fn open_review(
+        &mut self,
+        kind: DuplicateReviewKind,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let len = match kind {
+            DuplicateReviewKind::NearDuplicate => self.organize_ui.snapshot.near_groups.len(),
+            DuplicateReviewKind::SimilarImage => self.organize_ui.snapshot.similar_groups.len(),
+        };
+        if idx >= len {
             return;
         }
-        self.organize_ui.review_group_idx = Some(idx);
+        self.organize_ui.review_target = Some((kind, idx));
         self.organize_ui.clear_review_images(cx);
         self.ensure_review_images_loaded(cx);
         cx.notify();
     }
 
-    pub(crate) fn close_near_review(&mut self, cx: &mut Context<Self>) {
-        self.organize_ui.review_group_idx = None;
+    pub(crate) fn close_review(&mut self, cx: &mut Context<Self>) {
+        self.organize_ui.review_target = None;
         self.organize_ui.clear_review_images(cx);
         cx.notify();
     }
 
     pub(crate) fn ensure_review_images_loaded(&mut self, cx: &mut Context<Self>) {
-        let Some(idx) = self.organize_ui.review_group_idx else {
+        let Some((kind, idx)) = self.organize_ui.review_target else {
             return;
         };
-        let Some(group) = self.organize_ui.snapshot.near_groups.get(idx) else {
-            return;
+        let (key, group_items): (String, &[DuplicateItem]) = match kind {
+            DuplicateReviewKind::NearDuplicate => {
+                let Some(g) = self.organize_ui.snapshot.near_groups.get(idx) else {
+                    return;
+                };
+                (g.group_key.clone(), &g.items)
+            }
+            DuplicateReviewKind::SimilarImage => {
+                let Some(g) = self.organize_ui.snapshot.similar_groups.get(idx) else {
+                    return;
+                };
+                (g.group_key.clone(), &g.items)
+            }
         };
-        let key = group.group_key.clone();
         if self.organize_ui.review_loaded_key.as_deref() == Some(&key) {
             return;
         }
-        let targets: Vec<(i64, PathBuf)> = group
-            .items
+        let targets: Vec<(i64, PathBuf)> = group_items
             .iter()
             .take(4)
             .filter_map(|it| {
@@ -337,7 +474,6 @@ impl SeiriShell {
                 set
             });
         if entry.contains(&media_id) {
-            // Keep at least one item in the group.
             if entry.len() > 1 {
                 entry.remove(&media_id);
             } else {
@@ -355,16 +491,29 @@ impl SeiriShell {
         items: Vec<(i64, PathBuf, u64)>,
         cx: &mut Context<Self>,
     ) {
-        if items.is_empty() {
+        let total_bytes = items.iter().map(|(_, _, b)| *b).sum();
+        let targets = items
+            .into_iter()
+            .map(|(id, p, _)| (Some(id), p, false))
+            .collect();
+        self.request_recycle_confirm_targets(title, targets, total_bytes, cx);
+    }
+
+    pub(crate) fn request_recycle_confirm_targets(
+        &mut self,
+        title: String,
+        targets: Vec<(Option<i64>, PathBuf, bool)>,
+        total_bytes: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if targets.is_empty() {
             self.status_notice = Some("No items marked for Recycle Bin".to_string());
             cx.notify();
             return;
         }
-        let total_bytes = items.iter().map(|(_, _, b)| *b).sum();
-        let pairs = items.into_iter().map(|(id, p, _)| (id, p)).collect();
         self.organize_ui.confirm_recycle = Some(OrganizeConfirmRecycle {
             title,
-            items: pairs,
+            targets,
             total_bytes,
         });
         cx.notify();
@@ -374,25 +523,48 @@ impl SeiriShell {
         let Some(confirm) = self.organize_ui.confirm_recycle.take() else {
             return;
         };
-        if self.organize_ui.recycling || confirm.items.is_empty() {
+        if self.organize_ui.recycling || confirm.targets.is_empty() {
             return;
         }
         self.organize_ui.recycling = true;
         cx.notify();
 
         let db_path = self.db_path.clone();
-        let items = confirm.items;
+        let targets = confirm.targets;
+        let recycled_paths: HashSet<PathBuf> = targets
+            .iter()
+            .map(|(_, p, _)| seiri_core::strip_verbatim_path(p))
+            .collect();
         cx.spawn(async move |this, cx| {
             let res = cx
-                .background_spawn(async move { recycle_organize_items(&db_path, &items) })
+                .background_spawn(async move { recycle_cleanup_candidates(&db_path, &targets) })
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 shell.organize_ui.recycling = false;
                 match res {
                     Ok((removed_items, recycled_files)) => {
                         shell.status_notice = Some(format!(
-                            "Moved {removed_items} item(s) ({recycled_files} total file(s) incl. sidecars) to Recycle Bin"
+                            "Moved {removed_items} item(s) ({recycled_files} total file(s)/folder(s) incl. sidecars) to Recycle Bin"
                         ));
+                        // Prune recycled entries out of any open Cleanup scan immediately.
+                        if let Some(ref mut clean) = shell.organize_ui.cleanup_result {
+                            clean.items.retain(|it| !recycled_paths.contains(&it.path));
+                            clean.counts_by_cat.clear();
+                            for &cat in CleanupCategory::ALL {
+                                clean.counts_by_cat.insert(cat, (0, 0));
+                            }
+                            for it in &clean.items {
+                                let e = clean.counts_by_cat.entry(it.category).or_insert((0, 0));
+                                e.0 += 1;
+                                e.1 = e.1.saturating_add(it.byte_size);
+                            }
+                            let valid: HashSet<String> =
+                                clean.items.iter().map(|i| i.key.clone()).collect();
+                            shell
+                                .organize_ui
+                                .cleanup_selected_keys
+                                .retain(|k| valid.contains(k));
+                        }
                     }
                     Err(err) => {
                         shell.status_notice = Some(format!("Recycle failed: {err}"));
@@ -407,11 +579,26 @@ impl SeiriShell {
         .detach();
     }
 
-    pub(crate) fn ignore_near_group_at(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(group) = self.organize_ui.snapshot.near_groups.get(idx) else {
-            return;
+    pub(crate) fn ignore_review_group(
+        &mut self,
+        kind: DuplicateReviewKind,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let ids: Vec<i64> = match kind {
+            DuplicateReviewKind::NearDuplicate => {
+                let Some(g) = self.organize_ui.snapshot.near_groups.get(idx) else {
+                    return;
+                };
+                g.items.iter().map(|it| it.media_id).collect()
+            }
+            DuplicateReviewKind::SimilarImage => {
+                let Some(g) = self.organize_ui.snapshot.similar_groups.get(idx) else {
+                    return;
+                };
+                g.items.iter().map(|it| it.media_id).collect()
+            }
         };
-        let ids: Vec<i64> = group.items.iter().map(|it| it.media_id).collect();
         let db_path = self.db_path.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -420,7 +607,14 @@ impl SeiriShell {
             let _ = this.update(cx, |shell, cx| {
                 match res {
                     Ok(()) => {
-                        shell.status_notice = Some("Marked group as not duplicates".to_string());
+                        shell.status_notice = Some(match kind {
+                            DuplicateReviewKind::NearDuplicate => {
+                                "Marked group as not duplicates".to_string()
+                            }
+                            DuplicateReviewKind::SimilarImage => {
+                                "Ignored similarity group".to_string()
+                            }
+                        });
                         shell.organize_ui.clear_review_images(cx);
                         shell.refresh_organize_snapshot(cx);
                     }
@@ -479,6 +673,13 @@ pub(crate) fn render_organize_view(
 ) -> AnyElement {
     let exact_count = shell.organize_ui.snapshot.exact_groups.len();
     let near_count = shell.organize_ui.snapshot.near_groups.len();
+    let sim_count = shell.organize_ui.snapshot.similar_groups.len();
+    let clean_count = shell
+        .organize_ui
+        .cleanup_result
+        .as_ref()
+        .map(|r| r.items.len());
+    let sa_count = shell.organize_ui.snapshot.smart_albums.len();
     let active_tab = shell.organize_ui.active_tab;
 
     let subnav = h_flex()
@@ -493,7 +694,7 @@ pub(crate) fn render_organize_view(
             p,
             cx.listener(|this, _, _, cx| {
                 this.organize_ui.active_tab = OrganizeTab::ExactDuplicates;
-                this.close_near_review(cx);
+                this.close_review(cx);
             }),
         ))
         .child(subtab_pill(
@@ -504,43 +705,75 @@ pub(crate) fn render_organize_view(
             p,
             cx.listener(|this, _, _, cx| {
                 this.organize_ui.active_tab = OrganizeTab::NearDuplicates;
-                cx.notify();
+                this.close_review(cx);
             }),
         ))
         .child(subtab_pill(
-            "org-tab-similar-soon",
-            "Similar".to_string(),
+            "org-tab-similar",
+            format!("Similar ({})", format_count(sim_count)),
+            active_tab == OrganizeTab::Similar,
             false,
-            true,
             p,
-            |_, _, _| {},
+            cx.listener(|this, _, _, cx| {
+                this.organize_ui.active_tab = OrganizeTab::Similar;
+                this.close_review(cx);
+            }),
         ))
         .child(subtab_pill(
-            "org-tab-cleanup-soon",
-            "Cleanup".to_string(),
+            "org-tab-cleanup",
+            match clean_count {
+                Some(n) => format!("Cleanup ({})", format_count(n)),
+                None => "Cleanup".to_string(),
+            },
+            active_tab == OrganizeTab::Cleanup,
             false,
-            true,
             p,
-            |_, _, _| {},
+            cx.listener(|this, _, _, cx| {
+                this.organize_ui.active_tab = OrganizeTab::Cleanup;
+                this.close_review(cx);
+            }),
         ))
         .child(subtab_pill(
-            "org-tab-smart-soon",
-            "Smart Albums".to_string(),
+            "org-tab-smart",
+            format!("Smart Albums ({})", format_count(sa_count)),
+            active_tab == OrganizeTab::SmartAlbums,
             false,
-            true,
             p,
-            |_, _, _| {},
+            cx.listener(|this, _, _, cx| {
+                this.organize_ui.active_tab = OrganizeTab::SmartAlbums;
+                this.close_review(cx);
+                this.refresh_smart_albums(cx);
+            }),
         ));
 
     let body: AnyElement = match active_tab {
         OrganizeTab::ExactDuplicates => render_exact_duplicates(shell, p, cx),
         OrganizeTab::NearDuplicates => {
-            if let Some(review_ix) = shell.organize_ui.review_group_idx {
-                render_near_side_by_side(shell, review_ix, p, cx)
+            if let Some((DuplicateReviewKind::NearDuplicate, review_ix)) =
+                shell.organize_ui.review_target
+            {
+                render_similarity_review(
+                    shell,
+                    DuplicateReviewKind::NearDuplicate,
+                    review_ix,
+                    p,
+                    cx,
+                )
             } else {
                 render_near_duplicates_list(shell, p, cx)
             }
         }
+        OrganizeTab::Similar => {
+            if let Some((DuplicateReviewKind::SimilarImage, review_ix)) =
+                shell.organize_ui.review_target
+            {
+                render_similarity_review(shell, DuplicateReviewKind::SimilarImage, review_ix, p, cx)
+            } else {
+                render_similar_tab(shell, p, cx)
+            }
+        }
+        OrganizeTab::Cleanup => render_cleanup_tab(shell, p, cx),
+        OrganizeTab::SmartAlbums => render_smart_albums_tab(shell, p, cx),
     };
 
     let content = v_flex()
@@ -573,7 +806,7 @@ pub(crate) fn render_organize_view(
                                     div()
                                         .text_xs()
                                         .text_color(p.text_secondary)
-                                        .child("Find exact and near-duplicate media safely. Removed files and .txt sidecars move to the Recycle Bin."),
+                                        .child("Find exact, near-duplicate, and visually similar media, clean up clutter, and curate Smart Albums. Removed files move to the Recycle Bin."),
                                 ),
                         )
                         .child(action_chip(
@@ -973,7 +1206,6 @@ fn render_near_duplicates_list(
     let scanning = shell.organize_ui.phash_scanning;
     let threshold = shell.organize_ui.near_threshold;
     let groups = shell.organize_ui.snapshot.near_groups.clone();
-    let folder_roots = shell.organize_ui.snapshot.folder_roots.clone();
     let potential_bytes: u64 = groups.iter().map(|g| g.reclaimable_bytes).sum();
     let thumb_edge = shell.settings.gallery.thumbnail_px;
 
@@ -1255,194 +1487,693 @@ fn render_near_duplicates_list(
 
     for (g_ix, group) in groups.iter().take(100).enumerate() {
         let sim_pct = similarity_percent(group.max_distance);
-        let mut thumbs_row = h_flex().gap(px(8.)).items_center();
-        for item in group.items.iter().take(4) {
-            let abs = duplicate_abs_path(item, &folder_roots);
-            let media_stub = duplicate_to_media_item(item);
-            let thumb = shell.thumb_cache.as_ref().and_then(|cache| {
-                cache.update(cx, |c, cx| {
-                    c.get_or_request(&media_stub, abs.as_deref(), thumb_edge, cx)
-                })
-            });
-            let is_best = item.media_id == group.best_media_id;
-            thumbs_row = thumbs_row.child(
-                div()
-                    .relative()
-                    .size(px(64.))
-                    .rounded(radius::SMALL)
-                    .overflow_hidden()
-                    .bg(p.hover)
-                    .border(BORDER)
-                    .border_color(if is_best {
-                        hsla(0.36, 0.55, 0.55, 0.7)
-                    } else {
-                        p.border
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(match thumb {
-                        Some(im) => img(im)
-                            .size_full()
-                            .object_fit(ObjectFit::Cover)
-                            .into_any_element(),
-                        None => Icon::new(IconName::FileImage)
-                            .size(icon::MD)
-                            .text_color(p.text_tertiary)
-                            .into_any_element(),
-                    })
-                    .when(is_best, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .bottom(px(3.))
-                                .left(px(3.))
-                                .px(px(4.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(hsla(0.36, 0.60, 0.25, 0.88))
-                                .text_xs()
-                                .text_color(hsla(0.36, 0.75, 0.78, 1.0))
-                                .child("Best"),
-                        )
-                    }),
-            );
-        }
-
-        let summary_names: String = group
-            .items
-            .iter()
-            .take(3)
-            .map(|it| {
-                let res = match (it.width, it.height) {
-                    (Some(w), Some(h)) => format!("{w}×{h}"),
-                    _ => "—".to_string(),
-                };
-                format!("{} ({res}, {})", it.file_name, format_bytes(it.byte_size))
-            })
-            .collect::<Vec<_>>()
-            .join("  •  ");
-
-        stack = stack.child(
-            h_flex()
-                .id(("org-near-card", g_ix))
-                .p(px(12.))
-                .gap(px(12.))
-                .justify_between()
-                .items_center()
-                .rounded(radius::MEDIUM)
-                .bg(p.card_bg)
-                .border(BORDER)
-                .border_color(p.border)
-                .cursor_pointer()
-                .hover(|s| s.bg(p.hover.opacity(0.6)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_near_review(g_ix, cx);
-                }))
-                .child(thumbs_row)
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(4.))
-                        .child(
-                            h_flex()
-                                .gap(px(8.))
-                                .items_center()
-                                .child(
-                                    div()
-                                        .px(px(7.))
-                                        .py(px(2.))
-                                        .rounded(px(8.))
-                                        .bg(p.selection)
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(p.accent)
-                                        .child(format!("{sim_pct}% similar")),
-                                )
-                                .child(div().text_xs().text_color(p.text_secondary).child(
-                                    format!(
-                                    "{} candidates • {} reclaimable",
-                                    group.items.len(),
-                                    format_bytes(
-                                        i64::try_from(group.reclaimable_bytes).unwrap_or(i64::MAX)
-                                    )
-                                ),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text_tertiary)
-                                .truncate()
-                                .child(summary_names),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap(px(6.))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(org_action_btn(
-                            ("org-near-ignore", g_ix),
-                            "Ignore",
-                            IconName::EyeOff,
-                            false,
-                            false,
-                            p,
-                            cx.listener(move |this, _, _, cx| {
-                                this.ignore_near_group_at(g_ix, cx);
-                            }),
-                        ))
-                        .child(org_action_btn(
-                            ("org-near-review", g_ix),
-                            "Review",
-                            IconName::Columns2,
-                            true,
-                            false,
-                            p,
-                            cx.listener(move |this, _, _, cx| {
-                                this.open_near_review(g_ix, cx);
-                            }),
-                        )),
-                ),
-        );
+        stack = stack.child(render_similarity_group_card(
+            shell,
+            DuplicateReviewKind::NearDuplicate,
+            g_ix,
+            format!("{sim_pct}% similar"),
+            group.best_media_id,
+            group.reclaimable_bytes,
+            &group.items,
+            thumb_edge,
+            p,
+            cx,
+        ));
     }
 
     stack.into_any_element()
 }
 
-fn render_near_side_by_side(
+fn render_similar_tab(
     shell: &mut SeiriShell,
+    p: &Palette,
+    cx: &mut Context<SeiriShell>,
+) -> AnyElement {
+    let indexed = shell.organize_ui.snapshot.clip_indexed;
+    let total = shell.organize_ui.snapshot.clip_total;
+    let groups = shell.organize_ui.snapshot.similar_groups.clone();
+    let threshold = shell.organize_ui.similar_threshold.clamp(0.82, 0.98);
+    let sim_loading = shell.organize_ui.similar_loading;
+    let thumb_edge = shell.settings.gallery.thumbnail_px;
+    let potential_bytes: u64 = groups.iter().map(|g| g.reclaimable_bytes).sum();
+
+    let models_dir = models_directory(&seiri_app::data_directory());
+    let catalog = merged_catalog(&shell.settings.tagger.custom_models);
+    let clip_entry = catalog
+        .iter()
+        .find(|m| m.id == "clip-vit-b32-openai")
+        .cloned();
+    let clip_installed = clip_entry
+        .as_ref()
+        .is_some_and(|e| is_model_installed(&models_dir, e));
+    let clip_downloading = shell
+        .tagger_ui
+        .downloads
+        .get("clip-vit-b32-openai")
+        .cloned();
+    let clip_job_running = shell.tagger_ui.running_job == Some(ActiveTaggerJob::ClipEmbedding);
+    let any_tagger_busy = shell.tagger_ui.running_job.is_some();
+    let unindexed = total.saturating_sub(indexed);
+
+    let thresh_label = if threshold >= 0.94 {
+        format!("Strict ({:.2})", threshold)
+    } else if threshold >= 0.88 {
+        format!("Balanced ({:.2})", threshold)
+    } else {
+        format!("Broad ({:.2})", threshold)
+    };
+
+    let track_bounds = std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::default()));
+    let track_paint = track_bounds.clone();
+    let frac = ((threshold - 0.82) / 0.16).clamp(0.0, 1.0);
+
+    let status_headline = if let Some(ref dl) = clip_downloading {
+        let bytes = format_bytes(i64::try_from(dl.received).unwrap_or(i64::MAX));
+        match dl.total {
+            Some(t) if t > 0 => {
+                let pct = ((dl.received as f64 / t as f64) * 100.0).clamp(0.0, 100.0);
+                format!("Downloading CLIP ViT-B/32: {bytes} ({pct:.0}%)")
+            }
+            _ => format!("Downloading CLIP ViT-B/32: {bytes}"),
+        }
+    } else if clip_job_running && let Some(ref prog) = shell.tagger_ui.progress {
+        format!(
+            "Computing CLIP embeddings • {} / {}",
+            format_count(prog.done),
+            format_count(prog.total)
+        )
+    } else {
+        format!(
+            "{} of {} images indexed for similarity • {} similar group{}",
+            format_count(indexed),
+            format_count(total),
+            format_count(groups.len()),
+            if groups.len() == 1 { "" } else { "s" }
+        )
+    };
+
+    let status_subline = if !clip_installed && clip_downloading.is_none() {
+        "Download CLIP ViT-B/32 (~340 MB) to enable semantic visual similarity clustering."
+            .to_string()
+    } else if clip_job_running {
+        shell
+            .tagger_ui
+            .progress
+            .as_ref()
+            .map(|pr| pr.current_file.clone())
+            .unwrap_or_default()
+    } else if sim_loading {
+        "Clustering visual embeddings in background…".to_string()
+    } else {
+        format!(
+            "{} potential savings • Click any group for side-by-side comparison",
+            format_bytes(i64::try_from(potential_bytes).unwrap_or(i64::MAX))
+        )
+    };
+
+    let mut controls_card = v_flex()
+        .max_w(px(980.))
+        .p(px(14.))
+        .gap(px(10.))
+        .rounded(radius::MEDIUM)
+        .bg(p.card_bg)
+        .border(BORDER)
+        .border_color(p.border)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .flex_wrap()
+                .gap(px(10.))
+                .child(
+                    v_flex()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child(status_headline),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .truncate()
+                                .child(status_subline),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .flex_wrap()
+                        .when(!clip_installed && clip_downloading.is_none(), |d| {
+                            d.when_some(clip_entry.clone(), |row, entry| {
+                                row.child(org_action_btn(
+                                    "org-sim-dl-clip",
+                                    "Download CLIP",
+                                    IconName::Download,
+                                    true,
+                                    false,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.start_model_download(entry.clone(), cx);
+                                    }),
+                                ))
+                            })
+                            .child(org_action_btn(
+                                "org-sim-open-settings",
+                                "Open Tagging & Models",
+                                IconName::SlidersHorizontal,
+                                false,
+                                false,
+                                p,
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_settings_section(
+                                        SettingsSection::Tagging,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                        })
+                        .when(clip_downloading.is_some(), |d| {
+                            d.child(org_action_btn(
+                                "org-sim-dl-cancel",
+                                "Cancel download",
+                                IconName::X,
+                                false,
+                                false,
+                                p,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(dl) =
+                                        this.tagger_ui.downloads.get("clip-vit-b32-openai")
+                                    {
+                                        dl.cancel.store(true, Ordering::SeqCst);
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                        })
+                        .when(clip_installed && !clip_job_running, |d| {
+                            d.child(org_action_btn(
+                                "org-sim-compute-clip",
+                                &if unindexed > 0 {
+                                    format!("Compute CLIP Embeddings ({})", format_count(unindexed))
+                                } else {
+                                    "All images indexed".to_string()
+                                },
+                                IconName::Sparkles,
+                                unindexed > 0 && !any_tagger_busy,
+                                unindexed == 0 || any_tagger_busy,
+                                p,
+                                cx.listener(|this, _, _, cx| {
+                                    this.start_clip_embeddings(cx);
+                                }),
+                            ))
+                        })
+                        .when(clip_job_running, |d| {
+                            d.child(org_action_btn(
+                                "org-sim-cancel-clip",
+                                "Cancel indexing",
+                                IconName::X,
+                                false,
+                                false,
+                                p,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(ref handle) = this.tagger_ui.queue_handle {
+                                        handle.cancel();
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                        }),
+                ),
+        );
+
+    let progress_frac = if let Some(ref dl) = clip_downloading {
+        dl.total
+            .filter(|&t| t > 0)
+            .map(|t| (dl.received as f32 / t as f32).clamp(0.0, 1.0))
+    } else if clip_job_running && let Some(ref prog) = shell.tagger_ui.progress {
+        (prog.total > 0).then_some((prog.done as f32 / prog.total as f32).clamp(0.0, 1.0))
+    } else if total > 0 && indexed < total && clip_installed {
+        Some((indexed as f32 / total as f32).clamp(0.0, 1.0))
+    } else {
+        None
+    };
+
+    if let Some(pct) = progress_frac {
+        controls_card = controls_card.child(
+            div()
+                .w_full()
+                .h(px(5.))
+                .rounded_full()
+                .bg(p.hover)
+                .overflow_hidden()
+                .child(div().h_full().w(gpui::relative(pct)).bg(p.accent)),
+        );
+    }
+
+    controls_card = controls_card.child(
+        h_flex()
+            .gap(px(10.))
+            .items_center()
+            .flex_wrap()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child("Similarity threshold"),
+            )
+            .child(
+                div()
+                    .id("org-sim-thresh-dec")
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded(radius::SMALL)
+                    .bg(p.hover)
+                    .text_xs()
+                    .text_color(p.text)
+                    .cursor_pointer()
+                    .child("−")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let next = ((threshold - 0.01) * 100.0).round() / 100.0;
+                        let next = next.clamp(0.82, 0.98);
+                        if (next - threshold).abs() >= 0.005 {
+                            this.organize_ui.similar_threshold = next;
+                            this.refresh_similar_groups(cx);
+                        }
+                    })),
+            )
+            .child(
+                div()
+                    .id("org-sim-thresh-track")
+                    .relative()
+                    .w(px(200.))
+                    .h(px(16.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            let b = track_bounds.get();
+                            if f32::from(b.size.width) > 1.0 {
+                                let t = ((f32::from(ev.position.x - b.left()))
+                                    / f32::from(b.size.width))
+                                .clamp(0.0, 1.0);
+                                let next = ((0.82 + t * 0.16) * 100.0).round() / 100.0;
+                                let next = next.clamp(0.82, 0.98);
+                                if (next - threshold).abs() >= 0.005 {
+                                    this.organize_ui.similar_threshold = next;
+                                    this.refresh_similar_groups(cx);
+                                }
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(p.hover)
+                            .overflow_hidden()
+                            .child(div().h_full().w(gpui::relative(frac)).bg(p.accent)),
+                    )
+                    .child(
+                        canvas(move |b, _, _| track_paint.set(b), |_, _, _, _| {})
+                            .absolute()
+                            .inset_0(),
+                    ),
+            )
+            .child(
+                div()
+                    .id("org-sim-thresh-inc")
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded(radius::SMALL)
+                    .bg(p.hover)
+                    .text_xs()
+                    .text_color(p.text)
+                    .cursor_pointer()
+                    .child("+")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let next = ((threshold + 0.01) * 100.0).round() / 100.0;
+                        let next = next.clamp(0.82, 0.98);
+                        if (next - threshold).abs() >= 0.005 {
+                            this.organize_ui.similar_threshold = next;
+                            this.refresh_similar_groups(cx);
+                        }
+                    })),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(p.text)
+                    .child(thresh_label),
+            ),
+    );
+
+    let mut stack = v_flex().max_w(px(980.)).gap(px(12.)).child(controls_card);
+
+    if groups.is_empty() {
+        let msg = if indexed == 0 {
+            if clip_installed {
+                "Click Compute CLIP Embeddings to index your images for visual similarity grouping."
+            } else {
+                "Download CLIP ViT-B/32 to index your images and discover visually similar artwork."
+            }
+        } else {
+            "No similar image groups found at the current similarity threshold."
+        };
+        stack = stack.child(
+            v_flex()
+                .p(px(32.))
+                .gap(px(10.))
+                .items_center()
+                .justify_center()
+                .rounded(radius::MEDIUM)
+                .bg(p.card_bg)
+                .border(BORDER)
+                .border_color(p.border)
+                .child(
+                    Icon::new(IconName::Images)
+                        .size(px(32.))
+                        .text_color(p.accent),
+                )
+                .child(div().text_sm().text_color(p.text_secondary).child(msg)),
+        );
+        return stack.into_any_element();
+    }
+
+    for (g_ix, group) in groups.iter().take(100).enumerate() {
+        let sim_pct = (group.max_similarity * 100.0).round() as u32;
+        stack = stack.child(render_similarity_group_card(
+            shell,
+            DuplicateReviewKind::SimilarImage,
+            g_ix,
+            format!("{sim_pct}% CLIP similar"),
+            group.best_media_id,
+            group.reclaimable_bytes,
+            &group.items,
+            thumb_edge,
+            p,
+            cx,
+        ));
+    }
+
+    stack.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_similarity_group_card(
+    shell: &mut SeiriShell,
+    kind: DuplicateReviewKind,
+    g_ix: usize,
+    badge_text: String,
+    best_media_id: i64,
+    reclaimable_bytes: u64,
+    items: &[DuplicateItem],
+    thumb_edge: u32,
+    p: &Palette,
+    cx: &mut Context<SeiriShell>,
+) -> AnyElement {
+    let folder_roots = &shell.organize_ui.snapshot.folder_roots;
+    let id_tag = match kind {
+        DuplicateReviewKind::NearDuplicate => "near",
+        DuplicateReviewKind::SimilarImage => "sim",
+    };
+
+    let mut thumbs_row = h_flex().gap(px(8.)).items_center();
+    for item in items.iter().take(4) {
+        let abs = duplicate_abs_path(item, folder_roots);
+        let media_stub = duplicate_to_media_item(item);
+        let thumb = shell.thumb_cache.as_ref().and_then(|cache| {
+            cache.update(cx, |c, cx| {
+                c.get_or_request(&media_stub, abs.as_deref(), thumb_edge, cx)
+            })
+        });
+        let is_best = item.media_id == best_media_id;
+        thumbs_row = thumbs_row.child(
+            div()
+                .relative()
+                .size(px(64.))
+                .rounded(radius::SMALL)
+                .overflow_hidden()
+                .bg(p.hover)
+                .border(BORDER)
+                .border_color(if is_best {
+                    hsla(0.36, 0.55, 0.55, 0.7)
+                } else {
+                    p.border
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(match thumb {
+                    Some(im) => img(im)
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element(),
+                    None => Icon::new(IconName::FileImage)
+                        .size(icon::MD)
+                        .text_color(p.text_tertiary)
+                        .into_any_element(),
+                })
+                .when(is_best, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .bottom(px(3.))
+                            .left(px(3.))
+                            .px(px(4.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(hsla(0.36, 0.60, 0.25, 0.88))
+                            .text_xs()
+                            .text_color(hsla(0.36, 0.75, 0.78, 1.0))
+                            .child("Best"),
+                    )
+                }),
+        );
+    }
+
+    let summary_names: String = items
+        .iter()
+        .take(3)
+        .map(|it| {
+            let res = match (it.width, it.height) {
+                (Some(w), Some(h)) => format!("{w}×{h}"),
+                _ => "—".to_string(),
+            };
+            format!("{} ({res}, {})", it.file_name, format_bytes(it.byte_size))
+        })
+        .collect::<Vec<_>>()
+        .join("  •  ");
+
+    h_flex()
+        .id((
+            if id_tag == "near" {
+                "org-near-card"
+            } else {
+                "org-sim-card"
+            },
+            g_ix,
+        ))
+        .p(px(12.))
+        .gap(px(12.))
+        .justify_between()
+        .items_center()
+        .rounded(radius::MEDIUM)
+        .bg(p.card_bg)
+        .border(BORDER)
+        .border_color(p.border)
+        .cursor_pointer()
+        .hover(|s| s.bg(p.hover.opacity(0.6)))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.open_review(kind, g_ix, cx);
+        }))
+        .child(thumbs_row)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(4.))
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(
+                            div()
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(8.))
+                                .bg(p.selection)
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.accent)
+                                .child(badge_text),
+                        )
+                        .child(div().text_xs().text_color(p.text_secondary).child(format!(
+                            "{} candidates • {} reclaimable",
+                            items.len(),
+                            format_bytes(i64::try_from(reclaimable_bytes).unwrap_or(i64::MAX))
+                        ))),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .truncate()
+                        .child(summary_names),
+                ),
+        )
+        .child(
+            h_flex()
+                .gap(px(6.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(org_action_btn(
+                    (
+                        if id_tag == "near" {
+                            "org-near-ignore"
+                        } else {
+                            "org-sim-ignore"
+                        },
+                        g_ix,
+                    ),
+                    "Ignore",
+                    IconName::EyeOff,
+                    false,
+                    false,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.ignore_review_group(kind, g_ix, cx);
+                    }),
+                ))
+                .child(org_action_btn(
+                    (
+                        if id_tag == "near" {
+                            "org-near-review"
+                        } else {
+                            "org-sim-review"
+                        },
+                        g_ix,
+                    ),
+                    "Review",
+                    IconName::Columns2,
+                    true,
+                    false,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_review(kind, g_ix, cx);
+                    }),
+                )),
+        )
+        .into_any_element()
+}
+
+fn render_similarity_review(
+    shell: &mut SeiriShell,
+    kind: DuplicateReviewKind,
     review_ix: usize,
     p: &Palette,
     cx: &mut Context<SeiriShell>,
 ) -> AnyElement {
-    let groups = shell.organize_ui.snapshot.near_groups.clone();
-    let Some(group) = groups.get(review_ix) else {
-        return div().into_any_element();
+    let (total_groups, best_media_id, items, header_summary, sim_labels, ignore_label) = match kind
+    {
+        DuplicateReviewKind::NearDuplicate => {
+            let groups = &shell.organize_ui.snapshot.near_groups;
+            let Some(group) = groups.get(review_ix) else {
+                return div().into_any_element();
+            };
+            let sim_pct = similarity_percent(group.max_distance);
+            let best_phash = group
+                .items
+                .iter()
+                .find(|it| it.media_id == group.best_media_id)
+                .unwrap_or(&group.items[0])
+                .perceptual_hash;
+            let labels: Vec<String> = group
+                .items
+                .iter()
+                .map(|it| {
+                    if it.media_id == group.best_media_id {
+                        "Reference (Best)".to_string()
+                    } else {
+                        let d = match (best_phash, it.perceptual_hash) {
+                            (Some(a), Some(b)) => phash_distance(a, b),
+                            _ => 0,
+                        };
+                        format!("{}% ({d} bits)", similarity_percent(d))
+                    }
+                })
+                .collect();
+            (
+                groups.len(),
+                group.best_media_id,
+                group.items.clone(),
+                format!(
+                    "Group {} of {} • {sim_pct}% similar ({} bits)",
+                    review_ix + 1,
+                    groups.len(),
+                    group.max_distance
+                ),
+                labels,
+                "Not duplicates",
+            )
+        }
+        DuplicateReviewKind::SimilarImage => {
+            let groups = &shell.organize_ui.snapshot.similar_groups;
+            let Some(group) = groups.get(review_ix) else {
+                return div().into_any_element();
+            };
+            let sim_pct = (group.max_similarity * 100.0).round() as u32;
+            let labels: Vec<String> = group
+                .items
+                .iter()
+                .enumerate()
+                .map(|(ix, it)| {
+                    if it.media_id == group.best_media_id {
+                        "Reference (Best)".to_string()
+                    } else {
+                        let s = group
+                            .similarity_vs_best
+                            .get(ix)
+                            .copied()
+                            .unwrap_or(group.min_similarity);
+                        format!("{:.1}% CLIP match", s * 100.0)
+                    }
+                })
+                .collect();
+            (
+                groups.len(),
+                group.best_media_id,
+                group.items.clone(),
+                format!(
+                    "Group {} of {} • {sim_pct}% CLIP similar",
+                    review_ix + 1,
+                    groups.len(),
+                ),
+                labels,
+                "Not similar",
+            )
+        }
     };
-    let total_groups = groups.len();
-    let sim_pct = similarity_percent(group.max_distance);
+
     let folder_roots = shell.organize_ui.snapshot.folder_roots.clone();
     let folder_names = shell.organize_ui.snapshot.folder_names.clone();
     let recycling = shell.organize_ui.recycling;
-
-    let best_item = group
-        .items
-        .iter()
-        .find(|it| it.media_id == group.best_media_id)
-        .unwrap_or(&group.items[0]);
-    let best_phash = best_item.perceptual_hash;
-    let max_pixels = group
-        .items
+    let max_pixels = items
         .iter()
         .map(DuplicateItem::pixel_count)
         .max()
         .unwrap_or(0);
 
     let mut non_best_recycle: Vec<(i64, PathBuf, u64)> = Vec::new();
-    for item in &group.items {
-        if item.media_id != group.best_media_id
+    for item in &items {
+        if item.media_id != best_media_id
             && let Some(abs) = duplicate_abs_path(item, &folder_roots)
         {
             non_best_recycle.push((
@@ -1475,19 +2206,14 @@ fn render_near_side_by_side(
                     false,
                     false,
                     p,
-                    cx.listener(|this, _, _, cx| this.close_near_review(cx)),
+                    cx.listener(|this, _, _, cx| this.close_review(cx)),
                 ))
                 .child(
                     div()
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(p.text)
-                        .child(format!(
-                            "Group {} of {} • {sim_pct}% similar ({} bits)",
-                            review_ix + 1,
-                            total_groups,
-                            group.max_distance
-                        )),
+                        .child(header_summary),
                 ),
         )
         .child(
@@ -1503,7 +2229,7 @@ fn render_near_side_by_side(
                     p,
                     cx.listener(move |this, _, _, cx| {
                         if review_ix > 0 {
-                            this.open_near_review(review_ix - 1, cx);
+                            this.open_review(kind, review_ix - 1, cx);
                         }
                     }),
                 ))
@@ -1516,19 +2242,19 @@ fn render_near_side_by_side(
                     p,
                     cx.listener(move |this, _, _, cx| {
                         if review_ix + 1 < total_groups {
-                            this.open_near_review(review_ix + 1, cx);
+                            this.open_review(kind, review_ix + 1, cx);
                         }
                     }),
                 ))
                 .child(org_action_btn(
                     "org-rev-ignore",
-                    "Not duplicates",
+                    ignore_label,
                     IconName::EyeOff,
                     false,
                     recycling,
                     p,
                     cx.listener(move |this, _, _, cx| {
-                        this.ignore_near_group_at(review_ix, cx);
+                        this.ignore_review_group(kind, review_ix, cx);
                     }),
                 ))
                 .child(org_action_btn(
@@ -1555,7 +2281,7 @@ fn render_near_side_by_side(
     let thumb_edge = shell.settings.gallery.thumbnail_px;
     let mut columns = h_flex().max_w(px(1100.)).gap(px(12.)).items_stretch();
 
-    for (ix, item) in group.items.iter().take(3).enumerate() {
+    for (ix, item) in items.iter().take(3).enumerate() {
         let abs = duplicate_abs_path(item, &folder_roots);
         let hi_res = shell
             .organize_ui
@@ -1571,13 +2297,12 @@ fn render_near_side_by_side(
                 })
             });
 
-        let is_best = item.media_id == group.best_media_id;
+        let is_best = item.media_id == best_media_id;
         let is_max_res = item.pixel_count() == max_pixels && max_pixels > 0;
-        let dist_vs_best = match (best_phash, item.perceptual_hash) {
-            (Some(a), Some(b)) => phash_distance(a, b),
-            _ => 0,
-        };
-        let sim_vs_best = similarity_percent(dist_vs_best);
+        let sim_txt = sim_labels
+            .get(ix)
+            .cloned()
+            .unwrap_or_else(|| "—".to_string());
         let folder_label = item
             .folder_id
             .and_then(|fid| folder_names.get(&fid))
@@ -1588,9 +2313,8 @@ fn render_near_side_by_side(
             .map(|p| seiri_core::display_path(p))
             .unwrap_or_else(|| seiri_core::strip_verbatim_str(&item.rel_path));
 
-        // Payload for "Keep this & recycle others"
         let mut others_payload = Vec::new();
-        for other in &group.items {
+        for other in &items {
             if other.media_id != item.media_id
                 && let Some(op) = duplicate_abs_path(other, &folder_roots)
             {
@@ -1601,7 +2325,6 @@ fn render_near_side_by_side(
                 ));
             }
         }
-        // Payload for "Move this one to Recycle Bin"
         let single_payload: Vec<(i64, PathBuf, u64)> = abs
             .as_ref()
             .map(|p| {
@@ -1612,7 +2335,7 @@ fn render_near_side_by_side(
                 )]
             })
             .unwrap_or_default();
-        let can_recycle_single = group.items.len() > 1 && !single_payload.is_empty();
+        let can_recycle_single = items.len() > 1 && !single_payload.is_empty();
         let item_name = item.file_name.clone();
 
         columns = columns.child(
@@ -1719,16 +2442,7 @@ fn render_near_side_by_side(
                             p,
                         ))
                         .child(meta_strip_row("Folder", folder_label, false, p))
-                        .child(meta_strip_row(
-                            "Similarity",
-                            if is_best {
-                                "Reference (Best)".to_string()
-                            } else {
-                                format!("{sim_vs_best}% ({dist_vs_best} bits)")
-                            },
-                            false,
-                            p,
-                        ))
+                        .child(meta_strip_row("Similarity", sim_txt, false, p))
                         .child(
                             div()
                                 .pt(px(2.))
@@ -1899,13 +2613,18 @@ fn render_recycle_confirm_modal(
                             div()
                                 .text_xs()
                                 .text_color(p.text_secondary)
-                                .child(format!("{bytes_text} will be reclaimed from disk.")),
+                                .child(if confirm.total_bytes > 0 {
+                                    format!("{bytes_text} will be reclaimed from disk.")
+                                } else {
+                                    "Selected items will be moved to the Windows Recycle Bin."
+                                        .to_string()
+                                }),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(p.text_tertiary)
-                                .child("Matching .txt sidecars will also be moved to the Windows Recycle Bin. Nothing is permanently deleted."),
+                                .child("Matching .txt sidecars move with each recycled media file. Nothing is permanently deleted."),
                         ),
                 )
                 .child(
@@ -2008,7 +2727,7 @@ fn subtab_pill(
         .child(label)
 }
 
-fn org_action_btn(
+pub(crate) fn org_action_btn(
     id: impl Into<gpui::ElementId>,
     label: &str,
     icon_name: IconName,

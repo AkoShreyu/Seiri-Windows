@@ -1043,3 +1043,141 @@ fn exact_duplicates_best_pick_ranking_and_near_duplicate_clustering() {
     db.ignore_duplicate_group(&ids).unwrap();
     assert!(db.near_duplicate_groups(12).unwrap().is_empty());
 }
+
+#[test]
+fn clip_similar_image_clustering_and_exclusions() {
+    let db = LibraryDb::open_in_memory().unwrap();
+    let clip_id = "clip-vit-b32-openai";
+
+    let mut a = sample("sim_a.png", MediaKind::Image);
+    a.content_hash = Some("hash_sim_a".to_string());
+    a.width = Some(2000);
+    a.height = Some(2000);
+    a.byte_size = 1_200_000;
+
+    let mut b = sample("sim_b.jpg", MediaKind::Image);
+    b.content_hash = Some("hash_sim_b".to_string());
+    b.width = Some(1000);
+    b.height = Some(1000);
+    b.byte_size = 300_000;
+
+    // Exact duplicate of a (same content_hash): excluded from pairwise exact-dup edges
+    let mut exact_dup = sample("sim_a_copy.png", MediaKind::Image);
+    exact_dup.content_hash = Some("hash_sim_a".to_string());
+    exact_dup.width = Some(2000);
+    exact_dup.height = Some(2000);
+
+    // Unrelated image
+    let mut c = sample("other.png", MediaKind::Image);
+    c.content_hash = Some("hash_sim_c".to_string());
+
+    let id_a = db.upsert_media(&a).unwrap();
+    let id_b = db.upsert_media(&b).unwrap();
+    let id_dup = db.upsert_media(&exact_dup).unwrap();
+    let id_c = db.upsert_media(&c).unwrap();
+
+    // 64-d normalized-like vectors: a and b have cosine ~0.95, c is orthogonal
+    let mut va = vec![0.0_f32; 64];
+    va[0] = 1.0;
+    let mut vb = vec![0.0_f32; 64];
+    vb[0] = 0.95;
+    vb[1] = (1.0_f32 - 0.95_f32 * 0.95_f32).sqrt();
+    let mut vc = vec![0.0_f32; 64];
+    vc[10] = 1.0;
+
+    db.upsert_embedding(id_a, clip_id, &va).unwrap();
+    db.upsert_embedding(id_b, clip_id, &vb).unwrap();
+    db.upsert_embedding(id_dup, clip_id, &va).unwrap();
+    db.upsert_embedding(id_c, clip_id, &vc).unwrap();
+
+    let cov = db.count_embedding_coverage(clip_id).unwrap();
+    assert_eq!((cov.indexed, cov.total_images), (4, 4));
+    assert_eq!(
+        db.active_embedding_model_id(clip_id).unwrap().as_deref(),
+        Some(clip_id)
+    );
+
+    let groups_90 = db.similar_image_groups(clip_id, 0.90).unwrap();
+    assert_eq!(groups_90.len(), 1);
+    assert_eq!(groups_90[0].best_media_id, id_a);
+    assert!(groups_90[0].items.iter().any(|it| it.media_id == id_b));
+    assert!(!groups_90[0].items.iter().any(|it| it.media_id == id_c));
+    assert!((groups_90[0].max_similarity - 0.95).abs() < 0.01);
+
+    // At 0.98 threshold, a~b (0.95) no longer matches
+    assert!(db.similar_image_groups(clip_id, 0.98).unwrap().is_empty());
+
+    // Ignoring hides the cluster
+    let ids: Vec<i64> = groups_90[0].items.iter().map(|i| i.media_id).collect();
+    db.ignore_duplicate_group(&ids).unwrap();
+    assert!(db.similar_image_groups(clip_id, 0.90).unwrap().is_empty());
+}
+
+#[test]
+fn smart_albums_crud_and_live_summaries() {
+    use seiri_core::Rating;
+    use seiri_db::{SmartAlbumChip, SmartAlbumChipMode, SmartAlbumMediaType, SmartAlbumQuery};
+
+    let db = LibraryDb::open_in_memory().unwrap();
+    let mut m1 = sample("miku.png", MediaKind::Image);
+    m1.taken_at = Some("2026-01-02T00:00:00Z".to_string());
+    let mut m2 = sample("miku_bw.png", MediaKind::Image);
+    m2.taken_at = Some("2026-01-01T00:00:00Z".to_string());
+    let mut m3 = sample("video.mp4", MediaKind::Video);
+    m3.taken_at = Some("2026-01-03T00:00:00Z".to_string());
+
+    let id1 = db.upsert_media(&m1).unwrap();
+    let id2 = db.upsert_media(&m2).unwrap();
+    let id3 = db.upsert_media(&m3).unwrap();
+    db.set_rating(id1, Some("general")).unwrap();
+    db.set_rating(id2, Some("general")).unwrap();
+    db.set_rating(id3, Some("sensitive")).unwrap();
+
+    db.add_manual_tag(id1, "hatsune_miku", TagCategory::Character)
+        .unwrap();
+    db.add_manual_tag(id1, "1girl", TagCategory::General)
+        .unwrap();
+    db.add_manual_tag(id2, "hatsune_miku", TagCategory::Character)
+        .unwrap();
+    db.add_manual_tag(id2, "monochrome", TagCategory::General)
+        .unwrap();
+    db.add_manual_tag(id3, "hatsune_miku", TagCategory::Character)
+        .unwrap();
+
+    let query = SmartAlbumQuery {
+        chips: vec![
+            SmartAlbumChip {
+                name: "hatsune_miku".to_string(),
+                category: Some(TagCategory::Character),
+                mode: SmartAlbumChipMode::Include,
+            },
+            SmartAlbumChip {
+                name: "monochrome".to_string(),
+                category: Some(TagCategory::General),
+                mode: SmartAlbumChipMode::Exclude,
+            },
+        ],
+        rating: Some(Rating::General),
+        media_type: Some(SmartAlbumMediaType::Images),
+        favorites_only: false,
+    };
+
+    assert_eq!(db.count_smart_album_matches(&query).unwrap(), 1);
+    let created = db.create_smart_album("Miku Color", &query).unwrap();
+    assert_eq!(created.name, "Miku Color");
+
+    let summaries = db.list_smart_album_summaries().unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].item_count, 1);
+    assert_eq!(summaries[0].preview.as_ref().map(|p| p.id), Some(id1));
+
+    // Rename & delete
+    db.rename_smart_album(created.id, "Miku General").unwrap();
+    let list = db.list_smart_albums().unwrap();
+    assert_eq!(list[0].name, "Miku General");
+
+    assert!(db.create_smart_album("   ", &query).is_err());
+
+    db.delete_smart_album(created.id).unwrap();
+    assert!(db.list_smart_albums().unwrap().is_empty());
+}

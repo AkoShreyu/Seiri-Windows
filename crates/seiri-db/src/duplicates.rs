@@ -119,7 +119,15 @@ pub fn similarity_percent(distance: u32) -> u32 {
     (((64 - clamped) as f32 / 64.0) * 100.0).round() as u32
 }
 
-fn read_duplicate_item(row: &rusqlite::Row<'_>) -> Result<DuplicateItem, DbError> {
+pub(crate) const DUPLICATE_ITEM_SELECT: &str =
+    "SELECT m.id, m.folder_id, m.rel_path, m.file_name, m.ext, m.kind,
+            m.byte_size, m.width, m.height, m.content_hash, m.perceptual_hash,
+            m.tag_count,
+            (SELECT COUNT(*) FROM media_tags mt WHERE mt.media_id = m.id AND mt.source = 'manual'),
+            m.is_favorite, m.rating, m.mtime_utc
+     FROM media m";
+
+pub(crate) fn read_duplicate_item(row: &rusqlite::Row<'_>) -> Result<DuplicateItem, DbError> {
     let kind_str: String = row.get(5)?;
     Ok(DuplicateItem {
         media_id: row.get(0)?,
@@ -141,7 +149,7 @@ fn read_duplicate_item(row: &rusqlite::Row<'_>) -> Result<DuplicateItem, DbError
     })
 }
 
-fn canonical_pair(a: i64, b: i64) -> Option<(i64, i64)> {
+pub(crate) fn canonical_pair(a: i64, b: i64) -> Option<(i64, i64)> {
     if a == b {
         None
     } else if a < b {
@@ -324,6 +332,22 @@ impl LibraryDb {
             set.insert(row?);
         }
         Ok(set)
+    }
+
+    /// Fetch metadata for all present (`is_missing = 0`) media items for Organize cleanup scans.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite error if the query fails.
+    pub fn list_present_duplicate_items(&self) -> Result<Vec<DuplicateItem>, DbError> {
+        let sql = format!("{DUPLICATE_ITEM_SELECT} WHERE m.is_missing = 0 ORDER BY m.id ASC");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query([])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            items.push(read_duplicate_item(row)?);
+        }
+        Ok(items)
     }
 
     /// Cluster non-missing images with `perceptual_hash` within `max_distance` bits (clamped to `0..=12`),

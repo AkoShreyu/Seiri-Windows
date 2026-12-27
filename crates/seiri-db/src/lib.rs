@@ -6,6 +6,8 @@ mod dashboard;
 mod duplicates;
 mod schema;
 mod search;
+mod similarity;
+mod smart_albums;
 
 pub use crud::{FolderRecord, LibraryCounts, MediaStamp, ScoredTag, TagLink};
 pub use dashboard::{
@@ -18,6 +20,13 @@ pub use duplicates::{
 };
 pub use schema::MigrationKind;
 pub use search::{SimilarHit, TagExplorerRow, TagHit, TagSuggestion};
+pub use similarity::{
+    EmbeddingCoverage, EmbeddingEntry, SimilarImageGroup, cluster_similar_embeddings,
+};
+pub use smart_albums::{
+    SmartAlbumChip, SmartAlbumChipMode, SmartAlbumMediaType, SmartAlbumQuery, SmartAlbumRecord,
+    SmartAlbumSummary,
+};
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -39,6 +48,8 @@ pub enum DbError {
     UnknownSource(String),
     #[error("empty tag name")]
     EmptyTag,
+    #[error("{0}")]
+    InvalidInput(String),
     #[error("media {0} was not found")]
     NotFound(i64),
 }

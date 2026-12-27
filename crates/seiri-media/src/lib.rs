@@ -10,6 +10,7 @@
 //! [`reveal_path`], [`open_path`], and [`copy_paths`].
 
 mod classify;
+mod cleanup;
 mod color;
 mod container;
 mod error;
@@ -29,6 +30,10 @@ mod win;
 mod win_open;
 
 pub use classify::classify_ext;
+pub use cleanup::{
+    EmptyFolder, FsCleanupScan, OrphanSidecar, is_dir_subtree_empty, is_file_corrupt_or_unreadable,
+    is_screenshot_candidate, scan_filesystem_cleanup,
+};
 pub use color::color_bucket_rgba;
 pub use container::{ContainerInfo, find_embedded_jpeg, probe_container};
 pub use error::MediaError;
@@ -36,8 +41,8 @@ pub use ops::{
     ClipboardPayload, ClipboardStore, ConfirmedPermanent, DeleteFlags, DeleteMode, DeleteReport,
     Launch, MemoryClipboard, TrashLayout, build_dib_v3_bgra, clipboard_payload,
     collect_media_and_sidecar_paths, copy_media_items, copy_paths, copy_text_to_clipboard,
-    delete_flags, delete_paths, open_launch, open_path, recycle_media_with_sidecars, reveal_launch,
-    reveal_path, run_launch,
+    delete_flags, delete_paths, open_launch, open_path, recycle_empty_directories,
+    recycle_media_with_sidecars, reveal_launch, reveal_path, run_launch,
 };
 pub use phash::{compute_dhash_for_media, dhash_rgba};
 pub use probe::{Probe, probe_file, read_exif_summary};

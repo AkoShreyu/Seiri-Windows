@@ -807,6 +807,14 @@ impl SeiriShell {
                         }
                         shell.reload_active_tab(cx);
                         shell.refresh_tagging_dashboard(cx);
+                        if kind == ActiveTaggerJob::ClipEmbedding
+                            || matches!(
+                                shell.current_tab().section,
+                                seiri_app::state::NavSection::Organize
+                            )
+                        {
+                            shell.refresh_organize_snapshot(cx);
+                        }
                         shell.refresh_preview_sidecar(cx);
                     } else {
                         if any_updated && should_reload {

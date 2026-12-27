@@ -193,6 +193,7 @@ pub struct SeiriShell {
     next_tab_id: u64,
     pub(crate) sidebar_collapsed: bool,
     pub(crate) folders_expanded: bool,
+    pub(crate) smart_albums_expanded: bool,
     pub(crate) preview_open: bool,
 
     pub(crate) snapshot: LibrarySnapshot,
@@ -267,7 +268,7 @@ pub struct SeiriShell {
     pub(crate) viewport: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
 
     focus: FocusHandle,
-    gallery_focus: FocusHandle,
+    pub(crate) gallery_focus: FocusHandle,
 }
 
 impl Focusable for SeiriShell {
@@ -389,6 +390,42 @@ impl SeiriShell {
         };
 
         let bridge_ui = BridgeUiState::new(&settings, window, cx);
+        let organize_ui = OrganizeUiState::new(window, cx);
+        let sub_sa_tag = cx.subscribe_in(
+            &organize_ui.sa_tag_input,
+            window,
+            |this, input, event, window, cx| match event {
+                InputEvent::Change => {
+                    let value = input.read(cx).value().to_string();
+                    this.refresh_sa_tag_suggestions(&value, cx);
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.commit_first_sa_suggestion(window, cx);
+                }
+                _ => {}
+            },
+        );
+        let sub_sa_name = cx.subscribe_in(
+            &organize_ui.sa_name_input,
+            window,
+            |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.save_new_smart_album(window, cx);
+                }
+            },
+        );
+        let sub_sa_rename = cx.subscribe_in(
+            &organize_ui.sa_rename_input,
+            window,
+            |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.commit_rename_smart_album(window, cx);
+                }
+            },
+        );
+        subscriptions.push(sub_sa_tag);
+        subscriptions.push(sub_sa_name);
+        subscriptions.push(sub_sa_rename);
 
         let initial_dark = cx.global::<Palette>().dark;
         sync_dwm_frame(window, initial_dark);
@@ -402,6 +439,7 @@ impl SeiriShell {
             next_tab_id: 2,
             sidebar_collapsed: false,
             folders_expanded: true,
+            smart_albums_expanded: true,
             preview_open: true,
             snapshot: LibrarySnapshot {
                 groups: Vec::new(),
@@ -409,6 +447,7 @@ impl SeiriShell {
                 folders: Vec::new(),
                 counts: LibraryCounts::default(),
                 folder_roots: std::collections::HashMap::new(),
+                smart_albums: Vec::new(),
             },
             visible_items: Vec::new(),
             thumb_cache,
@@ -464,7 +503,7 @@ impl SeiriShell {
             lightbox: None,
             update_state: AppUpdateState::default(),
             tagger_ui: TaggerUiState::new(window, cx),
-            organize_ui: OrganizeUiState::default(),
+            organize_ui,
             bridge_ui,
             video_poll_active: false,
             search_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
@@ -3224,6 +3263,81 @@ impl SeiriShell {
             }
         }
 
+        if !self.snapshot.smart_albums.is_empty() {
+            list = list.child(div().h(px(1.)).my(px(6.)).mx(px(4.)).bg(p.divider));
+            if !collapsed {
+                let expanded = self.smart_albums_expanded;
+                list = list.child(
+                    h_flex().px(px(8.)).py(px(4.)).justify_between().child(
+                        h_flex()
+                            .id("smart-albums-fold-toggle")
+                            .gap(px(4.))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.text_tertiary)
+                            .hover(|s| s.text_color(p.text_secondary))
+                            .child(
+                                Icon::new(if expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(icon::XS),
+                            )
+                            .child("SMART ALBUMS")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.smart_albums_expanded = !this.smart_albums_expanded;
+                                cx.notify();
+                            })),
+                    ),
+                );
+            }
+            if self.smart_albums_expanded || collapsed {
+                let hover_bg = p.hover;
+                let pressed_bg = p.pressed;
+                for summary in &self.snapshot.smart_albums {
+                    let summary_click = summary.clone();
+                    let name_s: SharedString = summary.album.name.clone().into();
+                    let count_n = summary.item_count;
+                    list = list.child(
+                        h_flex()
+                            .id(("nav-smart-album", summary.album.id as u64))
+                            .role(Role::Button)
+                            .aria_label(name_s.clone())
+                            .relative()
+                            .h(px(34.))
+                            .px(if collapsed { px(0.) } else { px(10.) })
+                            .gap(px(10.))
+                            .when(collapsed, |d| d.justify_center())
+                            .rounded(radius::SMALL)
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(p.text_secondary)
+                            .hover(move |s| s.bg(hover_bg).text_color(p.text))
+                            .active(move |s| s.bg(pressed_bg))
+                            .child(
+                                Icon::new(IconName::Bookmark)
+                                    .size(icon::MD)
+                                    .text_color(p.text_secondary),
+                            )
+                            .when(!collapsed, |d| {
+                                d.child(div().flex_1().min_w_0().truncate().child(name_s))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_tertiary)
+                                            .child(count_n.to_string()),
+                                    )
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_smart_album_in_gallery(&summary_click, window, cx);
+                            })),
+                    );
+                }
+            }
+        }
+
         let solid = BackdropMode::parse(&self.settings.appearance.backdrop).is_solid();
         v_flex()
             .id("seiri-sidebar")
@@ -4623,9 +4737,14 @@ impl Render for SeiriShell {
                     this.search_popup_open = false;
                     cx.notify();
                 } else if matches!(this.current_tab().section, NavSection::Organize)
-                    && this.organize_ui.review_group_idx.is_some()
+                    && (this.organize_ui.review_target.is_some()
+                        || this.organize_ui.sa_renaming_id.is_some())
                 {
-                    this.close_near_review(cx);
+                    if this.organize_ui.sa_renaming_id.take().is_some() {
+                        cx.notify();
+                    } else {
+                        this.close_review(cx);
+                    }
                 } else {
                     this.clear_selection(cx);
                 }

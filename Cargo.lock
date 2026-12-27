@@ -4841,6 +4841,7 @@ dependencies = [
  "seiri-tagger",
  "seiri-ui",
  "seiri-updater",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-appender",
@@ -4899,6 +4900,8 @@ version = "0.2.0-beta.6"
 dependencies = [
  "rusqlite",
  "seiri-core",
+ "serde",
+ "serde_json",
  "thiserror 2.0.24",
 ]
 

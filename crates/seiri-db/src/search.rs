@@ -74,6 +74,20 @@ impl LibraryDb {
         Ok(items)
     }
 
+    /// Count present media rows matching `expr`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite error if compiling or running the query fails.
+    pub fn count_query(&self, expr: &QueryExpr) -> Result<usize, DbError> {
+        let (filter, params) = self.compile_query(expr)?;
+        let sql = format!("SELECT COUNT(*) FROM media WHERE is_missing = 0 AND ({filter})");
+        let count: i64 = self
+            .conn
+            .query_row(&sql, params_from_iter(params.iter()), |row| row.get(0))?;
+        Ok(usize::try_from(count.max(0)).unwrap_or(0))
+    }
+
     pub fn suggest_tags(&self, prefix: &str, limit: i64) -> Result<Vec<TagHit>, DbError> {
         let needle = normalize_prefix(prefix);
         let pattern = format!("{}%", escape_like(&needle));
