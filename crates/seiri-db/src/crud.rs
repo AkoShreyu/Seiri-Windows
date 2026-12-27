@@ -355,6 +355,135 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// Attach or update one `source = 'manual'` tag on `media_id` without removing any other tags.
+    pub fn add_manual_tag(
+        &self,
+        media_id: i64,
+        name: &str,
+        category: TagCategory,
+    ) -> Result<(), DbError> {
+        self.batch_add_manual_tag(&[media_id], name, category)
+    }
+
+    /// Attach one `source = 'manual'` tag across all `media_ids`.
+    pub fn batch_add_manual_tag(
+        &self,
+        media_ids: &[i64],
+        name: &str,
+        category: TagCategory,
+    ) -> Result<(), DbError> {
+        let canonical = normalize_tag_name(name);
+        if canonical.is_empty() {
+            return Err(DbError::EmptyTag);
+        }
+        if media_ids.is_empty() {
+            return Ok(());
+        }
+        self.in_transaction(|db| {
+            let tag_id = ensure_tag(&db.conn, &canonical, category)?;
+            for &media_id in media_ids {
+                db.conn.execute(
+                    "INSERT INTO media_tags (media_id, tag_id, source, model_id, confidence)
+                     VALUES (?1, ?2, 'manual', NULL, NULL)
+                     ON CONFLICT(media_id, tag_id, source) DO NOTHING",
+                    params![media_id, tag_id],
+                )?;
+                refresh_tag_count(&db.conn, media_id)?;
+            }
+            recompute_use_counts(&db.conn, &[tag_id])?;
+            Ok(())
+        })
+    }
+
+    /// Remove a tag link from `media_id` (all sources when `source` is `None`, or a single source).
+    pub fn remove_media_tag(
+        &self,
+        media_id: i64,
+        name: &str,
+        source: Option<TagSource>,
+    ) -> Result<bool, DbError> {
+        let canonical = normalize_tag_name(name);
+        if canonical.is_empty() {
+            return Ok(false);
+        }
+        self.in_transaction(|db| {
+            let tag_id: Option<i64> = db
+                .conn
+                .query_row("SELECT id FROM tags WHERE name = ?1", [&canonical], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let Some(tag_id) = tag_id else {
+                return Ok(false);
+            };
+            let deleted = match source {
+                Some(src) => db.conn.execute(
+                    "DELETE FROM media_tags WHERE media_id = ?1 AND tag_id = ?2 AND source = ?3",
+                    params![media_id, tag_id, src.as_str()],
+                )?,
+                None => db.conn.execute(
+                    "DELETE FROM media_tags WHERE media_id = ?1 AND tag_id = ?2",
+                    params![media_id, tag_id],
+                )?,
+            };
+            if deleted > 0 {
+                recompute_use_counts(&db.conn, &[tag_id])?;
+                refresh_tag_count(&db.conn, media_id)?;
+            }
+            Ok(deleted > 0)
+        })
+    }
+
+    /// Remove `name` across all `media_ids` (`source = 'manual'`).
+    pub fn batch_remove_manual_tag(&self, media_ids: &[i64], name: &str) -> Result<usize, DbError> {
+        let canonical = normalize_tag_name(name);
+        if canonical.is_empty() || media_ids.is_empty() {
+            return Ok(0);
+        }
+        self.in_transaction(|db| {
+            let tag_id: Option<i64> = db
+                .conn
+                .query_row("SELECT id FROM tags WHERE name = ?1", [&canonical], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let Some(tag_id) = tag_id else {
+                return Ok(0);
+            };
+            let mut removed = 0usize;
+            for &media_id in media_ids {
+                let n = db.conn.execute(
+                    "DELETE FROM media_tags WHERE media_id = ?1 AND tag_id = ?2 AND source = 'manual'",
+                    params![media_id, tag_id],
+                )?;
+                if n > 0 {
+                    removed += n;
+                    refresh_tag_count(&db.conn, media_id)?;
+                }
+            }
+            if removed > 0 {
+                recompute_use_counts(&db.conn, &[tag_id])?;
+            }
+            Ok(removed)
+        })
+    }
+
+    /// Set rating across multiple media items in one transaction.
+    pub fn batch_set_rating(&self, media_ids: &[i64], rating: Option<&str>) -> Result<(), DbError> {
+        if media_ids.is_empty() {
+            return Ok(());
+        }
+        self.in_transaction(|db| {
+            for &media_id in media_ids {
+                db.conn.execute(
+                    "UPDATE media SET rating = ?1 WHERE id = ?2",
+                    params![rating, media_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn tags_for(&self, media_id: i64) -> Result<Vec<TagLink>, DbError> {
         let mut stmt = self.conn.prepare(
             "SELECT t.name, t.category, mt.source, mt.model_id, mt.confidence

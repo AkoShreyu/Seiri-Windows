@@ -38,6 +38,45 @@ pub fn probe_file(path: &Path, kind: MediaKind) -> Result<Probe, MediaError> {
     decode_window(path, kind, hash, &window)
 }
 
+/// Extract displayable EXIF key/value metadata pairs for the Preview Pane (`M5-T01`).
+#[must_use]
+pub fn read_exif_summary(path: &Path) -> Vec<(String, String)> {
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut buf = vec![0u8; 512 * 1024];
+    let n = file.read(&mut buf).unwrap_or(0);
+    if n == 0 {
+        return Vec::new();
+    }
+    let slice = &buf[..n];
+    let mut cursor = std::io::Cursor::new(slice);
+    let Ok(exif) = exif::Reader::new().read_from_container(&mut cursor) else {
+        return Vec::new();
+    };
+    let wanted = [
+        (exif::Tag::Make, "Make"),
+        (exif::Tag::Model, "Camera"),
+        (exif::Tag::LensModel, "Lens"),
+        (exif::Tag::FocalLength, "Focal"),
+        (exif::Tag::FNumber, "Aperture"),
+        (exif::Tag::ExposureTime, "Shutter"),
+        (exif::Tag::PhotographicSensitivity, "ISO"),
+        (exif::Tag::DateTimeOriginal, "Captured"),
+    ];
+    let mut out = Vec::new();
+    for (tag, label) in wanted {
+        if let Some(field) = exif.get_field(tag, exif::In::PRIMARY) {
+            let val = field.display_value().with_unit(&exif).to_string();
+            let clean = val.trim().trim_matches('"').to_string();
+            if !clean.is_empty() {
+                out.push((label.to_string(), clean));
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn read_window(path: &Path, full_limit: u64) -> Result<(String, Vec<u8>), MediaError> {
     read_window_parts(path, full_limit, EDGE_BYTES)
 }

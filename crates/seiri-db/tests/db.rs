@@ -497,3 +497,53 @@ fn rich_autocomplete_browse_tags_and_complex_query_speed() {
     assert_eq!(hits.len(), 1);
     assert!(started.elapsed().as_millis() < 50);
 }
+
+#[test]
+fn manual_tag_add_remove_batch_rating_survive_model_retag() {
+    let db = LibraryDb::open_in_memory().unwrap();
+    let id1 = db.upsert_media(&sample("a.png", MediaKind::Image)).unwrap();
+    let id2 = db.upsert_media(&sample("b.png", MediaKind::Image)).unwrap();
+
+    db.replace_tags(
+        id1,
+        TagSource::Model,
+        Some("wd"),
+        &[tag("1girl", TagCategory::General, Some(0.9))],
+    )
+    .unwrap();
+    db.batch_add_manual_tag(&[id1, id2], "hatsune miku", TagCategory::Character)
+        .unwrap();
+    db.batch_set_rating(&[id1, id2], Some("sensitive")).unwrap();
+
+    db.replace_tags(
+        id1,
+        TagSource::Model,
+        Some("wd"),
+        &[tag("solo", TagCategory::General, Some(0.8))],
+    )
+    .unwrap();
+
+    let tags1 = db.tags_for(id1).unwrap();
+    assert!(
+        tags1
+            .iter()
+            .any(|t| t.name == "hatsune miku" && t.source == TagSource::Manual)
+    );
+    assert!(
+        tags1
+            .iter()
+            .any(|t| t.name == "solo" && t.source == TagSource::Model)
+    );
+    assert!(!tags1.iter().any(|t| t.name == "1girl"));
+    assert_eq!(
+        db.media_by_id(id2).unwrap().unwrap().rating.as_deref(),
+        Some("sensitive")
+    );
+
+    assert_eq!(
+        db.batch_remove_manual_tag(&[id1, id2], "hatsune miku")
+            .unwrap(),
+        2
+    );
+    assert_eq!(db.media_by_id(id2).unwrap().unwrap().tag_count, 0);
+}

@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use seiri_core::{Group, MediaItem, Settings, TagCategory};
-use seiri_db::{FolderRecord, LibraryCounts, LibraryDb, TagExplorerRow, TagSuggestion};
+use seiri_core::{Group, MediaItem, Settings, TagCategory, TagSource};
+use seiri_db::{FolderRecord, LibraryCounts, LibraryDb, TagExplorerRow, TagLink, TagSuggestion};
 use seiri_media::{
     ConfirmedPermanent, DEFAULT_DEBOUNCE, DeleteMode, DeleteReport, LibraryChange, LibraryWatcher,
-    ScanReport, ScanRoot, SidecarTag, TrashLayout, delete_paths, open_path, read_sidecar,
-    resolve_media_path, reveal_path, scan_roots, sidecar_path_for, write_sidecar,
+    ScanReport, ScanRoot, SidecarTag, TrashLayout, delete_paths, open_path, read_exif_summary,
+    read_sidecar, resolve_media_path, reveal_path, scan_roots, sidecar_path_for, write_sidecar,
 };
 
 use crate::state::{NavSection, TabState, build_query_expr, sort_and_group_items};
@@ -238,6 +238,77 @@ pub fn load_tags_directory(
 ) -> Result<Vec<TagExplorerRow>, String> {
     let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
     db.browse_tags(filter, category, 50_000)
+        .map_err(|err| err.to_string())
+}
+
+/// Full inspector data loaded off the UI thread for one selected media item (`M5-T01`).
+#[derive(Debug, Clone, Default)]
+pub struct InspectorData {
+    pub tags: Vec<TagLink>,
+    pub exif: Vec<(String, String)>,
+    pub sidecar: Option<(PathBuf, Vec<SidecarTag>)>,
+}
+
+/// Load tags, EXIF metadata, and sidecar `.txt` tags off the UI thread.
+pub fn load_item_inspector(
+    db_path: &Path,
+    media_id: i64,
+    abs_path: Option<&Path>,
+) -> Result<InspectorData, String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    let tags = db.tags_for(media_id).map_err(|err| err.to_string())?;
+    let exif = abs_path.map(read_exif_summary).unwrap_or_default();
+    let sidecar = abs_path.and_then(|p| read_media_sidecar(p).ok());
+    Ok(InspectorData {
+        tags,
+        exif,
+        sidecar,
+    })
+}
+
+/// Add a `source = 'manual'` tag across `media_ids` (`M5-T02`).
+pub fn add_manual_tags(
+    db_path: &Path,
+    media_ids: &[i64],
+    name: &str,
+    category: TagCategory,
+) -> Result<(), String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    db.batch_add_manual_tag(media_ids, name, category)
+        .map_err(|err| err.to_string())
+}
+
+/// Remove a tag from a single media item (`source = None` clears clicked source/all).
+pub fn remove_item_tag(
+    db_path: &Path,
+    media_id: i64,
+    name: &str,
+    source: Option<TagSource>,
+) -> Result<bool, String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    db.remove_media_tag(media_id, name, source)
+        .map_err(|err| err.to_string())
+}
+
+/// Remove a manual tag across multiple selected items (`M5-T02`).
+pub fn batch_remove_manual_tags(
+    db_path: &Path,
+    media_ids: &[i64],
+    name: &str,
+) -> Result<usize, String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    db.batch_remove_manual_tag(media_ids, name)
+        .map_err(|err| err.to_string())
+}
+
+/// Update rating (`Some("general")`..`Some("explicit")` or `None`) for one or more items (`M5-T02`).
+pub fn set_items_rating(
+    db_path: &Path,
+    media_ids: &[i64],
+    rating: Option<&str>,
+) -> Result<(), String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    db.batch_set_rating(media_ids, rating)
         .map_err(|err| err.to_string())
 }
 

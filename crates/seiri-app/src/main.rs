@@ -8,7 +8,11 @@ mod gpu;
 #[cfg(windows)]
 mod gpu_thumbs;
 #[cfg(windows)]
+mod lightbox;
+#[cfg(windows)]
 mod menu;
+#[cfg(windows)]
+mod preview_pane;
 #[cfg(windows)]
 mod settings_view;
 #[cfg(windows)]
@@ -17,6 +21,8 @@ mod shell;
 mod tags_view;
 #[cfg(windows)]
 mod ui;
+#[cfg(windows)]
+mod video_host;
 #[cfg(windows)]
 mod win_dialogs;
 
@@ -34,7 +40,9 @@ fn main() {
 fn dispatch() -> i32 {
     let adapter = gpu::adapter_name();
     seiri_app::log_startup("d3d11", adapter.as_deref());
-    match ui::run(adapter.unwrap_or_else(|| "Unknown GPU".to_string())) {
+    let res = ui::run(adapter.unwrap_or_else(|| "Unknown GPU".to_string()));
+    video_host::shutdown();
+    match res {
         Ok(()) => 0,
         Err(err) => {
             tracing::error!(error = %err, "failed to open the Seiri window");

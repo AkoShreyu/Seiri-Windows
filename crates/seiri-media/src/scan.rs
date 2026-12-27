@@ -1,6 +1,6 @@
 //! Incremental multi-folder scan into SQLite v6.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -129,6 +129,18 @@ fn apply_walk(
         .iter()
         .map(|stamp| (stamp.rel_path.as_str(), stamp))
         .collect();
+    let walked_rels: HashSet<&str> = files.iter().map(|f| f.relative_unix.as_str()).collect();
+    let mut missing_by_hash: HashMap<&str, Vec<&MediaStamp>> = HashMap::new();
+    for stamp in &stamps {
+        if let Some(hash) = stamp.content_hash.as_deref()
+            && !hash.is_empty()
+            && (stamp.is_missing
+                || (!walked_rels.contains(stamp.rel_path.as_str())
+                    && !join_rel(root, &stamp.rel_path).exists()))
+        {
+            missing_by_hash.entry(hash).or_default().push(stamp);
+        }
+    }
     let mut present = Vec::with_capacity(files.len());
     for file in files {
         let rel = match allocate_rel(db, folder_id, &file.relative_unix, root, &by_path) {
@@ -153,6 +165,7 @@ fn apply_walk(
             file,
             &rel,
             by_path.get(rel.as_str()).copied(),
+            &mut missing_by_hash,
         ) {
             Ok(Ingest::Added) => report.added += 1,
             Ok(Ingest::Updated) => report.updated += 1,
@@ -175,12 +188,13 @@ fn ingest_file(
     file: &WalkedFile,
     rel: &str,
     existing: Option<&MediaStamp>,
+    missing_by_hash: &mut HashMap<&str, Vec<&MediaStamp>>,
 ) -> Result<Ingest, MediaError> {
     let probe = probe_file(&file.absolute, file.kind)?;
     let (sidecar_rel, sidecar_mtime) = sidecar_facts(root, &file.absolute);
     let item = media_upsert(folder_id, file, rel, &probe, sidecar_rel, sidecar_mtime);
     if existing.is_none()
-        && let Some(old) = rename_candidate(db, folder_id, &probe.content_hash, rel)?
+        && let Some(old) = take_missing_by_hash(missing_by_hash, &probe.content_hash, rel)
     {
         db.rebind_media(old.id, &item)?;
         db.set_color_bucket(old.id, probe.color_bucket.as_deref())?;
@@ -198,6 +212,16 @@ fn ingest_file(
     } else {
         Ingest::Added
     })
+}
+
+fn take_missing_by_hash<'a>(
+    missing_by_hash: &mut HashMap<&str, Vec<&'a MediaStamp>>,
+    hash: &str,
+    new_rel: &str,
+) -> Option<&'a MediaStamp> {
+    let list = missing_by_hash.get_mut(hash)?;
+    let idx = list.iter().position(|stamp| stamp.rel_path != new_rel)?;
+    Some(list.remove(idx))
 }
 
 fn rename_candidate(

@@ -4146,6 +4146,7 @@ version = "0.1.0-alpha.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "raw-window-handle",
  "seiri-core",
  "seiri-db",
  "seiri-media",

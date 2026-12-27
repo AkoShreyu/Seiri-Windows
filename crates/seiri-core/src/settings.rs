@@ -81,6 +81,7 @@ pub enum GalleryLayoutMode {
 pub struct GallerySettings {
     pub layout: GalleryLayoutMode,
     pub thumbnail_px: u32,
+    pub preview_width_px: u32,
 }
 
 impl Default for GallerySettings {
@@ -88,6 +89,7 @@ impl Default for GallerySettings {
         Self {
             layout: GalleryLayoutMode::Grid,
             thumbnail_px: 180,
+            preview_width_px: 320,
         }
     }
 }

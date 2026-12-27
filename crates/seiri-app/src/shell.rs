@@ -3,41 +3,46 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
+    AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, ImageFrame,
     InteractiveElement, IntoElement, KeyBinding, MouseButton, ObjectFit, ParentElement, Pixels,
-    Point, Render, Role, ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement,
-    Styled, StyledImage as _, Subscription, UniformListScrollHandle, Window, canvas, div, hsla,
-    img, px, uniform_list,
+    Point, Render, RenderImage, Role, ScrollHandle, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage as _, Subscription, UniformListScrollHandle,
+    Window, canvas, div, hsla, img, px, uniform_list,
 };
-use seiri_core::{GalleryLayoutMode, MediaItem, MediaKind, Settings, TagCategory};
+use seiri_core::{GalleryLayoutMode, MediaItem, MediaKind, Settings, TagCategory, TagSource};
 use seiri_db::{FolderRecord, LibraryCounts, TagExplorerRow, TagSuggestion};
-use seiri_media::{ConfirmedPermanent, DeleteMode, SidecarTag};
+use seiri_media::{ConfirmedPermanent, DeleteMode, SidecarTag, decode_preview_frames};
 use seiri_ui::input::{Input, InputEvent, InputState};
 use seiri_ui::scrollbar::{Scrollbar, ScrollbarMode};
 use seiri_ui::tokens::{BORDER, icon, radius, space, typography};
 use seiri_ui::{BackdropMode, FluentBuilder as _, Icon, IconName, Palette, h_flex, themes, v_flex};
 
 use crate::gpu_thumbs::GpuThumbCache;
+use crate::lightbox::{self, LightboxState};
 use crate::menu::{MenuItem, OpenMenu, render_menu_overlay};
+use crate::preview_pane;
 use crate::settings_view;
 use crate::tags_view;
+use crate::video_host;
 use seiri_app::gallery_layout::{
     GAP_PX, GalleryLayout, GallerySlice, PlacedTile, UNIT_PX, format_duration,
 };
 use seiri_app::library::{
-    LibrarySnapshot, WatcherPool, abs_path_for, check_media_embedding, copy_media_paths,
-    delete_media_items, export_media_sidecar, open_media_file, query_snapshot, read_media_sidecar,
-    remove_folder_from_db, rescan_roots, reveal_media_file, set_media_favorite, suggest_query_tags,
+    InspectorData, LibrarySnapshot, WatcherPool, abs_path_for, add_manual_tags,
+    batch_remove_manual_tags, check_media_embedding, copy_media_paths, delete_media_items,
+    export_media_sidecar, load_item_inspector, open_media_file, query_snapshot, read_media_sidecar,
+    remove_folder_from_db, remove_item_tag, rescan_roots, reveal_media_file, set_items_rating,
+    set_media_favorite, suggest_query_tags,
 };
 use seiri_app::query_ux::{
     QueryValidation, apply_suggestion, extract_active_token, record_recent_search, validate_query,
 };
-use seiri_app::state::{
-    GroupMode, NavSection, RatingFilter, SortDir, SortKey, TabState, format_bytes,
-};
+use seiri_app::state::{GroupMode, NavSection, RatingFilter, SortDir, SortKey, TabState};
+use seiri_app::thumb_cache::rgba_to_bgra;
 
 pub(crate) fn category_color(category: TagCategory, p: &Palette) -> gpui::Hsla {
     match category {
@@ -74,6 +79,7 @@ gpui::actions!(
         ExtendRight,
         ExtendUp,
         ExtendDown,
+        OpenLightboxAction,
     ]
 );
 
@@ -94,6 +100,8 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("shift-delete", PermanentDeleteSelected, ctx),
         KeyBinding::new("escape", DismissOverlay, ctx),
         KeyBinding::new("ctrl-a", SelectAll, gallery),
+        KeyBinding::new("space", OpenLightboxAction, gallery),
+        KeyBinding::new("enter", OpenLightboxAction, gallery),
         KeyBinding::new("left", NavLeft, gallery),
         KeyBinding::new("right", NavRight, gallery),
         KeyBinding::new("up", NavUp, gallery),
@@ -103,6 +111,7 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("shift-up", ExtendUp, gallery),
         KeyBinding::new("shift-down", ExtendDown, gallery),
     ]);
+    lightbox::register_keybindings(cx);
 }
 
 pub(crate) struct ConfirmPermanentDelete {
@@ -166,6 +175,16 @@ pub struct SeiriShell {
     pub(crate) open_menu: Option<OpenMenu>,
     pub(crate) confirm_delete: Option<ConfirmPermanentDelete>,
     pub(crate) preview_sidecar: Option<(i64, PathBuf, Vec<SidecarTag>)>,
+    pub(crate) preview_inspector: Option<(i64, InspectorData)>,
+    pub(crate) preview_image: Option<(i64, Arc<RenderImage>)>,
+    pub(crate) preview_exif_open: bool,
+    pub(crate) preview_resizing: bool,
+    pub(crate) preview_video_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    pub(crate) preview_tag_input: Entity<InputState>,
+    pub(crate) preview_tag_category: TagCategory,
+    pub(crate) preview_tag_suggestions: Vec<TagSuggestion>,
+    pub(crate) lightbox: Option<LightboxState>,
+    video_poll_active: bool,
 
     search_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     slider_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -206,6 +225,8 @@ impl SeiriShell {
                 .default_value(accent_initial)
         });
         let tag_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tags…"));
+        let preview_tag_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("+ Add tag (Enter)…"));
 
         let sub_search =
             cx.subscribe_in(
@@ -260,12 +281,29 @@ impl SeiriShell {
                     }
                 }
             });
+        let sub_pv_tag = cx.subscribe_in(
+            &preview_tag_input,
+            window,
+            |this, input, event, window, cx| match event {
+                InputEvent::Change => {
+                    let value = input.read(cx).value().to_string();
+                    this.refresh_preview_tag_suggestions(&value, cx);
+                }
+                InputEvent::PressEnter { .. } => {
+                    let ids: Vec<i64> = this.current_tab().selected_ids.iter().copied().collect();
+                    if !ids.is_empty() {
+                        this.submit_manual_tag_input(ids, window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
 
         let _ = seiri_db::LibraryDb::open(&db_path);
         let cache_dir = seiri_app::data_directory().join("thumbs");
         let mem_mb = settings.cache.memory_limit_mb;
         let disk_mb = settings.cache.disk_limit_mb;
-        let mut subscriptions = vec![sub_search, sub_accent, sub_tag_search];
+        let mut subscriptions = vec![sub_search, sub_accent, sub_tag_search, sub_pv_tag];
         let mut thumb_error = None;
         let thumb_cache = match GpuThumbCache::new(db_path.clone(), cache_dir, mem_mb, disk_mb) {
             Ok(cache) => {
@@ -332,6 +370,16 @@ impl SeiriShell {
             open_menu: None,
             confirm_delete: None,
             preview_sidecar: None,
+            preview_inspector: None,
+            preview_image: None,
+            preview_exif_open: false,
+            preview_resizing: false,
+            preview_video_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            preview_tag_input,
+            preview_tag_category: TagCategory::General,
+            preview_tag_suggestions: Vec::new(),
+            lightbox: None,
+            video_poll_active: false,
             search_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             slider_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             slider_dragging: false,
@@ -753,7 +801,11 @@ impl SeiriShell {
             let vp_w = f32::from(self.viewport.get().size.width);
             if vp_w > 120.0 {
                 let side = if self.sidebar_collapsed { 0.0 } else { 220.0 };
-                let insp = if self.preview_open { 280.0 } else { 0.0 };
+                let insp = if self.preview_open {
+                    self.settings.gallery.preview_width_px as f32
+                } else {
+                    0.0
+                };
                 (vp_w - side - insp).max(240.0)
             } else {
                 860.0
@@ -849,7 +901,7 @@ impl SeiriShell {
         }
     }
 
-    fn selected_items_with_paths(&self) -> Vec<(i64, PathBuf)> {
+    pub(crate) fn selected_items_with_paths(&self) -> Vec<(i64, PathBuf)> {
         let selected = &self.current_tab().selected_ids;
         self.visible_items
             .iter()
@@ -860,7 +912,7 @@ impl SeiriShell {
             .collect()
     }
 
-    fn primary_selected_item(&self) -> Option<&MediaItem> {
+    pub(crate) fn primary_selected_item(&self) -> Option<&MediaItem> {
         let tab = self.current_tab();
         tab.anchor_id
             .and_then(|id| self.visible_items.iter().find(|item| item.id == id))
@@ -871,35 +923,450 @@ impl SeiriShell {
             })
     }
 
+    fn drop_preview_image(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, old)) = self.preview_image.take() {
+            cx.defer(move |cx| cx.drop_image(old, None));
+        }
+    }
+
     fn refresh_preview_sidecar(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = self.primary_selected_item() else {
+        let Some(item) = self.primary_selected_item().cloned() else {
             self.preview_sidecar = None;
+            self.preview_inspector = None;
+            self.drop_preview_image(cx);
+            video_host::hide_immediate();
             return;
         };
-        let Some(path) = abs_path_for(item, &self.snapshot.folder_roots) else {
+        let Some(path) = abs_path_for(&item, &self.snapshot.folder_roots) else {
             self.preview_sidecar = None;
+            self.preview_inspector = None;
+            self.drop_preview_image(cx);
+            video_host::hide_immediate();
             return;
         };
         let media_id = item.id;
-        if self
-            .preview_sidecar
-            .as_ref()
-            .is_some_and(|(id, p, _)| *id == media_id && *p == path)
-        {
-            return;
+        let is_video = item.kind == MediaKind::Video;
+        if is_video {
+            self.drop_preview_image(cx);
         }
+        let need_image = !is_video
+            && self
+                .preview_image
+                .as_ref()
+                .is_none_or(|(id, _)| *id != media_id);
+
+        let db_path = self.db_path.clone();
+        let path_for_img = path.clone();
         cx.spawn(async move |this, cx| {
-            let loaded = cx
-                .background_spawn(async move { read_media_sidecar(&path) })
+            let insp = cx
+                .background_spawn(
+                    async move { load_item_inspector(&db_path, media_id, Some(&path)) },
+                )
                 .await;
             let _ = this.update(cx, |shell, cx| {
-                if let Ok((sidecar_path, tags)) = loaded {
-                    shell.preview_sidecar = Some((media_id, sidecar_path, tags));
+                if let Ok(data) = insp {
+                    shell.preview_sidecar = data
+                        .sidecar
+                        .as_ref()
+                        .map(|(p, t)| (media_id, p.clone(), t.clone()));
+                    shell.preview_inspector = Some((media_id, data));
+                    cx.notify();
+                }
+            });
+
+            if need_image {
+                let decoded = cx
+                    .background_spawn(async move { decode_preview_frames(&path_for_img, 1600) })
+                    .await;
+                if let Ok(frames) = decoded {
+                    let render_frames: Vec<ImageFrame> = frames
+                        .into_iter()
+                        .filter_map(|f| {
+                            ImageFrame::from_bgra(
+                                f.width,
+                                f.height,
+                                rgba_to_bgra(&f.rgba),
+                                Duration::from_millis(u64::from(f.delay_ms)),
+                            )
+                            .ok()
+                        })
+                        .collect();
+                    if !render_frames.is_empty() {
+                        let render_img = Arc::new(RenderImage::from_frames(render_frames));
+                        let _ = this.update(cx, |shell, cx| {
+                            if shell
+                                .primary_selected_item()
+                                .is_some_and(|i| i.id == media_id)
+                            {
+                                shell.drop_preview_image(cx);
+                                shell.preview_image = Some((media_id, render_img));
+                                cx.notify();
+                            } else {
+                                cx.defer(move |cx| cx.drop_image(render_img, None));
+                            }
+                        });
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn ensure_video_poll(&mut self, cx: &mut Context<Self>) {
+        if self.video_poll_active {
+            return;
+        }
+        self.video_poll_active = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
+                let snap = video_host::snapshot();
+                let Ok(keep_going) = this.update(cx, |shell, cx| {
+                    cx.notify();
+                    if !snap.playing {
+                        shell.video_poll_active = false;
+                        false
+                    } else {
+                        true
+                    }
+                }) else {
+                    break;
+                };
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn sync_video_overlay(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let occluded = self.open_menu.is_some() || self.confirm_delete.is_some();
+        let owner = video_host::owner_hwnd(window).unwrap_or(0);
+        if occluded || owner == 0 {
+            video_host::hide_immediate();
+            return;
+        }
+
+        if let Some(ref lb) = self.lightbox {
+            if let Some(item) = self.visible_items.iter().find(|i| i.id == lb.item_id)
+                && item.kind == MediaKind::Video
+                && let Some(ref path) = lb.path
+            {
+                if let Some(rect) = video_host::screen_rect(lb.video_bounds.get(), window) {
+                    let snap = video_host::snapshot();
+                    if snap.active_path.as_ref() != Some(path) {
+                        video_host::play_or_attach(owner, path, rect);
+                        self.ensure_video_poll(cx);
+                    } else {
+                        video_host::reposition(owner, rect);
+                    }
+                }
+                return;
+            }
+            video_host::hide_immediate();
+            return;
+        }
+
+        if self.preview_open
+            && self.current_tab().section.is_gallery()
+            && self.current_tab().selected_ids.len() == 1
+            && let Some(item) = self.primary_selected_item()
+            && item.kind == MediaKind::Video
+            && let Some(path) = abs_path_for(item, &self.snapshot.folder_roots)
+        {
+            if let Some(rect) = video_host::screen_rect(self.preview_video_bounds.get(), window) {
+                let snap = video_host::snapshot();
+                if snap.active_path.as_ref() == Some(&path) {
+                    video_host::reposition(owner, rect);
+                } else {
+                    video_host::hide_immediate();
+                }
+            }
+            return;
+        }
+
+        video_host::hide_immediate();
+    }
+
+    fn refresh_preview_tag_suggestions(&mut self, query: &str, cx: &mut Context<Self>) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            self.preview_tag_suggestions.clear();
+            cx.notify();
+            return;
+        }
+        let (cat, prefix) = if let Some((cat_raw, body)) = trimmed.split_once(':') {
+            let c = TagCategory::parse(&cat_raw.to_ascii_lowercase());
+            (c, body.trim().to_string())
+        } else {
+            (None, trimmed.to_string())
+        };
+        if prefix.is_empty() {
+            self.preview_tag_suggestions.clear();
+            cx.notify();
+            return;
+        }
+        let db_path = self.db_path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { suggest_query_tags(&db_path, &prefix, cat, 8) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if let Ok(hits) = res {
+                    shell.preview_tag_suggestions = hits;
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    pub(crate) fn submit_manual_tag_input(
+        &mut self,
+        media_ids: Vec<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self.preview_tag_input.read(cx).value().to_string();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || media_ids.is_empty() {
+            return;
+        }
+        let (cat, name) = if let Some((cat_raw, body)) = trimmed.split_once(':') {
+            if let Some(parsed) = TagCategory::parse(&cat_raw.to_ascii_lowercase()) {
+                (parsed, body.trim().to_string())
+            } else {
+                (self.preview_tag_category, trimmed.to_string())
+            }
+        } else {
+            (self.preview_tag_category, trimmed.to_string())
+        };
+        if name.is_empty() {
+            return;
+        }
+        self.add_manual_tag_direct(media_ids, &name, cat, window, cx);
+    }
+
+    pub(crate) fn add_manual_tag_direct(
+        &mut self,
+        media_ids: Vec<i64>,
+        name: &str,
+        category: TagCategory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let db_path = self.db_path.clone();
+        let tag_name = name.to_string();
+        let count = media_ids.len();
+        self.preview_tag_suggestions.clear();
+        self.preview_tag_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    add_manual_tags(&db_path, &media_ids, &tag_name, category)
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| match res {
+                Ok(()) => {
+                    shell.status_notice = Some(format!("Added manual tag across {count} item(s)"));
+                    shell.reload_active_tab(cx);
+                }
+                Err(err) => {
+                    shell.status_notice = Some(format!("Failed to add tag: {err}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn remove_manual_tag_from_input(
+        &mut self,
+        media_ids: Vec<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self.preview_tag_input.read(cx).value().to_string();
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() || media_ids.is_empty() {
+            return;
+        }
+        self.preview_tag_suggestions.clear();
+        self.preview_tag_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        let db_path = self.db_path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    batch_remove_manual_tags(&db_path, &media_ids, &trimmed)
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| match res {
+                Ok(n) => {
+                    shell.status_notice = Some(format!("Removed manual tag from {n} item(s)"));
+                    shell.reload_active_tab(cx);
+                }
+                Err(err) => {
+                    shell.status_notice = Some(format!("Failed to remove tag: {err}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn remove_single_tag(
+        &mut self,
+        media_id: i64,
+        name: String,
+        source: Option<TagSource>,
+        cx: &mut Context<Self>,
+    ) {
+        let db_path = self.db_path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { remove_item_tag(&db_path, media_id, &name, source) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if let Err(err) = res {
+                    shell.status_notice = Some(format!("Failed to remove tag: {err}"));
+                    cx.notify();
+                } else {
+                    shell.reload_active_tab(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_rating_edit(
+        &mut self,
+        media_ids: Vec<i64>,
+        rating: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let db_path = self.db_path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    set_items_rating(&db_path, &media_ids, rating.as_deref())
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if let Err(err) = res {
+                    shell.status_notice = Some(format!("Rating update failed: {err}"));
+                    cx.notify();
+                } else {
+                    shell.reload_active_tab(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_lightbox_for(
+        &mut self,
+        item_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.visible_items.iter().find(|i| i.id == item_id).cloned() else {
+            return;
+        };
+        if let Some(old_lb) = self.lightbox.take()
+            && let Some(old_img) = old_lb.image
+        {
+            cx.defer(move |cx| cx.drop_image(old_img, None));
+        }
+        let abs = abs_path_for(&item, &self.snapshot.folder_roots);
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        self.lightbox = Some(LightboxState::new(&item, abs.clone(), focus));
+        self.select_item(item_id, false, false, cx);
+
+        if item.kind != MediaKind::Video
+            && let Some(path) = abs
+        {
+            cx.spawn(async move |this, cx| {
+                let decoded = cx
+                    .background_spawn(async move { decode_preview_frames(&path, 2560) })
+                    .await;
+                if let Ok(frames) = decoded {
+                    let render_frames: Vec<ImageFrame> = frames
+                        .into_iter()
+                        .filter_map(|f| {
+                            ImageFrame::from_bgra(
+                                f.width,
+                                f.height,
+                                rgba_to_bgra(&f.rgba),
+                                Duration::from_millis(u64::from(f.delay_ms)),
+                            )
+                            .ok()
+                        })
+                        .collect();
+                    if !render_frames.is_empty() {
+                        let first_size = render_frames[0].size();
+                        let render_img = Arc::new(RenderImage::from_frames(render_frames));
+                        let _ = this.update(cx, |shell, cx| {
+                            if let Some(ref mut lb) = shell.lightbox
+                                && lb.item_id == item_id
+                            {
+                                if let Some(old) = lb.image.replace(render_img) {
+                                    cx.defer(move |cx| cx.drop_image(old, None));
+                                }
+                                lb.dims = (first_size.width.0 as f32, first_size.height.0 as f32);
+                                lb.zoom_initialized = false;
+                                lb.recompute_fit();
+                                cx.notify();
+                            } else {
+                                cx.defer(move |cx| cx.drop_image(render_img, None));
+                            }
+                        });
+                    }
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn step_lightbox(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current_id) = self.lightbox.as_ref().map(|lb| lb.item_id) else {
+            return;
+        };
+        if self.visible_items.is_empty() {
+            return;
+        }
+        let cur_ix = self
+            .visible_items
+            .iter()
+            .position(|i| i.id == current_id)
+            .unwrap_or(0) as isize;
+        let len = self.visible_items.len() as isize;
+        let next_ix = ((cur_ix + delta).rem_euclid(len)) as usize;
+        let next_id = self.visible_items[next_ix].id;
+        self.open_lightbox_for(next_id, window, cx);
+    }
+
+    pub(crate) fn close_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(old_lb) = self.lightbox.take()
+            && let Some(old_img) = old_lb.image
+        {
+            cx.defer(move |cx| cx.drop_image(old_img, None));
+        }
+        video_host::hide_immediate();
+        self.gallery_focus.focus(window, cx);
+        cx.notify();
     }
 
     fn select_item(&mut self, id: i64, ctrl: bool, shift: bool, cx: &mut Context<Self>) {
@@ -1083,7 +1550,7 @@ impl SeiriShell {
         cx.notify();
     }
 
-    fn run_open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(crate) fn run_open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_spawn(async move { open_media_file(&path) })
@@ -1098,7 +1565,7 @@ impl SeiriShell {
         .detach();
     }
 
-    fn run_reveal_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(crate) fn run_reveal_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_spawn(async move { reveal_media_file(&path) })
@@ -1113,7 +1580,7 @@ impl SeiriShell {
         .detach();
     }
 
-    fn run_copy_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    pub(crate) fn run_copy_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let count = paths.len();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -1130,7 +1597,7 @@ impl SeiriShell {
         .detach();
     }
 
-    fn toggle_favorite(&mut self, id: i64, favorite: bool, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_favorite(&mut self, id: i64, favorite: bool, cx: &mut Context<Self>) {
         self.batch_set_favorite(vec![id], favorite, cx);
     }
 
@@ -1157,7 +1624,11 @@ impl SeiriShell {
         .detach();
     }
 
-    fn batch_export_sidecars(&mut self, pairs: Vec<(i64, PathBuf)>, cx: &mut Context<Self>) {
+    pub(crate) fn batch_export_sidecars(
+        &mut self,
+        pairs: Vec<(i64, PathBuf)>,
+        cx: &mut Context<Self>,
+    ) {
         let db_path = self.db_path.clone();
         let count = pairs.len();
         cx.spawn(async move |this, cx| {
@@ -1208,7 +1679,7 @@ impl SeiriShell {
         .detach();
     }
 
-    fn write_sidecar_file(&mut self, id: i64, path: PathBuf, cx: &mut Context<Self>) {
+    pub(crate) fn write_sidecar_file(&mut self, id: i64, path: PathBuf, cx: &mut Context<Self>) {
         let db_path = self.db_path.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -1236,6 +1707,8 @@ impl SeiriShell {
         if items.is_empty() {
             return;
         }
+        let paths: Vec<PathBuf> = items.iter().map(|(_, p)| p.clone()).collect();
+        video_host::release_paths(&paths);
         let db_path = self.db_path.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -2336,10 +2809,8 @@ impl SeiriShell {
                     cx.stop_propagation();
                     gallery_focus.focus(window, cx);
                     this.select_item(item_id, ev.modifiers.control, ev.modifiers.shift, cx);
-                    if ev.click_count == 2
-                        && let Some(path) = abs_path.clone()
-                    {
-                        this.run_open_path(path, cx);
+                    if ev.click_count == 2 {
+                        this.open_lightbox_for(item_id, window, cx);
                     }
                 }),
             )
@@ -2474,7 +2945,12 @@ impl SeiriShell {
             .into_any_element()
     }
 
-    fn render_gallery_body(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_gallery_body(
+        &mut self,
+        p: &Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         self.ensure_gallery_layout();
         let body = if self.visible_items.is_empty() {
             let has_roots = !self.settings.library.roots.is_empty();
@@ -2723,6 +3199,11 @@ impl SeiriShell {
                 .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
                     this.select_all_visible(cx);
                 }))
+                .on_action(cx.listener(|this, _: &OpenLightboxAction, window, cx| {
+                    if let Some(id) = this.primary_selected_item().map(|i| i.id) {
+                        this.open_lightbox_for(id, window, cx);
+                    }
+                }))
                 .on_action(cx.listener(|this, _: &NavLeft, _, cx| {
                     this.navigate_gallery(-1, 0, false, cx);
                 }))
@@ -2820,235 +3301,11 @@ impl SeiriShell {
                 .min_h_0()
                 .items_stretch()
                 .child(div().flex_1().min_w_0().flex().flex_col().child(body))
-                .child(self.render_preview_pane(p, cx))
+                .child(preview_pane::render_preview_pane(self, p, window, cx))
                 .into_any_element()
         } else {
             body
         }
-    }
-
-    fn render_preview_pane(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected = self.primary_selected_item().cloned();
-        let content = match selected {
-            None => v_flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .p(px(20.))
-                .gap(px(8.))
-                .child(
-                    Icon::new(IconName::PanelRight)
-                        .size(px(28.))
-                        .text_color(p.text_tertiary),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(p.text_secondary)
-                        .child("Select a media item to inspect metadata"),
-                )
-                .into_any_element(),
-            Some(item) => {
-                let abs = abs_path_for(&item, &self.snapshot.folder_roots);
-                let sidecar_tags = self
-                    .preview_sidecar
-                    .as_ref()
-                    .filter(|(id, _, _)| *id == item.id)
-                    .map(|(_, _, tags)| tags.clone())
-                    .unwrap_or_default();
-                let item_id = item.id;
-                let fav = item.is_favorite;
-
-                v_flex()
-                    .id("preview-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .p(px(14.))
-                    .gap(px(10.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.preview_scroll)
-                    .child(
-                        div()
-                            .p(px(12.))
-                            .rounded(radius::MEDIUM)
-                            .bg(p.tile_bg)
-                            .border(BORDER)
-                            .border_color(p.border)
-                            .child(
-                                v_flex()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(p.text)
-                                            .child(item.file_name.clone()),
-                                    )
-                                    .child(div().text_xs().text_color(p.text_secondary).child(
-                                        format!(
-                                            "{} · {} · {}",
-                                            item.kind.as_str(),
-                                            match (item.width, item.height) {
-                                                (Some(w), Some(h)) => format!("{w}×{h}"),
-                                                _ => "unknown dims".to_string(),
-                                            },
-                                            format_bytes(item.byte_size)
-                                        ),
-                                    ))
-                                    .when_some(abs.clone(), |d, path| {
-                                        d.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(p.text_tertiary)
-                                                .child(path.display().to_string()),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(6.))
-                            .flex_wrap()
-                            .when_some(abs.clone(), |d, path| {
-                                let p1 = path.clone();
-                                let p2 = path.clone();
-                                d.child(preview_action_btn(
-                                    "pv-open",
-                                    "Open",
-                                    IconName::ExternalLink,
-                                    p,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.run_open_path(p1.clone(), cx);
-                                    }),
-                                ))
-                                .child(preview_action_btn(
-                                    "pv-reveal",
-                                    "Reveal",
-                                    IconName::FolderOpen,
-                                    p,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.run_reveal_path(p2.clone(), cx);
-                                    }),
-                                ))
-                                .child(preview_action_btn(
-                                    "pv-copy",
-                                    "Copy",
-                                    IconName::Copy,
-                                    p,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.run_copy_paths(vec![path.clone()], cx);
-                                    }),
-                                ))
-                            })
-                            .child(preview_action_btn(
-                                "pv-fav",
-                                if fav { "Unfavorite" } else { "Favorite" },
-                                IconName::Heart,
-                                p,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.toggle_favorite(item_id, !fav, cx);
-                                }),
-                            ))
-                            .child({
-                                let item_for_sim = item.clone();
-                                preview_action_btn(
-                                    "pv-similar",
-                                    "Similar",
-                                    IconName::Sparkles,
-                                    p,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.trigger_find_similar(&item_for_sim, cx);
-                                    }),
-                                )
-                            }),
-                    )
-                    .child(
-                        v_flex()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(p.text_secondary)
-                                    .child(format!("Sidecar .txt tags ({})", sidecar_tags.len())),
-                            )
-                            .child(if sidecar_tags.is_empty() {
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_tertiary)
-                                    .child("No .txt sidecar tags beside this file.")
-                            } else {
-                                div().flex().flex_wrap().gap(px(4.)).children(
-                                    sidecar_tags.into_iter().take(24).map(|tag| {
-                                        div()
-                                            .px(px(7.))
-                                            .py(px(2.))
-                                            .rounded(radius::SMALL)
-                                            .bg(p.selection)
-                                            .border(BORDER)
-                                            .border_color(p.selection_border)
-                                            .text_xs()
-                                            .text_color(p.text)
-                                            .child(tag.name)
-                                    }),
-                                )
-                            }),
-                    )
-                    .into_any_element()
-            }
-        };
-
-        v_flex()
-            .w(px(300.))
-            .flex_shrink_0()
-            .h_full()
-            .bg(p.sidebar_bg)
-            .border_l(BORDER)
-            .border_color(p.divider)
-            .child(
-                h_flex()
-                    .h(px(36.))
-                    .px(px(14.))
-                    .justify_between()
-                    .border_b(BORDER)
-                    .border_color(p.divider)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(p.text_secondary)
-                            .child("INSPECTOR"),
-                    )
-                    .child(
-                        h_flex()
-                            .id("pv-close")
-                            .size(px(22.))
-                            .justify_center()
-                            .rounded(radius::SMALL)
-                            .text_color(p.text_tertiary)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(p.hover).text_color(p.text))
-                            .child(Icon::new(IconName::X).size(icon::XS))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.preview_open = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(content)
-                    .child(Scrollbar::vertical(
-                        "preview-bar",
-                        &self.preview_scroll,
-                        ScrollbarMode::Hover,
-                    )),
-            )
     }
 
     fn render_placeholder_page(
@@ -3263,33 +3520,9 @@ fn folder_display_name(folder: &FolderRecord) -> String {
         .unwrap_or_else(|| folder.root_path.clone())
 }
 
-fn preview_action_btn(
-    id: &'static str,
-    label: &'static str,
-    icon_name: IconName,
-    p: &Palette,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    h_flex()
-        .id(id)
-        .h(px(28.))
-        .px(px(10.))
-        .gap(px(5.))
-        .rounded(radius::SMALL)
-        .bg(p.hover)
-        .border(BORDER)
-        .border_color(p.border)
-        .text_xs()
-        .text_color(p.text)
-        .cursor_pointer()
-        .hover(|s| s.bg(p.pressed))
-        .child(Icon::new(icon_name).size(icon::XS).text_color(p.accent))
-        .child(label)
-        .on_click(on_click)
-}
-
 impl Render for SeiriShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_video_overlay(window, cx);
         let p = *cx.global::<Palette>();
         let viewport_cell = self.viewport.clone();
         let section = self.current_tab().section.clone();
@@ -3306,7 +3539,7 @@ impl Render for SeiriShell {
                 IconName::Sparkles,
                 &p,
             ),
-            _ => self.render_gallery_body(&p, cx),
+            _ => self.render_gallery_body(&p, window, cx),
         };
 
         let show_commandbar = section.is_gallery();
@@ -3376,7 +3609,32 @@ impl Render for SeiriShell {
                 cx.notify();
             }))
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
-                if this.slider_dragging {
+                if this.preview_resizing {
+                    let vp_right = f32::from(this.viewport.get().right());
+                    let next_w = (vp_right - f32::from(ev.position.x))
+                        .clamp(240.0, 560.0)
+                        .round() as u32;
+                    if this.settings.gallery.preview_width_px != next_w {
+                        this.settings.gallery.preview_width_px = next_w;
+                        this.layout_epoch = this.layout_epoch.wrapping_add(1);
+                        cx.notify();
+                    }
+                } else if let Some(ref mut lb) = this.lightbox
+                    && let Some((origin, start_off)) = lb.panning
+                {
+                    let b = lb.stage_bounds.get();
+                    let area = (
+                        f32::from(b.size.width).max(320.0),
+                        f32::from(b.size.height).max(240.0),
+                    );
+                    let raw = (
+                        start_off.0 + f32::from(ev.position.x - origin.x),
+                        start_off.1 + f32::from(ev.position.y - origin.y),
+                    );
+                    let img_sz = (lb.dims.0 * lb.zoom, lb.dims.1 * lb.zoom);
+                    lb.offset = seiri_app::zoom::clamp_offset(raw, img_sz, area);
+                    cx.notify();
+                } else if this.slider_dragging {
                     let b = this.slider_bounds.get();
                     if f32::from(b.size.width) > 1.0 {
                         let t = ((f32::from(ev.position.x - b.left())) / f32::from(b.size.width))
@@ -3424,6 +3682,16 @@ impl Render for SeiriShell {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    if this.preview_resizing {
+                        this.preview_resizing = false;
+                        this.persist_settings();
+                        cx.notify();
+                    }
+                    if let Some(ref mut lb) = this.lightbox
+                        && lb.panning.take().is_some()
+                    {
+                        cx.notify();
+                    }
                     if this.slider_dragging {
                         this.slider_dragging = false;
                         this.persist_settings();
@@ -3459,6 +3727,9 @@ impl Render for SeiriShell {
                     .inset_0(),
             )
             .when_some(self.render_search_popup(&p, cx), |d, popup| d.child(popup))
+            .when_some(lightbox::render_lightbox(self, &p, window, cx), |d, lb| {
+                d.child(lb)
+            })
             .when_some(self.open_menu.as_ref(), |d, menu| {
                 let entity = cx.entity().downgrade();
                 let vp = self.viewport.get();

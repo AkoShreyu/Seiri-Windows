@@ -1,9 +1,13 @@
 //! Pure-Rust thumbnail decode, with Windows Shell and WIC as later fallbacks.
 
+use std::fs::File;
+use std::io::BufReader;
 use std::path::Path;
 
+use image::codecs::gif::GifDecoder;
+use image::codecs::webp::WebPDecoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, RgbaImage};
+use image::{AnimationDecoder, DynamicImage, GenericImageView, RgbaImage};
 
 use crate::classify::classify_ext;
 use crate::container::{find_embedded_jpeg, probe_container};
@@ -50,6 +54,85 @@ pub fn fit_size(width: u32, height: u32, edge: u32) -> (u32, u32) {
         let width = (u64::from(width) * u64::from(edge) / u64::from(height)).max(1);
         (u32::try_from(width).unwrap_or(1), edge)
     }
+}
+
+/// Single RGBA frame from [`decode_preview_frames`] (still or animated GIF/WebP).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub delay_ms: u32,
+}
+
+const MAX_ANIMATED_FRAMES: usize = 240;
+
+/// Decode a still image or animated GIF/WebP sequence scaled inside `max_edge_px`
+/// for the Preview Pane (`M5-T01`) and Lightbox (`M5-T04`).
+///
+/// # Errors
+///
+/// Returns an error if the image cannot be decoded.
+pub fn decode_preview_frames(
+    path: &Path,
+    max_edge_px: u32,
+) -> Result<Vec<DecodedFrame>, MediaError> {
+    let max_edge = max_edge_px.max(256);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    if ext == "gif"
+        && let Ok(file) = File::open(path)
+        && let Ok(decoder) = GifDecoder::new(BufReader::new(file))
+        && let Ok(frames) = collect_animated(decoder.into_frames(), max_edge)
+        && !frames.is_empty()
+    {
+        return Ok(frames);
+    }
+
+    if ext == "webp"
+        && let Ok(file) = File::open(path)
+        && let Ok(decoder) = WebPDecoder::new(BufReader::new(file))
+        && decoder.has_animation()
+        && let Ok(frames) = collect_animated(decoder.into_frames(), max_edge)
+        && !frames.is_empty()
+    {
+        return Ok(frames);
+    }
+
+    let thumb = decode_thumbnail(path, max_edge)?;
+    Ok(vec![DecodedFrame {
+        width: thumb.width,
+        height: thumb.height,
+        rgba: thumb.pixels,
+        delay_ms: 0,
+    }])
+}
+
+fn collect_animated<'a>(
+    frames: image::Frames<'a>,
+    max_edge: u32,
+) -> Result<Vec<DecodedFrame>, MediaError> {
+    let mut out = Vec::new();
+    for frame_res in frames.take(MAX_ANIMATED_FRAMES) {
+        let frame =
+            frame_res.map_err(|err| MediaError::message(format!("animation frame: {err}")))?;
+        let (num, den) = frame.delay().numer_denom_ms();
+        let delay_ms = (num / den.max(1)).max(20);
+        let rgba = frame.into_buffer();
+        let dyn_img = DynamicImage::ImageRgba8(rgba);
+        let fitted = fit_image(&dyn_img, max_edge);
+        out.push(DecodedFrame {
+            width: fitted.width,
+            height: fitted.height,
+            rgba: fitted.pixels,
+            delay_ms,
+        });
+    }
+    Ok(out)
 }
 
 /// Decode a thumbnail for `path`, longest side `edge`.

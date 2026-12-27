@@ -5,6 +5,7 @@ pub mod library;
 pub mod query_ux;
 pub mod state;
 pub mod thumb_cache;
+pub mod zoom;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
