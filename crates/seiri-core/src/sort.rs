@@ -127,6 +127,7 @@ pub enum GroupField {
     Day,
     Folder,
     Rating,
+    Kind,
     Color,
 }
 
@@ -137,6 +138,7 @@ pub struct GroupInput<'a> {
     pub taken_at: Option<&'a str>,
     pub folder: &'a str,
     pub rating: Option<&'a str>,
+    pub kind: &'a str,
     pub color: Option<&'a str>,
 }
 
@@ -152,6 +154,11 @@ pub fn group_label(field: GroupField, item: &GroupInput<'_>) -> String {
             .map(|value| value.trim().to_ascii_lowercase())
             .filter(|value| !value.is_empty())
             .unwrap_or_default(),
+        GroupField::Kind => match item.kind.trim().to_ascii_lowercase().as_str() {
+            "image" | "images" => "Images".to_string(),
+            "video" | "videos" => "Videos".to_string(),
+            other => other.to_string(),
+        },
         GroupField::Color => item
             .color
             .map(|value| value.trim().to_ascii_lowercase())
@@ -396,6 +403,7 @@ mod tests {
             taken_at: Some("2024-03-15T10:00:00Z"),
             folder: "Vacations",
             rating: Some("Explicit"),
+            kind: "video",
             color: Some("Blue"),
         };
         assert_eq!(group_label(GroupField::Year, &item), "2024");
@@ -403,6 +411,7 @@ mod tests {
         assert_eq!(group_label(GroupField::Day, &item), "2024-03-15");
         assert_eq!(group_label(GroupField::Folder, &item), "Vacations");
         assert_eq!(group_label(GroupField::Rating, &item), "explicit");
+        assert_eq!(group_label(GroupField::Kind, &item), "Videos");
         assert_eq!(group_label(GroupField::Color, &item), "blue");
     }
 
@@ -412,6 +421,7 @@ mod tests {
             taken_at: None,
             folder: "",
             rating: None,
+            kind: "",
             color: None,
         };
         assert_eq!(group_label(GroupField::Month, &item), "");
@@ -419,9 +429,11 @@ mod tests {
             taken_at: Some("nope"),
             folder: "",
             rating: None,
+            kind: "image",
             color: None,
         };
         assert_eq!(group_label(GroupField::Day, &bad), "");
+        assert_eq!(group_label(GroupField::Kind, &bad), "Images");
     }
 
     #[test]

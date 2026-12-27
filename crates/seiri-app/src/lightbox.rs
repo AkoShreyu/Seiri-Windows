@@ -31,6 +31,8 @@ gpui::actions!(
         LightboxNext,
         LightboxFit,
         LightboxActualSize,
+        LightboxZoomIn,
+        LightboxZoomOut,
         LightboxToggleDrawer,
         LightboxClose,
     ]
@@ -46,6 +48,9 @@ pub(crate) fn register_keybindings(cx: &mut gpui::App) {
         KeyBinding::new("0", LightboxFit, ctx),
         KeyBinding::new("f", LightboxFit, ctx),
         KeyBinding::new("1", LightboxActualSize, ctx),
+        KeyBinding::new("=", LightboxZoomIn, ctx),
+        KeyBinding::new("+", LightboxZoomIn, ctx),
+        KeyBinding::new("-", LightboxZoomOut, ctx),
         KeyBinding::new("i", LightboxToggleDrawer, ctx),
         KeyBinding::new("escape", LightboxClose, ctx),
     ]);
@@ -129,6 +134,19 @@ impl LightboxState {
         );
         self.zoom = 1.0;
         self.offset = clamp_offset((0.0, 0.0), self.dims, area);
+    }
+
+    pub fn step_center_zoom(&mut self, steps: f32) {
+        let b = self.stage_bounds.get();
+        let area = (
+            f32::from(b.size.width).max(320.0),
+            f32::from(b.size.height).max(240.0),
+        );
+        let center = (area.0 * 0.5, area.1 * 0.5);
+        let next = step_zoom(self.zoom, self.fit, steps);
+        let next_off = zoom_offset(self.offset, center, self.zoom, next);
+        self.zoom = next;
+        self.offset = clamp_offset(next_off, (self.dims.0 * next, self.dims.1 * next), area);
     }
 
     pub fn wheel_zoom(&mut self, ev: &ScrollEvent) {
@@ -358,6 +376,18 @@ pub(crate) fn render_lightbox(
                 cx.notify();
             }
         }))
+        .on_action(cx.listener(|this, _: &LightboxZoomIn, _, cx| {
+            if let Some(ref mut lb) = this.lightbox {
+                lb.step_center_zoom(1.0);
+                cx.notify();
+            }
+        }))
+        .on_action(cx.listener(|this, _: &LightboxZoomOut, _, cx| {
+            if let Some(ref mut lb) = this.lightbox {
+                lb.step_center_zoom(-1.0);
+                cx.notify();
+            }
+        }))
         .on_action(cx.listener(|this, _: &LightboxToggleDrawer, _, cx| {
             if let Some(ref mut lb) = this.lightbox {
                 lb.drawer_open = !lb.drawer_open;
@@ -472,13 +502,16 @@ pub(crate) fn render_lightbox(
                 .when(drawer_open, |d| {
                     d.child(
                         v_flex()
+                            .id("lb-drawer-scroll")
                             .w(px(320.))
                             .h_full()
+                            .min_h_0()
                             .p(px(12.))
                             .gap(space::SM)
                             .bg(p.sidebar_bg)
                             .border_l(BORDER)
                             .border_color(p.divider)
+                            .overflow_y_scroll()
                             .child(div().text_xs().text_color(p.text_secondary).child(format!(
                                 "{} · {}",
                                 format_bytes(item.byte_size),
@@ -486,7 +519,7 @@ pub(crate) fn render_lightbox(
                             )))
                             .child(render_rating_bar(
                                 vec![item_id],
-                                item.rating.as_deref(),
+                                Some(item.rating.as_deref()),
                                 p,
                                 cx,
                             ))

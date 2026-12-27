@@ -218,7 +218,8 @@ impl SeiriShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_tab = TabState::new(1, NavSection::AllMedia, settings.gallery.layout.clone());
+        let initial_tab =
+            TabState::from_gallery_settings(1, NavSection::AllMedia, &settings.gallery);
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search tags…"));
         let accent_initial = settings
             .appearance
@@ -658,6 +659,7 @@ impl SeiriShell {
         cx: &mut Context<Self>,
     ) {
         self.open_menu = None;
+        self.search_popup_open = false;
         let idx = self.active_tab;
         self.tabs[idx].section = section.clone();
         self.tabs[idx].selected_ids.clear();
@@ -668,6 +670,9 @@ impl SeiriShell {
             .update(cx, |state, cx| state.set_value(search, window, cx));
         if matches!(section, NavSection::Tags) {
             tags_view::reload_tags_directory(self, cx);
+        }
+        if section.is_gallery() {
+            self.gallery_focus.focus(window, cx);
         }
         self.reload_active_tab(cx);
     }
@@ -723,8 +728,13 @@ impl SeiriShell {
         self.search_suggestions.clear();
         self.query_validation = validate_query(&next_query);
         record_recent_search(&mut self.recent_searches, &next_query, 10);
-        if switch_to_gallery && !self.current_tab().section.is_gallery() {
-            self.current_tab_mut().section = NavSection::AllMedia;
+        if switch_to_gallery {
+            if self.lightbox.is_some() {
+                self.close_lightbox(window, cx);
+            }
+            if !self.current_tab().section.is_gallery() {
+                self.current_tab_mut().section = NavSection::AllMedia;
+            }
         }
         self.current_tab_mut().search_text = next_query.clone();
         self.search_input
@@ -795,11 +805,18 @@ impl SeiriShell {
     fn open_new_tab(&mut self, section: NavSection, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let tab = TabState::new(id, section, self.settings.gallery.layout.clone());
+        let is_gallery = section.is_gallery();
+        let tab = TabState::from_gallery_settings(id, section, &self.settings.gallery);
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
+        self.search_popup_open = false;
+        self.search_suggestions.clear();
+        self.query_validation = validate_query("");
         self.search_input
             .update(cx, |state, cx| state.set_value("", window, cx));
+        if is_gallery {
+            self.gallery_focus.focus(window, cx);
+        }
         self.reload_active_tab(cx);
     }
 
@@ -808,9 +825,15 @@ impl SeiriShell {
             return;
         }
         self.active_tab = idx;
+        self.search_popup_open = false;
+        self.search_suggestions.clear();
         let search = self.tabs[idx].search_text.clone();
+        self.query_validation = validate_query(&search);
         self.search_input
             .update(cx, |state, cx| state.set_value(search, window, cx));
+        if self.tabs[idx].section.is_gallery() {
+            self.gallery_focus.focus(window, cx);
+        }
         self.reload_active_tab(cx);
     }
 
@@ -824,9 +847,15 @@ impl SeiriShell {
         } else if idx < self.active_tab {
             self.active_tab -= 1;
         }
+        self.search_popup_open = false;
+        self.search_suggestions.clear();
         let search = self.tabs[self.active_tab].search_text.clone();
+        self.query_validation = validate_query(&search);
         self.search_input
             .update(cx, |state, cx| state.set_value(search, window, cx));
+        if self.tabs[self.active_tab].section.is_gallery() {
+            self.gallery_focus.focus(window, cx);
+        }
         self.reload_active_tab(cx);
     }
 
@@ -1814,7 +1843,16 @@ impl SeiriShell {
                 let e = entity.clone();
                 MenuItem::action(key.label(), None, move |_, cx| {
                     let _ = e.update(cx, |shell, cx| {
-                        shell.current_tab_mut().sort_key = key;
+                        let tab = shell.current_tab_mut();
+                        if key == SortKey::Random {
+                            tab.random_seed = tab
+                                .random_seed
+                                .wrapping_mul(6_364_136_223_846_793_005)
+                                .wrapping_add(1);
+                        }
+                        tab.sort_key = key;
+                        shell.settings.gallery.sort_key = key;
+                        shell.persist_settings();
                         shell.reload_active_tab(cx);
                     });
                 })
@@ -1828,6 +1866,8 @@ impl SeiriShell {
                 MenuItem::action(dir.label(), None, move |_, cx| {
                     let _ = e.update(cx, |shell, cx| {
                         shell.current_tab_mut().sort_dir = dir;
+                        shell.settings.gallery.sort_dir = dir;
+                        shell.persist_settings();
                         shell.reload_active_tab(cx);
                     });
                 })
@@ -1850,6 +1890,9 @@ impl SeiriShell {
                 MenuItem::action(mode.label(), None, move |_, cx| {
                     let _ = e.update(cx, |shell, cx| {
                         shell.current_tab_mut().group_by = mode;
+                        shell.settings.gallery.group_by = mode;
+                        shell.collapsed_groups.clear();
+                        shell.persist_settings();
                         shell.reload_active_tab(cx);
                     });
                 })
@@ -2498,9 +2541,9 @@ impl SeiriShell {
                     .child(dropdown_btn(
                         "cb-sort",
                         IconName::ArrowUpDown,
-                        tab.sort_key.label().into(),
+                        format!("{} {}", tab.sort_key.label(), tab.sort_dir.arrow()).into(),
                         sort_bounds,
-                        false,
+                        tab.sort_key != SortKey::DateTaken || tab.sort_dir != SortDir::Desc,
                         Self::open_sort_menu,
                     ))
                     .child(dropdown_btn(
@@ -3261,36 +3304,57 @@ impl SeiriShell {
                 .key_context("SeiriGallery")
                 .track_focus(&self.gallery_focus)
                 .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
-                    this.select_all_visible(cx);
+                    if this.confirm_delete.is_none() && this.lightbox.is_none() {
+                        this.select_all_visible(cx);
+                    }
                 }))
                 .on_action(cx.listener(|this, _: &OpenLightboxAction, window, cx| {
-                    if let Some(id) = this.primary_selected_item().map(|i| i.id) {
+                    if this.confirm_delete.is_none()
+                        && this.lightbox.is_none()
+                        && let Some(id) = this.primary_selected_item().map(|i| i.id)
+                    {
                         this.open_lightbox_for(id, window, cx);
                     }
                 }))
                 .on_action(cx.listener(|this, _: &NavLeft, _, cx| {
-                    this.navigate_gallery(-1, 0, false, cx);
+                    if this.confirm_delete.is_none() && this.lightbox.is_none() {
+                        this.navigate_gallery(-1, 0, false, cx);
+                    }
                 }))
                 .on_action(cx.listener(|this, _: &NavRight, _, cx| {
-                    this.navigate_gallery(1, 0, false, cx);
+                    if this.confirm_delete.is_none() && this.lightbox.is_none() {
+                        this.navigate_gallery(1, 0, false, cx);
+                    }
                 }))
                 .on_action(cx.listener(|this, _: &NavUp, _, cx| {
-                    this.navigate_gallery(0, -1, false, cx);
+                    if this.confirm_delete.is_none() && this.lightbox.is_none() {
+                        this.navigate_gallery(0, -1, false, cx);
+                    }
                 }))
                 .on_action(cx.listener(|this, _: &NavDown, _, cx| {
-                    this.navigate_gallery(0, 1, false, cx);
+                    if this.confirm_delete.is_none() && this.lightbox.is_none() {
+                        this.navigate_gallery(0, 1, false, cx);
+                    }
                 }))
                 .on_action(cx.listener(|this, _: &ExtendLeft, _, cx| {
-                    this.navigate_gallery(-1, 0, true, cx);
+                    if this.confirm_delete.is_none() && this.lightbox.is_none() {
+                        this.navigate_gallery(-1, 0, true, cx);
+                    }
                 }))
                 .on_action(cx.listener(|this, _: &ExtendRight, _, cx| {
-                    this.navigate_gallery(1, 0, true, cx);
+                    if this.confirm_delete.is_none() && this.lightbox.is_none() {
+                        this.navigate_gallery(1, 0, true, cx);
+                    }
                 }))
                 .on_action(cx.listener(|this, _: &ExtendUp, _, cx| {
-                    this.navigate_gallery(0, -1, true, cx);
+                    if this.confirm_delete.is_none() && this.lightbox.is_none() {
+                        this.navigate_gallery(0, -1, true, cx);
+                    }
                 }))
                 .on_action(cx.listener(|this, _: &ExtendDown, _, cx| {
-                    this.navigate_gallery(0, 1, true, cx);
+                    if this.confirm_delete.is_none() && this.lightbox.is_none() {
+                        this.navigate_gallery(0, 1, true, cx);
+                    }
                 }))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -3636,12 +3700,18 @@ impl Render for SeiriShell {
                 this.trigger_rescan(None, cx);
             }))
             .on_action(cx.listener(|this, _: &RecycleSelected, _, cx| {
+                if this.confirm_delete.is_some() {
+                    return;
+                }
                 let items = this.selected_items_with_paths();
                 if !items.is_empty() {
                     this.run_delete(items, DeleteMode::Recycle, None, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &PermanentDeleteSelected, _, cx| {
+                if this.confirm_delete.is_some() {
+                    return;
+                }
                 let items = this.selected_items_with_paths();
                 if !items.is_empty() {
                     this.confirm_delete = Some(ConfirmPermanentDelete { items });
@@ -3649,10 +3719,15 @@ impl Render for SeiriShell {
                 }
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, _, cx| {
-                this.open_menu = None;
-                this.confirm_delete = None;
-                this.search_popup_open = false;
-                cx.notify();
+                if this.confirm_delete.take().is_some()
+                    || this.open_menu.take().is_some()
+                    || this.search_popup_open
+                {
+                    this.search_popup_open = false;
+                    cx.notify();
+                } else {
+                    this.clear_selection(cx);
+                }
             }))
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
                 if this.preview_resizing {

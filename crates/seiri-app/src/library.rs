@@ -22,7 +22,7 @@ use seiri_tagger::protocol::{HelloModelSpec, WorkerRequest};
 use seiri_tagger::queue::{TagPriority, TagWorkItem};
 use seiri_tagger::supervisor::{WorkerSupervisor, resolve_worker_exe_path};
 
-use crate::state::{NavSection, TabState, build_query_expr, sort_and_group_items};
+use crate::state::{NavSection, TabState, build_query_expr, sort_and_group_items_with_seed};
 
 /// Snapshot of library data returned from a background query.
 #[derive(Debug, Clone)]
@@ -169,7 +169,9 @@ pub fn query_snapshot(
 
     let (items, similarity_ranked) = if tab.section.is_gallery() {
         let expr = build_query_expr(&tab.section, &tab.filters, &tab.search_text);
-        let mut raw = db.search(&expr, 50_000, 0).map_err(|err| err.to_string())?;
+        let mut raw = db
+            .search(&expr, 1_000_000, 0)
+            .map_err(|err| err.to_string())?;
         if let NavSection::Folder(ref target_root) = tab.section {
             let norm_target = normalize_root_key(target_root);
             let target_id = folders
@@ -208,12 +210,13 @@ pub fn query_snapshot(
             items,
         }]
     } else {
-        sort_and_group_items(
+        sort_and_group_items_with_seed(
             items,
             tab.sort_key,
             tab.sort_dir,
             tab.group_by,
             &folder_names,
+            tab.random_seed,
         )
     };
     Ok(LibrarySnapshot {
@@ -416,14 +419,26 @@ pub fn export_media_sidecar(
 ) -> Result<PathBuf, String> {
     let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
     let links = db.tags_for(media_id).map_err(|err| err.to_string())?;
+    let media_rating = db
+        .media_by_id(media_id)
+        .map_err(|err| err.to_string())?
+        .and_then(|m| m.rating);
     let sidecar = sidecar_path_for(media_path);
-    let tags: Vec<SidecarTag> = links
+    let mut tags: Vec<SidecarTag> = links
         .into_iter()
         .map(|link| SidecarTag {
             name: link.name,
             category: link.category,
         })
         .collect();
+    if let Some(rating) = media_rating
+        && !tags.iter().any(|t| t.category == TagCategory::Rating)
+    {
+        tags.push(SidecarTag {
+            name: rating,
+            category: TagCategory::Rating,
+        });
+    }
     write_sidecar(&sidecar, &tags).map_err(|err| err.to_string())?;
     Ok(sidecar)
 }
@@ -691,6 +706,147 @@ mod tests {
         tab.search_text = "character:hatsune_miku rating:sensitive".to_string();
         let filtered = query_snapshot(&db_path, &settings, &tab).unwrap();
         assert_eq!(filtered.total_matching, 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn core_gallery_audit_sort_group_search_favorites_tags_and_sidecar_roundtrip() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("seiri-m8-audit-{nanos}"));
+        let root_a = dir.join("root_a");
+        let root_b = dir.join("root_b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let p1 = root_a.join("file2.png");
+        let p2 = root_a.join("file10.png");
+        let p3 = root_b.join("clip.png");
+        std::fs::write(&p1, PNG_1X1).unwrap();
+        std::fs::write(&p2, PNG_1X1).unwrap();
+        std::fs::write(&p3, PNG_1X1).unwrap();
+        std::fs::write(
+            root_a.join("file2.txt"),
+            "rating: general\ncharacter: hatsune_miku\n1girl, black_shirt\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root_a.join("file10.txt"),
+            "rating: explicit\ncharacter: kagamine_rin\n1girl, white_shirt\n",
+        )
+        .unwrap();
+        std::fs::write(root_b.join("clip.txt"), "rating: sensitive\n1boy, solo\n").unwrap();
+
+        let db_path = dir.join("library.db");
+        let roots = vec![root_a.display().to_string(), root_b.display().to_string()];
+        let report = rescan_roots(&db_path, &roots).unwrap();
+        assert_eq!(report.added, 3);
+
+        let mut settings = Settings::default();
+        settings.library.roots = roots.clone();
+
+        // Favorite + manual tag add/remove + rating + sidecar export round-trip
+        let all_tab = TabState::new(
+            1,
+            NavSection::AllMedia,
+            seiri_core::GalleryLayoutMode::River,
+        );
+        let snap = query_snapshot(&db_path, &settings, &all_tab).unwrap();
+        assert_eq!(snap.total_matching, 3);
+        let file2 = snap.groups[0]
+            .items
+            .iter()
+            .find(|i| i.file_name == "file2.png")
+            .unwrap()
+            .clone();
+        set_media_favorite(&db_path, file2.id, true).unwrap();
+        add_manual_tags(&db_path, &[file2.id], "twintails", TagCategory::General).unwrap();
+        set_items_rating(&db_path, &[file2.id], Some("questionable")).unwrap();
+        let exported = export_media_sidecar(&db_path, file2.id, &p1).unwrap();
+        let exported_txt = std::fs::read_to_string(&exported).unwrap();
+        assert!(exported_txt.contains("rating: questionable"));
+        assert!(exported_txt.contains("twintails"));
+
+        // Verify Tag Search variants
+        let run_q = |q: &str, section: NavSection| -> usize {
+            let mut t = TabState::new(1, section, seiri_core::GalleryLayoutMode::Grid);
+            t.search_text = q.to_string();
+            query_snapshot(&db_path, &settings, &t)
+                .unwrap()
+                .total_matching
+        };
+        assert_eq!(run_q("1girl", NavSection::AllMedia), 2);
+        assert_eq!(run_q("1girl black_shirt", NavSection::AllMedia), 1);
+        assert_eq!(run_q("1girl -black_shirt", NavSection::AllMedia), 1);
+        assert_eq!(
+            run_q(
+                "(black_shirt OR white_shirt) -rating:explicit",
+                NavSection::AllMedia
+            ),
+            1
+        );
+        assert_eq!(run_q("black_shirt ~ solo", NavSection::AllMedia), 2);
+        assert_eq!(run_q("*_shirt", NavSection::AllMedia), 2);
+        assert_eq!(run_q("char:hatsune_miku", NavSection::AllMedia), 1);
+        assert_eq!(run_q("fav:true", NavSection::AllMedia), 1);
+        assert_eq!(run_q("-is:fav", NavSection::AllMedia), 2);
+        assert_eq!(run_q("", NavSection::Favorites), 1);
+        assert_eq!(run_q("", NavSection::Folder(roots[1].clone())), 1);
+        assert_eq!(run_q("", NavSection::AllMedia), 3);
+
+        // Verify Sort & Group combinations + GalleryLayout build across River/Grid/Masonry
+        for &sort_key in seiri_core::SortKey::ALL {
+            for sort_dir in [seiri_core::SortDir::Asc, seiri_core::SortDir::Desc] {
+                for &group_by in seiri_core::GroupMode::ALL {
+                    let mut t = TabState::new(
+                        1,
+                        NavSection::AllMedia,
+                        seiri_core::GalleryLayoutMode::River,
+                    );
+                    t.sort_key = sort_key;
+                    t.sort_dir = sort_dir;
+                    t.group_by = group_by;
+                    let s = query_snapshot(&db_path, &settings, &t).unwrap();
+                    let count: usize = s.groups.iter().map(|g| g.items.len()).sum();
+                    assert_eq!(
+                        count, 3,
+                        "mismatch for {sort_key:?}/{sort_dir:?}/{group_by:?}"
+                    );
+                    if group_by != seiri_core::GroupMode::None {
+                        assert!(s.groups.iter().all(|g| !g.key.is_empty()));
+                    }
+                    for mode in [
+                        seiri_core::GalleryLayoutMode::River,
+                        seiri_core::GalleryLayoutMode::Grid,
+                        seiri_core::GalleryLayoutMode::Masonry,
+                    ] {
+                        let layout = crate::gallery_layout::GalleryLayout::build(
+                            &s.groups,
+                            &Default::default(),
+                            mode,
+                            1024.0,
+                            180.0,
+                        );
+                        assert_eq!(layout.ordered_ids.len(), 3);
+                    }
+                }
+            }
+        }
+
+        // Remove manual tag cleans up cleanly while preserving sidecar tags
+        assert!(remove_item_tag(&db_path, file2.id, "twintails", Some(TagSource::Manual)).unwrap());
+        let insp = load_item_inspector(&db_path, file2.id, Some(&p1)).unwrap();
+        assert!(!insp.tags.iter().any(|t| t.name == "twintails"));
+        assert!(insp.tags.iter().any(|t| t.name == "hatsune miku"));
 
         let _ = std::fs::remove_dir_all(dir);
     }

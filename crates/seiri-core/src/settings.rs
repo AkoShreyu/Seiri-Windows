@@ -76,12 +76,143 @@ pub enum GalleryLayoutMode {
     Masonry,
 }
 
+/// Sort key for gallery ordering (persisted in `settings.toml`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SortKey {
+    #[default]
+    DateTaken,
+    DateModified,
+    DateAdded,
+    Name,
+    Size,
+    Dimensions,
+    Rating,
+    TagCount,
+    Random,
+}
+
+impl SortKey {
+    pub const ALL: &[Self] = &[
+        Self::DateTaken,
+        Self::DateModified,
+        Self::DateAdded,
+        Self::Name,
+        Self::Size,
+        Self::Dimensions,
+        Self::Rating,
+        Self::TagCount,
+        Self::Random,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DateTaken => "Date taken",
+            Self::DateModified => "Date modified",
+            Self::DateAdded => "Date added",
+            Self::Name => "Filename",
+            Self::Size => "File size",
+            Self::Dimensions => "Resolution",
+            Self::Rating => "Rating",
+            Self::TagCount => "Tag count",
+            Self::Random => "Random",
+        }
+    }
+}
+
+/// Sort direction (persisted in `settings.toml`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SortDir {
+    #[default]
+    Desc,
+    Asc,
+}
+
+impl SortDir {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Desc => "Descending",
+            Self::Asc => "Ascending",
+        }
+    }
+
+    #[must_use]
+    pub const fn arrow(self) -> &'static str {
+        match self {
+            Self::Desc => "↓",
+            Self::Asc => "↑",
+        }
+    }
+}
+
+/// Grouping mode for gallery headers (persisted in `settings.toml`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GroupMode {
+    #[default]
+    None,
+    Year,
+    Month,
+    Day,
+    Folder,
+    Rating,
+    Kind,
+    Color,
+}
+
+impl GroupMode {
+    pub const ALL: &[Self] = &[
+        Self::None,
+        Self::Year,
+        Self::Month,
+        Self::Day,
+        Self::Folder,
+        Self::Rating,
+        Self::Kind,
+        Self::Color,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Year => "Year",
+            Self::Month => "Month",
+            Self::Day => "Day",
+            Self::Folder => "Folder",
+            Self::Rating => "Rating",
+            Self::Kind => "File type",
+            Self::Color => "Color",
+        }
+    }
+
+    #[must_use]
+    pub const fn to_field(self) -> Option<crate::sort::GroupField> {
+        match self {
+            Self::None => None,
+            Self::Year => Some(crate::sort::GroupField::Year),
+            Self::Month => Some(crate::sort::GroupField::Month),
+            Self::Day => Some(crate::sort::GroupField::Day),
+            Self::Folder => Some(crate::sort::GroupField::Folder),
+            Self::Rating => Some(crate::sort::GroupField::Rating),
+            Self::Kind => Some(crate::sort::GroupField::Kind),
+            Self::Color => Some(crate::sort::GroupField::Color),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GallerySettings {
     pub layout: GalleryLayoutMode,
     pub thumbnail_px: u32,
     pub preview_width_px: u32,
+    pub sort_key: SortKey,
+    pub sort_dir: SortDir,
+    pub group_by: GroupMode,
 }
 
 impl Default for GallerySettings {
@@ -90,6 +221,9 @@ impl Default for GallerySettings {
             layout: GalleryLayoutMode::Grid,
             thumbnail_px: 180,
             preview_width_px: 320,
+            sort_key: SortKey::DateTaken,
+            sort_dir: SortDir::Desc,
+            group_by: GroupMode::None,
         }
     }
 }

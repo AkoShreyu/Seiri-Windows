@@ -290,7 +290,7 @@ pub(crate) fn render_tags_explorer(
                                                 &tag_name_inc,
                                                 false,
                                             );
-                                            this.apply_tag_to_gallery(next, false, window, cx);
+                                            this.apply_tag_to_gallery(next, true, window, cx);
                                         })),
                                 ),
                         );

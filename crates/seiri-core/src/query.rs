@@ -374,9 +374,14 @@ fn atom_expr(raw: &str) -> QueryExpr {
                 QueryExpr::TextFilename(text)
             }
         }
-        Some("character") => tag_expr(&normalized, Some(TagCategory::Character)),
+        Some("fav") | Some("favorite") | Some("favourite") => match normalized.as_str() {
+            "" | "true" | "1" | "yes" | "y" => QueryExpr::Favorite(true),
+            "false" | "0" | "no" | "n" => QueryExpr::Favorite(false),
+            _ => tag_expr(&normalize_tag_name(raw), None),
+        },
+        Some("character") | Some("char") => tag_expr(&normalized, Some(TagCategory::Character)),
         Some("artist") => tag_expr(&normalized, Some(TagCategory::Artist)),
-        Some("copyright") => tag_expr(&normalized, Some(TagCategory::Copyright)),
+        Some("copyright") | Some("series") => tag_expr(&normalized, Some(TagCategory::Copyright)),
         Some("meta") => tag_expr(&normalized, Some(TagCategory::Meta)),
         Some("general") => tag_expr(&normalized, Some(TagCategory::General)),
         Some("tag") => tag_expr(&normalized, None),
@@ -901,5 +906,21 @@ mod tests {
     fn display_matches_pretty() {
         let expr = parse_query("a OR b");
         assert_eq!(expr.to_string(), pretty_query(&expr));
+    }
+
+    #[test]
+    fn char_series_and_fav_qualifiers_resolve_cleanly() {
+        assert_eq!(
+            parse_query("char:miku"),
+            cat("miku", TagCategory::Character)
+        );
+        assert_eq!(
+            parse_query("series:vocaloid"),
+            cat("vocaloid", TagCategory::Copyright)
+        );
+        assert_eq!(parse_query("fav:true"), QueryExpr::Favorite(true));
+        assert_eq!(parse_query("favorite:1"), QueryExpr::Favorite(true));
+        assert_eq!(parse_query("fav:false"), QueryExpr::Favorite(false));
+        assert_eq!(parse_query("favorite:no"), QueryExpr::Favorite(false));
     }
 }

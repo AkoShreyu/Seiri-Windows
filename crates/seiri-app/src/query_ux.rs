@@ -100,7 +100,7 @@ pub fn format_tag_token(tag_name: &str, negated: bool, cat_prefix: Option<&str>)
     if let Some(prefix) = cat_prefix {
         out.push_str(prefix);
     }
-    if tag_name.contains(['(', ')', '"']) {
+    if tag_name.contains(['(', ')', '"', ':']) {
         out.push('"');
         out.push_str(tag_name);
         out.push('"');
@@ -214,6 +214,17 @@ pub fn validate_query(input: &str) -> QueryValidation {
             && seiri_core::MediaKind::parse(k).is_none()
         {
             warnings.push(format!("Unknown type `{k}`"));
+        } else if let Some(fv) = bare
+            .strip_prefix("fav:")
+            .or_else(|| bare.strip_prefix("favorite:"))
+            .or_else(|| bare.strip_prefix("favourite:"))
+            && !fv.is_empty()
+            && !matches!(
+                fv.to_ascii_lowercase().as_str(),
+                "true" | "false" | "1" | "0" | "yes" | "no" | "y" | "n"
+            )
+        {
+            warnings.push(format!("Unknown favorite value `{fv}`"));
         }
     }
 
@@ -286,5 +297,14 @@ mod tests {
         record_recent_search(&mut hist, "solo", 3);
         record_recent_search(&mut hist, "miku", 3);
         assert_eq!(hist, vec!["miku", "solo"]);
+    }
+
+    #[test]
+    fn format_tag_token_quotes_colons_and_validator_accepts_fav_and_char() {
+        assert_eq!(format_tag_token("c:c", false, None), "\"c:c\"");
+        let ok = validate_query("char:miku series:vocaloid fav:true -favorite:false");
+        assert!(ok.valid, "{:?}", ok.warnings);
+        let bad_fav = validate_query("fav:maybe");
+        assert!(!bad_fav.valid);
     }
 }

@@ -371,7 +371,7 @@ fn render_single_inspector(
         )
         .child(render_rating_bar(
             vec![item_id],
-            item.rating.as_deref(),
+            Some(item.rating.as_deref()),
             p,
             cx,
         ))
@@ -469,6 +469,15 @@ fn render_multi_inspector(
 ) -> AnyElement {
     let pairs = shell.selected_items_with_paths();
     let ids: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
+    let selected_set = &shell.current_tab().selected_ids;
+    let mut selected_ratings = shell
+        .visible_items
+        .iter()
+        .filter(|it| selected_set.contains(&it.id))
+        .map(|it| it.rating.as_deref());
+    let common_rating = selected_ratings
+        .next()
+        .filter(|&first| selected_ratings.all(|r| r == first));
     let mut stack = v_flex()
         .id("preview-multi-scroll")
         .flex_1()
@@ -502,7 +511,7 @@ fn render_multi_inspector(
                         ),
                 ),
         )
-        .child(render_rating_bar(ids.clone(), None, p, cx))
+        .child(render_rating_bar(ids.clone(), common_rating, p, cx))
         .child(render_tags_section(shell, ids.clone(), None, &[], p, cx))
         .child(h_flex().gap(px(6.)).flex_wrap().child(action_pill(
             "multi-export-sidecar",
@@ -530,7 +539,7 @@ fn render_multi_inspector(
 
 pub(crate) fn render_rating_bar(
     target_ids: Vec<i64>,
-    current: Option<&str>,
+    current: Option<Option<&str>>,
     p: &Palette,
     cx: &mut Context<SeiriShell>,
 ) -> AnyElement {
@@ -550,7 +559,7 @@ pub(crate) fn render_rating_bar(
             .child("Rating"),
     );
     for (ix, &(val, label)) in options.iter().enumerate() {
-        let active = current == val;
+        let active = current == Some(val);
         let ids = target_ids.clone();
         row = row.child(
             div()

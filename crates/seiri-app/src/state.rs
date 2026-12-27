@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use seiri_core::{
-    GalleryLayoutMode, Group, GroupField, GroupInput, MediaItem, MediaKind, QueryExpr, Rating,
-    group_label, group_stable, parse_query, sort_natural,
+pub use seiri_core::{
+    GalleryLayoutMode, Group, GroupField, GroupInput, GroupMode, MediaItem, MediaKind, QueryExpr,
+    Rating, SortDir, SortKey, group_label, group_stable, parse_query, sort_natural,
 };
 
 /// Active navigation destination in the left sidebar / tab.
@@ -40,107 +40,6 @@ impl NavSection {
     #[must_use]
     pub const fn is_gallery(&self) -> bool {
         matches!(self, Self::AllMedia | Self::Favorites | Self::Folder(_))
-    }
-}
-
-/// Sort key exposed by the command bar Sort menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SortKey {
-    #[default]
-    DateTaken,
-    DateAdded,
-    Name,
-    Size,
-    TagCount,
-}
-
-impl SortKey {
-    pub const ALL: &[Self] = &[
-        Self::DateTaken,
-        Self::DateAdded,
-        Self::Name,
-        Self::Size,
-        Self::TagCount,
-    ];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::DateTaken => "Date taken",
-            Self::DateAdded => "Date added",
-            Self::Name => "Name",
-            Self::Size => "Size",
-            Self::TagCount => "Tag count",
-        }
-    }
-}
-
-/// Sort direction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SortDir {
-    #[default]
-    Desc,
-    Asc,
-}
-
-impl SortDir {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Desc => "Descending",
-            Self::Asc => "Ascending",
-        }
-    }
-}
-
-/// Grouping field exposed by the command bar Group menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum GroupMode {
-    #[default]
-    None,
-    Year,
-    Month,
-    Day,
-    Folder,
-    Rating,
-    Color,
-}
-
-impl GroupMode {
-    pub const ALL: &[Self] = &[
-        Self::None,
-        Self::Year,
-        Self::Month,
-        Self::Day,
-        Self::Folder,
-        Self::Rating,
-        Self::Color,
-    ];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::None => "None",
-            Self::Year => "Year",
-            Self::Month => "Month",
-            Self::Day => "Day",
-            Self::Folder => "Folder",
-            Self::Rating => "Rating",
-            Self::Color => "Color",
-        }
-    }
-
-    #[must_use]
-    pub const fn to_field(self) -> Option<GroupField> {
-        match self {
-            Self::None => None,
-            Self::Year => Some(GroupField::Year),
-            Self::Month => Some(GroupField::Month),
-            Self::Day => Some(GroupField::Day),
-            Self::Folder => Some(GroupField::Folder),
-            Self::Rating => Some(GroupField::Rating),
-            Self::Color => Some(GroupField::Color),
-        }
     }
 }
 
@@ -205,6 +104,7 @@ pub struct TabState {
     pub sort_key: SortKey,
     pub sort_dir: SortDir,
     pub group_by: GroupMode,
+    pub random_seed: u64,
     pub filters: QuickFilters,
     pub search_text: String,
     pub similar_to: Option<(i64, String)>,
@@ -222,12 +122,26 @@ impl TabState {
             sort_key: SortKey::DateTaken,
             sort_dir: SortDir::Desc,
             group_by: GroupMode::None,
+            random_seed: 0x9E37_79B9_7F4A_7C15 ^ id,
             filters: QuickFilters::default(),
             search_text: String::new(),
             similar_to: None,
             selected_ids: HashSet::new(),
             anchor_id: None,
         }
+    }
+
+    #[must_use]
+    pub fn from_gallery_settings(
+        id: u64,
+        section: NavSection,
+        gallery: &seiri_core::GallerySettings,
+    ) -> Self {
+        let mut tab = Self::new(id, section, gallery.layout.clone());
+        tab.sort_key = gallery.sort_key;
+        tab.sort_dir = gallery.sort_dir;
+        tab.group_by = gallery.group_by;
+        tab
     }
 }
 
@@ -263,14 +177,58 @@ pub fn build_query_expr(
     }
 }
 
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn rating_rank(raw: Option<&str>) -> u8 {
+    match raw.and_then(Rating::parse) {
+        Some(Rating::General) => 0,
+        Some(Rating::Sensitive) => 1,
+        Some(Rating::Questionable) => 2,
+        Some(Rating::Explicit) => 3,
+        None => 4,
+    }
+}
+
+fn pixel_area(item: &MediaItem) -> u64 {
+    let w = item.width.unwrap_or(0).max(0) as u64;
+    let h = item.height.unwrap_or(0).max(0) as u64;
+    w.saturating_mul(h)
+}
+
 /// Sort and optionally group media items off the UI thread.
 #[must_use]
 pub fn sort_and_group_items(
+    items: Vec<MediaItem>,
+    sort_key: SortKey,
+    sort_dir: SortDir,
+    group_by: GroupMode,
+    folder_names: &HashMap<i64, String>,
+) -> Vec<Group<MediaItem>> {
+    sort_and_group_items_with_seed(
+        items,
+        sort_key,
+        sort_dir,
+        group_by,
+        folder_names,
+        0x9E37_79B9_7F4A_7C15,
+    )
+}
+
+/// Sort and optionally group media items off the UI thread using an explicit
+/// seed for [`SortKey::Random`].
+#[must_use]
+pub fn sort_and_group_items_with_seed(
     mut items: Vec<MediaItem>,
     sort_key: SortKey,
     sort_dir: SortDir,
     group_by: GroupMode,
     folder_names: &HashMap<i64, String>,
+    random_seed: u64,
 ) -> Vec<Group<MediaItem>> {
     match sort_key {
         SortKey::Name => {
@@ -283,6 +241,14 @@ pub fn sort_and_group_items(
             let ka = a.taken_at.as_deref().unwrap_or(a.mtime_utc.as_str());
             let kb = b.taken_at.as_deref().unwrap_or(b.mtime_utc.as_str());
             let ord = ka.cmp(kb).then_with(|| a.id.cmp(&b.id));
+            if sort_dir == SortDir::Desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }),
+        SortKey::DateModified => items.sort_by(|a, b| {
+            let ord = a.mtime_utc.cmp(&b.mtime_utc).then_with(|| a.id.cmp(&b.id));
             if sort_dir == SortDir::Desc {
                 ord.reverse()
             } else {
@@ -305,8 +271,45 @@ pub fn sort_and_group_items(
                 ord
             }
         }),
+        SortKey::Dimensions => items.sort_by(|a, b| {
+            let ord = pixel_area(a)
+                .cmp(&pixel_area(b))
+                .then_with(|| a.id.cmp(&b.id));
+            if sort_dir == SortDir::Desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }),
+        SortKey::Rating => items.sort_by(|a, b| {
+            let ra = rating_rank(a.rating.as_deref());
+            let rb = rating_rank(b.rating.as_deref());
+            match (ra == 4, rb == 4) {
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (true, true) => a.id.cmp(&b.id),
+                (false, false) => {
+                    let ord = ra.cmp(&rb).then_with(|| a.id.cmp(&b.id));
+                    if sort_dir == SortDir::Desc {
+                        ord.reverse()
+                    } else {
+                        ord
+                    }
+                }
+            }
+        }),
         SortKey::TagCount => items.sort_by(|a, b| {
             let ord = a.tag_count.cmp(&b.tag_count).then_with(|| a.id.cmp(&b.id));
+            if sort_dir == SortDir::Desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }),
+        SortKey::Random => items.sort_by(|a, b| {
+            let ka = splitmix64((a.id as u64) ^ random_seed);
+            let kb = splitmix64((b.id as u64) ^ random_seed);
+            let ord = ka.cmp(&kb).then_with(|| a.id.cmp(&b.id));
             if sort_dir == SortDir::Desc {
                 ord.reverse()
             } else {
@@ -322,20 +325,64 @@ pub fn sort_and_group_items(
         }];
     };
 
-    group_stable(items, |item| {
+    let mut groups = group_stable(items, |item| {
         let folder = item
             .folder_id
             .and_then(|fid| folder_names.get(&fid))
             .map(String::as_str)
             .unwrap_or("");
         let input = GroupInput {
-            taken_at: item.taken_at.as_deref(),
+            taken_at: item.taken_at.as_deref().or(Some(item.mtime_utc.as_str())),
             folder,
             rating: item.rating.as_deref(),
+            kind: item.kind.as_str(),
             color: item.color_bucket.as_deref(),
         };
         group_label(field, &input)
-    })
+    });
+
+    // Put fallback (empty key) group last while ordering real groups cleanly:
+    // chronological date groups follow sort_dir (newest-first on Desc), and Rating
+    // groups follow canonical Danbooru order (General -> Sensitive -> Questionable -> Explicit,
+    // reversed on Desc).
+    let trailing_empty = groups.last().is_some_and(|g| g.key.is_empty());
+    let non_empty_len = if trailing_empty {
+        groups.len() - 1
+    } else {
+        groups.len()
+    };
+    match group_by {
+        GroupMode::Year | GroupMode::Month | GroupMode::Day => {
+            if sort_dir == SortDir::Desc && non_empty_len > 1 {
+                groups[..non_empty_len].reverse();
+            }
+        }
+        GroupMode::Rating if non_empty_len > 1 => {
+            groups[..non_empty_len].sort_by(|a, b| {
+                let ord = rating_rank(Some(&a.key)).cmp(&rating_rank(Some(&b.key)));
+                if sort_dir == SortDir::Desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            });
+        }
+        _ => {}
+    }
+    let fallback_label = match group_by {
+        GroupMode::Year | GroupMode::Month | GroupMode::Day => "Undated",
+        GroupMode::Folder => "No Folder",
+        GroupMode::Rating => "Unrated",
+        GroupMode::Kind => "Other",
+        GroupMode::Color => "No Color",
+        GroupMode::None => "",
+    };
+    for group in &mut groups {
+        if group.key.is_empty() && !fallback_label.is_empty() {
+            group.key = fallback_label.to_string();
+        }
+    }
+    groups
 }
 
 /// Format byte size into a compact human-readable string.
@@ -377,5 +424,169 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(1536), "1.5 KB");
         assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MB");
+    }
+
+    fn make_item(id: i64, name: &str, mtime: &str, size: i64) -> MediaItem {
+        MediaItem {
+            id,
+            folder_id: Some(1),
+            rel_path: name.to_string(),
+            file_name: name.to_string(),
+            ext: "png".to_string(),
+            kind: MediaKind::Image,
+            byte_size: size,
+            width: Some((100 * id) as i32),
+            height: Some(100),
+            duration_ms: None,
+            content_hash: None,
+            mtime_utc: mtime.to_string(),
+            taken_at: None,
+            added_at: mtime.to_string(),
+            is_favorite: false,
+            is_missing: false,
+            sidecar_rel: None,
+            sidecar_mtime: None,
+            tag_count: id as i32,
+            tagged_at: None,
+            thumb_rel: None,
+            rating: None,
+            tag_error: None,
+            color_bucket: None,
+        }
+    }
+
+    #[test]
+    fn all_sort_keys_work_in_both_directions() {
+        let mut a = make_item(1, "img10.png", "2026-01-02T00:00:00Z", 500);
+        a.rating = Some("explicit".to_string());
+        let mut b = make_item(2, "img2.png", "2026-03-01T00:00:00Z", 200);
+        b.rating = Some("general".to_string());
+        let mut c = make_item(3, "img3.png", "2025-12-01T00:00:00Z", 900);
+        c.kind = MediaKind::Video;
+        let items = vec![a, b, c];
+        let folders = HashMap::from([(1, "Pics".to_string())]);
+
+        let by_name_asc = sort_and_group_items(
+            items.clone(),
+            SortKey::Name,
+            SortDir::Asc,
+            GroupMode::None,
+            &folders,
+        );
+        let names_asc: Vec<&str> = by_name_asc[0]
+            .items
+            .iter()
+            .map(|i| i.file_name.as_str())
+            .collect();
+        assert_eq!(names_asc, vec!["img2.png", "img3.png", "img10.png"]);
+
+        let by_mod_desc = sort_and_group_items(
+            items.clone(),
+            SortKey::DateModified,
+            SortDir::Desc,
+            GroupMode::None,
+            &folders,
+        );
+        assert_eq!(
+            by_mod_desc[0]
+                .items
+                .iter()
+                .map(|i| i.id)
+                .collect::<Vec<_>>(),
+            vec![2, 1, 3]
+        );
+
+        let by_dims_desc = sort_and_group_items(
+            items.clone(),
+            SortKey::Dimensions,
+            SortDir::Desc,
+            GroupMode::None,
+            &folders,
+        );
+        assert_eq!(
+            by_dims_desc[0]
+                .items
+                .iter()
+                .map(|i| i.id)
+                .collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
+
+        let by_rating_asc = sort_and_group_items(
+            items.clone(),
+            SortKey::Rating,
+            SortDir::Asc,
+            GroupMode::None,
+            &folders,
+        );
+        // General (2), Explicit (1), Unrated (3)
+        assert_eq!(
+            by_rating_asc[0]
+                .items
+                .iter()
+                .map(|i| i.id)
+                .collect::<Vec<_>>(),
+            vec![2, 1, 3]
+        );
+
+        let rand1 = sort_and_group_items_with_seed(
+            items.clone(),
+            SortKey::Random,
+            SortDir::Asc,
+            GroupMode::None,
+            &folders,
+            42,
+        );
+        let rand2 = sort_and_group_items_with_seed(
+            items,
+            SortKey::Random,
+            SortDir::Desc,
+            GroupMode::None,
+            &folders,
+            42,
+        );
+        let r1: Vec<i64> = rand1[0].items.iter().map(|i| i.id).collect();
+        let mut r2: Vec<i64> = rand2[0].items.iter().map(|i| i.id).collect();
+        r2.reverse();
+        assert_eq!(r1, r2);
+    }
+
+    #[test]
+    fn grouping_uses_mtime_fallback_nonempty_fallback_headers_and_desc_dates() {
+        let mut a = make_item(1, "a.png", "2024-05-10T00:00:00Z", 100);
+        a.rating = Some("sensitive".to_string());
+        let mut b = make_item(2, "b.mp4", "2026-02-11T00:00:00Z", 100);
+        b.kind = MediaKind::Video;
+        let folders = HashMap::from([(1, "Pics".to_string())]);
+
+        let months = sort_and_group_items(
+            vec![a.clone(), b.clone()],
+            SortKey::DateTaken,
+            SortDir::Desc,
+            GroupMode::Month,
+            &folders,
+        );
+        assert_eq!(months[0].key, "2026-02");
+        assert_eq!(months[1].key, "2024-05");
+
+        let ratings = sort_and_group_items(
+            vec![a.clone(), b.clone()],
+            SortKey::DateTaken,
+            SortDir::Desc,
+            GroupMode::Rating,
+            &folders,
+        );
+        assert_eq!(ratings[0].key, "sensitive");
+        assert_eq!(ratings[1].key, "Unrated");
+
+        let kinds = sort_and_group_items(
+            vec![a, b],
+            SortKey::DateTaken,
+            SortDir::Desc,
+            GroupMode::Kind,
+            &folders,
+        );
+        assert_eq!(kinds[0].key, "Images");
+        assert_eq!(kinds[1].key, "Videos");
     }
 }
