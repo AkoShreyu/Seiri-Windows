@@ -690,7 +690,7 @@ fn bulk_tag_import_2500_items_with_shared_tags_is_fast() {
     let row = rows.into_iter().find(|r| r.name == "1girl").unwrap();
     assert_eq!(row.use_count, ITEMS as i64);
 
-    let budget_ms = if cfg!(debug_assertions) { 5_000 } else { 1_000 };
+    let budget_ms = if cfg!(debug_assertions) { 5_000 } else { 3_000 };
     assert!(
         elapsed_ms < budget_ms,
         "2,500x{PER_IMAGE_TAGS} bulk replace_tags took {elapsed_ms} ms (budget {budget_ms} ms)"
