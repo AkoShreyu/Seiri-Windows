@@ -403,6 +403,12 @@ impl Default for CustomModelSetting {
 pub struct TaggerSettings {
     pub execution_provider: ExecutionProvider,
     pub enabled_model_ids: Vec<String>,
+    #[serde(default)]
+    pub enabled_video_model_ids: Vec<String>,
+    #[serde(default)]
+    pub enabled_captioner_ids: Vec<String>,
+    #[serde(default)]
+    pub enabled_transcriber_ids: Vec<String>,
     pub custom_models: Vec<CustomModelSetting>,
     pub general_threshold: f32,
     pub character_threshold: f32,
@@ -421,6 +427,9 @@ impl Default for TaggerSettings {
         Self {
             execution_provider: ExecutionProvider::Auto,
             enabled_model_ids: vec!["wd-swinv2-tagger-v3".to_string()],
+            enabled_video_model_ids: Vec::new(),
+            enabled_captioner_ids: Vec::new(),
+            enabled_transcriber_ids: Vec::new(),
             custom_models: Vec::new(),
             general_threshold: 0.35,
             character_threshold: 0.85,

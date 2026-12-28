@@ -18,6 +18,8 @@ exif = { package = "kamadak-exif", version = "0.6" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
 notify = "6.1"
 qoi = "0.4"
+serde.workspace = true
+serde_json = "1"
 thiserror.workspace = true
 walkdir = "2"
 

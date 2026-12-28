@@ -13,10 +13,10 @@ use gpui::{
     ParentElement, Pixels, Role, ScrollHandle, StatefulInteractiveElement, Styled, Window, canvas,
     div, px,
 };
-use seiri_db::{LibraryDb, TaggingItemStatus, TaggingListFilter};
+use seiri_db::{CaptionKind, LibraryDb, MediaCaptionRecord, TaggingItemStatus, TaggingListFilter};
 use seiri_tagger::catalog::{
-    ModelCatalogEntry, PreprocessKind, build_custom_hf_entry, delete_model_files,
-    install_local_custom_model, is_model_installed, merged_catalog,
+    ModelCatalogEntry, ModelRole, PreprocessKind, TagMediaKind, build_custom_hf_entry,
+    delete_model_files, install_local_custom_model, is_model_installed, merged_catalog,
 };
 use seiri_tagger::cuda_runtime::{
     CudaInstallProgress, CudaRuntimeStatus, cuda_runtime_status, install_cuda_runtime,
@@ -28,12 +28,23 @@ use seiri_tagger::ffmpeg_runtime::{
     FfmpegInstallProgress, FfmpegInstallStatus, ffmpeg_install_status, install_ffmpeg_runtime,
     remove_ffmpeg_runtime,
 };
+use seiri_tagger::llama_runtime::{
+    LlamaInstallProgress, LlamaInstallStatus, install_llama_runtime, llama_runtime_status,
+    remove_llama_runtime,
+};
 use seiri_tagger::models_directory;
 use seiri_tagger::queue::{
     BatchTagConfig, QueuePhase, QueueProgress, TagPriority, TagQueueHandle, TagWorkItem,
     resolve_installed_taggers, run_clip_embedding_batch, run_tagging_batch,
 };
 use seiri_tagger::supervisor::resolve_worker_exe_path;
+use seiri_tagger::vlm_whisper::{
+    TranscribeOutcome, caption_media_with_llama, transcribe_video_with_whisper,
+};
+use seiri_tagger::whisper_runtime::{
+    WhisperInstallProgress, WhisperInstallStatus, install_whisper_runtime, remove_whisper_runtime,
+    whisper_runtime_status,
+};
 use seiri_ui::input::InputState;
 use seiri_ui::scrollbar::{Scrollbar, ScrollbarMode};
 use seiri_ui::tokens::{BORDER, icon, radius, space, typography};
@@ -48,7 +59,7 @@ use seiri_app::library::{
     TaggingDashboardSnapshot, collect_failed_work_items, collect_missing_clip_work_items,
     collect_older_model_work_items, collect_untagged_work_items,
     collect_untagged_work_items_for_folder, collect_work_items_by_ids, load_danbooru_counts,
-    load_tagging_dashboard,
+    load_tagging_dashboard, save_item_caption_or_transcript,
 };
 use seiri_app::state::format_count;
 
@@ -85,6 +96,15 @@ pub(crate) struct TaggerUiState {
     pub ffmpeg_progress: Option<FfmpegInstallProgress>,
     pub ffmpeg_cancel: Option<Arc<AtomicBool>>,
     pub ffmpeg_available: bool,
+    pub llama_status: LlamaInstallStatus,
+    pub llama_installing: bool,
+    pub llama_progress: Option<LlamaInstallProgress>,
+    pub llama_cancel: Option<Arc<AtomicBool>>,
+    pub whisper_status: WhisperInstallStatus,
+    pub whisper_installing: bool,
+    pub whisper_progress: Option<WhisperInstallProgress>,
+    pub whisper_cancel: Option<Arc<AtomicBool>>,
+    pub active_vlm_whisper_label: Option<String>,
     pub danbooru_syncing: bool,
     pub danbooru_counts: (usize, usize),
     pub custom_repo_input: Entity<InputState>,
@@ -103,6 +123,8 @@ impl TaggerUiState {
         let data_dir = seiri_app::data_directory();
         let ffmpeg_status = ffmpeg_install_status(&data_dir);
         let ffmpeg_available = ffmpeg_status.installed;
+        let llama_status = llama_runtime_status(&data_dir);
+        let whisper_status = whisper_runtime_status(&data_dir);
         Self {
             running_job: None,
             queue_handle: None,
@@ -122,6 +144,15 @@ impl TaggerUiState {
             ffmpeg_progress: None,
             ffmpeg_cancel: None,
             ffmpeg_available,
+            llama_status,
+            llama_installing: false,
+            llama_progress: None,
+            llama_cancel: None,
+            whisper_status,
+            whisper_installing: false,
+            whisper_progress: None,
+            whisper_cancel: None,
+            active_vlm_whisper_label: None,
             danbooru_syncing: false,
             danbooru_counts: (0, 0),
             custom_repo_input,
@@ -145,7 +176,12 @@ impl TaggerUiState {
 impl SeiriShell {
     pub(crate) fn refresh_tagging_dashboard(&mut self, cx: &mut Context<Self>) {
         let db_path = self.db_path.clone();
-        let enabled_ids = self.settings.tagger.enabled_model_ids.clone();
+        let mut enabled_ids = self.settings.tagger.enabled_model_ids.clone();
+        for vid in &self.settings.tagger.enabled_video_model_ids {
+            if !enabled_ids.iter().any(|id| id.eq_ignore_ascii_case(vid)) {
+                enabled_ids.push(vid.clone());
+            }
+        }
         let filter = self.tagger_ui.list_filter;
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -447,6 +483,382 @@ impl SeiriShell {
         cx.notify();
     }
 
+    pub(crate) fn start_llama_runtime_install(&mut self, cx: &mut Context<Self>) {
+        if self.tagger_ui.llama_installing {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.tagger_ui.llama_installing = true;
+        self.tagger_ui.llama_cancel = Some(Arc::clone(&cancel));
+        self.tagger_ui.llama_progress = None;
+        self.tagger_ui
+            .push_log("Installing llama.cpp (llama-mtmd-cli) for local VLM captioning…");
+        cx.notify();
+
+        let (tx, rx) = mpsc::channel::<LlamaInstallProgress>();
+        let data_dir = seiri_app::data_directory();
+        let cancel_bg = Arc::clone(&cancel);
+
+        let task_bg = cx.background_spawn(async move {
+            install_llama_runtime(&data_dir, &cancel_bg, &mut |p| {
+                let _ = tx.send(p);
+            })
+            .map_err(|e| e.to_string())
+        });
+
+        cx.spawn(async move |this, cx| {
+            let mut task = Some(task_bg);
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let mut latest = None;
+                while let Ok(p) = rx.try_recv() {
+                    latest = Some(p);
+                }
+                let mut done_res: Option<Result<LlamaInstallStatus, String>> = None;
+                if let Some(t) = task.as_mut()
+                    && futures_poll_ready(t, &mut done_res)
+                {
+                    task = None;
+                }
+                let _ = this.update(cx, |shell, cx| {
+                    if let Some(prog) = latest {
+                        shell.tagger_ui.llama_progress = Some(prog);
+                    }
+                    if let Some(res) = done_res.take() {
+                        shell.tagger_ui.llama_installing = false;
+                        shell.tagger_ui.llama_cancel = None;
+                        shell.tagger_ui.llama_progress = None;
+                        match res {
+                            Ok(status) => {
+                                let backend = status
+                                    .backend
+                                    .clone()
+                                    .unwrap_or_else(|| "ready".to_string());
+                                shell.tagger_ui.llama_status = status;
+                                shell.tagger_ui.push_log(format!(
+                                    "llama.cpp installed ({backend}) — ready for captioning."
+                                ));
+                                shell.status_notice =
+                                    Some(format!("llama.cpp ({backend}) installed"));
+                            }
+                            Err(err) => {
+                                shell.tagger_ui.llama_status =
+                                    llama_runtime_status(&seiri_app::data_directory());
+                                shell
+                                    .tagger_ui
+                                    .push_log(format!("llama.cpp install error: {err}"));
+                                shell.status_notice = Some(format!("llama.cpp install: {err}"));
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+                if task.is_none() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn cancel_llama_runtime_install(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref c) = self.tagger_ui.llama_cancel {
+            c.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn remove_llama_runtime_files(&mut self, cx: &mut Context<Self>) {
+        if self.tagger_ui.llama_installing || self.tagger_ui.active_vlm_whisper_label.is_some() {
+            return;
+        }
+        let data_dir = seiri_app::data_directory();
+        match remove_llama_runtime(&data_dir) {
+            Ok(()) => {
+                self.tagger_ui.llama_status = llama_runtime_status(&data_dir);
+                self.tagger_ui.push_log("Removed llama.cpp runtime.");
+                self.status_notice = Some("Removed llama.cpp runtime".to_string());
+            }
+            Err(err) => {
+                self.status_notice = Some(format!("Failed removing llama.cpp: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn start_whisper_runtime_install(&mut self, cx: &mut Context<Self>) {
+        if self.tagger_ui.whisper_installing {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.tagger_ui.whisper_installing = true;
+        self.tagger_ui.whisper_cancel = Some(Arc::clone(&cancel));
+        self.tagger_ui.whisper_progress = None;
+        self.tagger_ui
+            .push_log("Installing whisper.cpp (whisper-cli) for video audio transcription…");
+        cx.notify();
+
+        let (tx, rx) = mpsc::channel::<WhisperInstallProgress>();
+        let data_dir = seiri_app::data_directory();
+        let cancel_bg = Arc::clone(&cancel);
+
+        let task_bg = cx.background_spawn(async move {
+            install_whisper_runtime(&data_dir, &cancel_bg, &mut |p| {
+                let _ = tx.send(p);
+            })
+            .map_err(|e| e.to_string())
+        });
+
+        cx.spawn(async move |this, cx| {
+            let mut task = Some(task_bg);
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let mut latest = None;
+                while let Ok(p) = rx.try_recv() {
+                    latest = Some(p);
+                }
+                let mut done_res: Option<Result<WhisperInstallStatus, String>> = None;
+                if let Some(t) = task.as_mut()
+                    && futures_poll_ready(t, &mut done_res)
+                {
+                    task = None;
+                }
+                let _ = this.update(cx, |shell, cx| {
+                    if let Some(prog) = latest {
+                        shell.tagger_ui.whisper_progress = Some(prog);
+                    }
+                    if let Some(res) = done_res.take() {
+                        shell.tagger_ui.whisper_installing = false;
+                        shell.tagger_ui.whisper_cancel = None;
+                        shell.tagger_ui.whisper_progress = None;
+                        match res {
+                            Ok(status) => {
+                                let backend = status
+                                    .backend
+                                    .clone()
+                                    .unwrap_or_else(|| "ready".to_string());
+                                shell.tagger_ui.whisper_status = status;
+                                shell.tagger_ui.push_log(format!(
+                                    "whisper.cpp installed ({backend}) — ready for transcription."
+                                ));
+                                shell.status_notice =
+                                    Some(format!("whisper.cpp ({backend}) installed"));
+                            }
+                            Err(err) => {
+                                shell.tagger_ui.whisper_status =
+                                    whisper_runtime_status(&seiri_app::data_directory());
+                                shell
+                                    .tagger_ui
+                                    .push_log(format!("whisper.cpp install error: {err}"));
+                                shell.status_notice = Some(format!("whisper.cpp install: {err}"));
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+                if task.is_none() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn cancel_whisper_runtime_install(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref c) = self.tagger_ui.whisper_cancel {
+            c.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn remove_whisper_runtime_files(&mut self, cx: &mut Context<Self>) {
+        if self.tagger_ui.whisper_installing || self.tagger_ui.active_vlm_whisper_label.is_some() {
+            return;
+        }
+        let data_dir = seiri_app::data_directory();
+        match remove_whisper_runtime(&data_dir) {
+            Ok(()) => {
+                self.tagger_ui.whisper_status = whisper_runtime_status(&data_dir);
+                self.tagger_ui.push_log("Removed whisper.cpp runtime.");
+                self.status_notice = Some("Removed whisper.cpp runtime".to_string());
+            }
+            Err(err) => {
+                self.status_notice = Some(format!("Failed removing whisper.cpp: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn run_captioner_on_item(
+        &mut self,
+        media_id: i64,
+        media_path: std::path::PathBuf,
+        media_kind: TagMediaKind,
+        entry: ModelCatalogEntry,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tagger_ui.active_vlm_whisper_label.is_some() {
+            self.status_notice = Some("Caption/transcription already running".to_string());
+            cx.notify();
+            return;
+        }
+        let label = format!("Captioning with {}…", entry.display_name);
+        self.tagger_ui.active_vlm_whisper_label = Some(label.clone());
+        self.tagger_ui.push_log(label);
+        cx.notify();
+
+        let data_dir = seiri_app::data_directory();
+        let db_path = self.db_path.clone();
+        let keyframes = self.settings.tagger.video_keyframes;
+        let model_name = entry.display_name.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let out = caption_media_with_llama(
+                        &data_dir,
+                        &entry,
+                        &media_path,
+                        media_kind,
+                        keyframes,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    save_item_caption_or_transcript(
+                        &db_path,
+                        &media_path,
+                        &MediaCaptionRecord {
+                            media_id,
+                            model_id: out.model_id,
+                            kind: CaptionKind::Caption,
+                            text: out.text,
+                            lang: None,
+                            updated_at: out.updated_at,
+                        },
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.tagger_ui.active_vlm_whisper_label = None;
+                match res {
+                    Ok(caps) => {
+                        if let Some((cur_id, insp)) = shell.preview_inspector.as_mut()
+                            && *cur_id == media_id
+                        {
+                            insp.captions = caps;
+                        }
+                        shell
+                            .tagger_ui
+                            .push_log(format!("Saved {model_name} caption."));
+                        shell.status_notice = Some(format!("Saved {model_name} caption"));
+                    }
+                    Err(err) => {
+                        shell.tagger_ui.push_log(format!("Caption failed: {err}"));
+                        shell.status_notice = Some(format!("Caption failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn run_transcriber_on_item(
+        &mut self,
+        media_id: i64,
+        media_path: std::path::PathBuf,
+        entry: ModelCatalogEntry,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tagger_ui.active_vlm_whisper_label.is_some() {
+            self.status_notice = Some("Caption/transcription already running".to_string());
+            cx.notify();
+            return;
+        }
+        let label = format!("Transcribing with {}…", entry.display_name);
+        self.tagger_ui.active_vlm_whisper_label = Some(label.clone());
+        self.tagger_ui.push_log(label);
+        cx.notify();
+
+        let data_dir = seiri_app::data_directory();
+        let db_path = self.db_path.clone();
+        let model_name = entry.display_name.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    match transcribe_video_with_whisper(&data_dir, &entry, &media_path)
+                        .map_err(|e| e.to_string())?
+                    {
+                        TranscribeOutcome::NoAudioStream => Ok::<_, String>(None),
+                        TranscribeOutcome::Transcribed {
+                            model_id,
+                            text,
+                            lang,
+                            updated_at,
+                        } => {
+                            if text.trim().is_empty() {
+                                Ok(Some((Vec::new(), true)))
+                            } else {
+                                let caps = save_item_caption_or_transcript(
+                                    &db_path,
+                                    &media_path,
+                                    &MediaCaptionRecord {
+                                        media_id,
+                                        model_id,
+                                        kind: CaptionKind::Transcript,
+                                        text,
+                                        lang,
+                                        updated_at,
+                                    },
+                                )?;
+                                Ok(Some((caps, false)))
+                            }
+                        }
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.tagger_ui.active_vlm_whisper_label = None;
+                match res {
+                    Ok(None) => {
+                        shell
+                            .tagger_ui
+                            .push_log("Video has no audio stream — skipped transcription.");
+                        shell.status_notice =
+                            Some("No audio track found — skipped transcription".to_string());
+                    }
+                    Ok(Some((_, true))) => {
+                        shell.tagger_ui.push_log("No speech detected in audio.");
+                        shell.status_notice = Some("No speech detected in video audio".to_string());
+                    }
+                    Ok(Some((caps, false))) => {
+                        if let Some((cur_id, insp)) = shell.preview_inspector.as_mut()
+                            && *cur_id == media_id
+                        {
+                            insp.captions = caps;
+                        }
+                        shell
+                            .tagger_ui
+                            .push_log(format!("Saved {model_name} transcript."));
+                        shell.status_notice = Some(format!("Saved {model_name} transcript"));
+                    }
+                    Err(err) => {
+                        shell
+                            .tagger_ui
+                            .push_log(format!("Transcription failed: {err}"));
+                        shell.status_notice = Some(format!("Transcription failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn start_model_download(
         &mut self,
         entry: ModelCatalogEntry,
@@ -475,9 +887,10 @@ impl SeiriShell {
         let data_dir = seiri_app::data_directory();
         let cancel_bg = Arc::clone(&cancel);
 
+        let dl_entry = entry.clone();
         let dl_task = cx.background_spawn(async move {
             let models_dir = models_directory(&data_dir);
-            download_model(&entry, &models_dir, &cancel_bg, &mut |p| {
+            download_model(&dl_entry, &models_dir, &cancel_bg, &mut |p| {
                 let _ = tx.send(p);
             })
             .map_err(|e| e.to_string())
@@ -513,31 +926,51 @@ impl SeiriShell {
                     }
                     if let Some(res) = done_res.take() {
                         shell.tagger_ui.downloads.remove(&mid);
+                        let dl_role = entry.role;
                         match res {
                             Ok(()) => {
                                 shell.tagger_ui.push_log(format!("Installed {mname}"));
-                                if mid != "clip-vit-b32-openai" {
-                                    let models_dir_chk =
-                                        models_directory(&seiri_app::data_directory());
-                                    let catalog_chk =
-                                        merged_catalog(&shell.settings.tagger.custom_models);
-                                    shell.settings.tagger.enabled_model_ids.retain(|id| {
-                                        catalog_chk.iter().any(|m| {
-                                            m.is_tagger()
-                                                && m.id.eq_ignore_ascii_case(id)
-                                                && is_model_installed(&models_dir_chk, m)
-                                        })
-                                    });
-                                    if !shell
-                                        .settings
-                                        .tagger
-                                        .enabled_model_ids
-                                        .iter()
-                                        .any(|id| id.eq_ignore_ascii_case(&mid))
-                                    {
-                                        shell.settings.tagger.enabled_model_ids.push(mid);
+                                let models_dir_chk = models_directory(&seiri_app::data_directory());
+                                let catalog_chk =
+                                    merged_catalog(&shell.settings.tagger.custom_models);
+                                match dl_role {
+                                    ModelRole::ImageTagger => {
+                                        shell.settings.tagger.enabled_model_ids.retain(|id| {
+                                            catalog_chk.iter().any(|m| {
+                                                m.is_tagger()
+                                                    && m.targets.image
+                                                    && m.id.eq_ignore_ascii_case(id)
+                                                    && is_model_installed(&models_dir_chk, m)
+                                            })
+                                        });
+                                        if !shell
+                                            .settings
+                                            .tagger
+                                            .enabled_model_ids
+                                            .iter()
+                                            .any(|id| id.eq_ignore_ascii_case(&mid))
+                                        {
+                                            shell.settings.tagger.enabled_model_ids.push(mid);
+                                        }
+                                        shell.persist_settings();
                                     }
-                                    shell.persist_settings();
+                                    ModelRole::VideoTagger => {
+                                        if !shell
+                                            .settings
+                                            .tagger
+                                            .enabled_video_model_ids
+                                            .iter()
+                                            .any(|id| id.eq_ignore_ascii_case(&mid))
+                                        {
+                                            shell.settings.tagger.enabled_video_model_ids.push(mid);
+                                        }
+                                        shell.persist_settings();
+                                    }
+                                    ModelRole::Captioner
+                                    | ModelRole::Transcriber
+                                    | ModelRole::Embedding => {
+                                        // Optional experimental/embedding models remain off by default on download.
+                                    }
                                 }
                                 shell.refresh_tagging_dashboard(cx);
                             }
@@ -572,6 +1005,18 @@ impl SeiriShell {
                 self.settings
                     .tagger
                     .enabled_model_ids
+                    .retain(|id| !id.eq_ignore_ascii_case(&entry.id));
+                self.settings
+                    .tagger
+                    .enabled_video_model_ids
+                    .retain(|id| !id.eq_ignore_ascii_case(&entry.id));
+                self.settings
+                    .tagger
+                    .enabled_captioner_ids
+                    .retain(|id| !id.eq_ignore_ascii_case(&entry.id));
+                self.settings
+                    .tagger
+                    .enabled_transcriber_ids
                     .retain(|id| !id.eq_ignore_ascii_case(&entry.id));
                 if entry.is_custom() {
                     self.settings
@@ -747,7 +1192,12 @@ impl SeiriShell {
 
     pub(crate) fn start_tag_older_model(&mut self, cx: &mut Context<Self>) {
         let db_path = self.db_path.clone();
-        let enabled_ids = self.settings.tagger.enabled_model_ids.clone();
+        let mut enabled_ids = self.settings.tagger.enabled_model_ids.clone();
+        for vid in &self.settings.tagger.enabled_video_model_ids {
+            if !enabled_ids.iter().any(|id| id.eq_ignore_ascii_case(vid)) {
+                enabled_ids.push(vid.clone());
+            }
+        }
         cx.spawn(async move |this, cx| {
             let items = cx
                 .background_spawn(
@@ -932,8 +1382,46 @@ impl SeiriShell {
             if !selection.skipped_missing_ids.is_empty()
                 || !selection.fallback_activated_ids.is_empty()
             {
-                self.settings.tagger.enabled_model_ids =
-                    selection.active.iter().map(|m| m.id.clone()).collect();
+                let skipped_set: std::collections::HashSet<String> = selection
+                    .skipped_missing_ids
+                    .iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect();
+                self.settings
+                    .tagger
+                    .enabled_model_ids
+                    .retain(|id| !skipped_set.contains(&id.to_ascii_lowercase()));
+                self.settings
+                    .tagger
+                    .enabled_video_model_ids
+                    .retain(|id| !skipped_set.contains(&id.to_ascii_lowercase()));
+                for fid in &selection.fallback_activated_ids {
+                    if let Some(m) = catalog.iter().find(|c| c.id.eq_ignore_ascii_case(fid)) {
+                        if m.targets.image
+                            && !self
+                                .settings
+                                .tagger
+                                .enabled_model_ids
+                                .iter()
+                                .any(|id| id.eq_ignore_ascii_case(fid))
+                        {
+                            self.settings.tagger.enabled_model_ids.push(fid.clone());
+                        }
+                        if m.targets.video
+                            && !self
+                                .settings
+                                .tagger
+                                .enabled_video_model_ids
+                                .iter()
+                                .any(|id| id.eq_ignore_ascii_case(fid))
+                        {
+                            self.settings
+                                .tagger
+                                .enabled_video_model_ids
+                                .push(fid.clone());
+                        }
+                    }
+                }
                 self.persist_settings();
                 if !selection.skipped_missing_ids.is_empty() {
                     self.tagger_ui.push_log(format!(
@@ -1187,12 +1675,18 @@ pub(crate) fn render_tagging_view(
         .filter(|m| {
             m.is_tagger()
                 && is_model_installed(&models_dir, m)
-                && shell
+                && (shell
                     .settings
                     .tagger
                     .enabled_model_ids
                     .iter()
                     .any(|id| id.eq_ignore_ascii_case(&m.id))
+                    || shell
+                        .settings
+                        .tagger
+                        .enabled_video_model_ids
+                        .iter()
+                        .any(|id| id.eq_ignore_ascii_case(&m.id)))
         })
         .collect();
     let active_model_names = if active_taggers.is_empty() {

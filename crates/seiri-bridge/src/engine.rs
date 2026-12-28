@@ -257,6 +257,7 @@ impl BridgeTaggerBackend for WorkerTaggerBackend {
                     id: m.id.clone(),
                     preprocess: m.preprocess,
                     thresholds,
+                    targets: m.targets,
                 })
                 .collect(),
         };

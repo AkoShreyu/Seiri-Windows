@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::TaggerError;
+use crate::catalog::TagMediaKind;
 use crate::labels::{ModelScoredTag, RatingScore};
 use crate::protocol::{ReadyModelInfo, WorkerRequest, WorkerResponse, encode_line};
 
@@ -292,7 +293,7 @@ impl WorkerSupervisor {
         Ok(models)
     }
 
-    /// Tag one image or video file via the running worker.
+    /// Tag one image or video file via the running worker (auto-detecting media kind from path).
     ///
     /// # Errors
     ///
@@ -303,10 +304,26 @@ impl WorkerSupervisor {
         path: &Path,
         cancel: &AtomicBool,
     ) -> Result<WorkerTagOutput, WorkerCallError> {
+        self.tag_item_with_kind(id, path, TagMediaKind::from_path(path), cancel)
+    }
+
+    /// Tag one image, GIF, or video file with explicit [`TagMediaKind`] routing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerCallError`] on failure, crash, timeout, or cancellation.
+    pub fn tag_item_with_kind(
+        &mut self,
+        id: &str,
+        path: &Path,
+        media_kind: TagMediaKind,
+        cancel: &AtomicBool,
+    ) -> Result<WorkerTagOutput, WorkerCallError> {
         match self.send_and_await(
             &WorkerRequest::Tag {
                 id: id.to_string(),
                 path: path.to_path_buf(),
+                media_kind,
             },
             id,
             cancel,

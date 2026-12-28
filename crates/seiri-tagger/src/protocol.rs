@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use seiri_core::ExecutionProvider;
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::PreprocessKind;
+use crate::catalog::{MediaTargets, PreprocessKind, TagMediaKind};
 use crate::labels::{ModelScoredTag, RatingScore, TagThresholdConfig};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -14,6 +14,8 @@ pub struct HelloModelSpec {
     pub id: String,
     pub preprocess: PreprocessKind,
     pub thresholds: TagThresholdConfig,
+    #[serde(default = "MediaTargets::image_only")]
+    pub targets: MediaTargets,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -31,6 +33,8 @@ pub enum WorkerRequest {
     Tag {
         id: String,
         path: PathBuf,
+        #[serde(default)]
+        media_kind: TagMediaKind,
     },
     Embed {
         id: String,
@@ -111,6 +115,7 @@ mod tests {
                 id: "wd-swinv2-tagger-v3".to_string(),
                 preprocess: PreprocessKind::WdV3,
                 thresholds: TagThresholdConfig::default(),
+                targets: MediaTargets::image_only(),
             }],
         };
         let line = encode_line(&req).unwrap();

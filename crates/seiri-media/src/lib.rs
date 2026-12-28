@@ -51,15 +51,18 @@ pub use scan::{
     resolve_media_path, scan_roots, scan_roots_with_progress, sync_paths,
 };
 pub use sidecar::{
-    SidecarTag, format_sidecar, parse_sidecar, read_sidecar, sidecar_path_for, sidecar_rel_for,
-    write_sidecar,
+    SEIRI_SIDECAR_VERSION, SeiriCaptionEntry, SeiriMetadataSidecar, SeiriTranscriptEntry,
+    SidecarTag, format_sidecar, parse_sidecar, read_seiri_sidecar, read_seiri_sidecar_or_default,
+    read_sidecar, remove_seiri_entry, seiri_sidecar_path_for, seiri_sidecar_rel_for,
+    sidecar_path_for, sidecar_rel_for, upsert_seiri_caption, upsert_seiri_transcript,
+    write_seiri_sidecar_atomic, write_sidecar,
 };
 pub use thumb::{
     DEFAULT_EDGE_PX, DecodedFrame, DecodedThumb, DiskStats, FileThumbnailSource, RgbaThumb,
     ThumbDisk, ThumbDone, ThumbKey, ThumbOutcome, ThumbPool, ThumbRequest, ThumbnailSource,
     build_ffmpeg_scene_args, decode_cached_thumb, decode_preview_frames, decode_thumbnail,
-    decode_thumbnail_checked, extract_video_keyframes, find_ffmpeg_path, is_legacy_poster,
-    parse_ffmpeg_duration_secs, record_thumb,
+    decode_thumbnail_checked, encode_rgba_png_to_path, extract_video_keyframes, find_ffmpeg_path,
+    is_legacy_poster, parse_ffmpeg_duration_secs, record_thumb,
 };
 pub use walk::{Walked, WalkedFile, walk_backend, walk_under, walk_under_with_progress};
 pub use watch::{DEFAULT_DEBOUNCE, LibraryWatcher};

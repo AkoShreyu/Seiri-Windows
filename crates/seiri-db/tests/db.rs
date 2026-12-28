@@ -46,9 +46,9 @@ fn tag(name: &str, category: TagCategory, confidence: Option<f32>) -> ScoredTag 
 }
 
 #[test]
-fn fresh_database_is_v6_wal() {
+fn fresh_database_is_v7_wal() {
     let db = LibraryDb::open_in_memory().unwrap();
-    assert_eq!(db.schema_version().unwrap(), 6);
+    assert_eq!(db.schema_version().unwrap(), 7);
     let mode: String = db
         .connection()
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
@@ -70,7 +70,7 @@ fn v5_fixture_migrates_without_losing_rows_and_writes_a_backup() {
     drop(conn);
 
     let db = LibraryDb::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 6);
+    assert_eq!(db.schema_version().unwrap(), 7);
     let backup = {
         let mut name = path.file_name().unwrap().to_os_string();
         name.push(".v5.bak");
@@ -1181,4 +1181,69 @@ fn smart_albums_crud_and_live_summaries() {
 
     db.delete_smart_album(created.id).unwrap();
     assert!(db.list_smart_albums().unwrap().is_empty());
+}
+
+#[test]
+fn media_captions_crud_and_tag_only_search_isolation() {
+    use seiri_db::{CaptionKind, MediaCaptionRecord};
+
+    let db = LibraryDb::open_in_memory().unwrap();
+    let folder_id = db.upsert_folder("D:/Art", Some("Art")).unwrap();
+    let mut item = sample("art/portrait.png", MediaKind::Image);
+    item.folder_id = Some(folder_id);
+    let media_id = db.upsert_media(&item).unwrap();
+
+    db.add_manual_tag(media_id, "hatsune miku", TagCategory::Character)
+        .unwrap();
+
+    db.upsert_media_caption(&MediaCaptionRecord {
+        media_id,
+        model_id: "toriigate-0.5".to_string(),
+        kind: CaptionKind::Caption,
+        text: "secretbanana glowing neon samurai katana".to_string(),
+        lang: None,
+        updated_at: "2026-12-28T00:00:00Z".to_string(),
+    })
+    .unwrap();
+    db.upsert_media_caption(&MediaCaptionRecord {
+        media_id,
+        model_id: "whisper-large-v3-turbo-q5_0".to_string(),
+        kind: CaptionKind::Transcript,
+        text: "whisperonlyphrase spoken line".to_string(),
+        lang: Some("en".to_string()),
+        updated_at: "2026-12-28T00:01:00Z".to_string(),
+    })
+    .unwrap();
+
+    let rows = db.list_media_captions(media_id).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].kind, CaptionKind::Caption);
+    assert_eq!(rows[1].kind, CaptionKind::Transcript);
+    assert_eq!(rows[1].lang.as_deref(), Some("en"));
+
+    // Search MUST remain strictly tag-only: caption/transcript text never matches tag search!
+    assert_eq!(
+        db.search(&parse_query("secretbanana"), 10, 0)
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        db.search(&parse_query("whisperonlyphrase"), 10, 0)
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        db.search(&parse_query("hatsune_miku"), 10, 0)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    assert!(
+        db.delete_media_caption(media_id, "toriigate-0.5", CaptionKind::Caption)
+            .unwrap()
+    );
+    assert_eq!(db.list_media_captions(media_id).unwrap().len(), 1);
 }

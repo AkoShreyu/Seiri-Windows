@@ -10,7 +10,9 @@ mod search;
 mod similarity;
 mod smart_albums;
 
-pub use crud::{FolderRecord, LibraryCounts, MediaStamp, ScoredTag, TagLink};
+pub use crud::{
+    CaptionKind, FolderRecord, LibraryCounts, MediaCaptionRecord, MediaStamp, ScoredTag, TagLink,
+};
 pub use dashboard::{
     FolderCoverage, OlderModelItem, TagFailureRecord, TaggingDashboardItem, TaggingItemStatus,
     TaggingListFilter,

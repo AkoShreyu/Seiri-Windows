@@ -210,20 +210,32 @@ fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Collect existing media file paths and any matching adjacent `.txt` sidecars,
+/// Collect existing media file paths and any matching adjacent `.txt` and `.seiri.json` sidecars,
 /// deduplicated and stripped of Windows `\\?\` verbatim prefixes.
 #[must_use]
 pub fn collect_media_and_sidecar_paths(media_paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::with_capacity(media_paths.len() * 2);
+    let mut out = Vec::with_capacity(media_paths.len() * 3);
     for raw in media_paths {
         let clean = seiri_core::strip_verbatim_path(raw);
         if clean.is_file() && seen.insert(clean.clone()) {
             out.push(clean.clone());
         }
-        let sidecar = crate::sidecar_path_for(&clean);
-        if sidecar != clean && sidecar.is_file() && seen.insert(sidecar.clone()) {
-            out.push(sidecar);
+        let low = clean
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if low.ends_with(".txt") || low.ends_with(".seiri.json") {
+            continue;
+        }
+        let txt_sidecar = crate::sidecar_path_for(&clean);
+        if txt_sidecar != clean && txt_sidecar.is_file() && seen.insert(txt_sidecar.clone()) {
+            out.push(txt_sidecar);
+        }
+        let json_sidecar = crate::seiri_sidecar_path_for(&clean);
+        if json_sidecar != clean && json_sidecar.is_file() && seen.insert(json_sidecar.clone()) {
+            out.push(json_sidecar);
         }
     }
     out
@@ -730,27 +742,31 @@ mod tests {
     }
 
     #[test]
-    fn collect_media_and_sidecar_paths_pairs_existing_txt_sidecars() {
+    fn collect_media_and_sidecar_paths_pairs_existing_txt_and_seiri_json_sidecars() {
         let dir = temp_dir("sidecar-pair");
         let img1 = dir.join("a.png");
         let txt1 = dir.join("a.txt");
+        let json1 = dir.join("a.seiri.json");
         let img2 = dir.join("b.jpg");
         fs::write(&img1, b"png").unwrap();
         fs::write(&txt1, b"1girl, solo").unwrap();
+        fs::write(&json1, b"{\"version\":1}").unwrap();
         fs::write(&img2, b"jpg").unwrap();
 
         let collected = collect_media_and_sidecar_paths(&[img1.clone(), img2.clone()]);
-        assert_eq!(collected.len(), 3);
+        assert_eq!(collected.len(), 4);
         assert!(collected.contains(&img1));
         assert!(collected.contains(&txt1));
+        assert!(collected.contains(&json1));
         assert!(collected.contains(&img2));
 
         let trash = TrashLayout::new(dir.join("trash"));
         let report = recycle_media_with_sidecars(&[img1.clone(), img2.clone()], &trash).unwrap();
-        assert_eq!(report.recycled, 3);
+        assert_eq!(report.recycled, 4);
         assert_eq!(report.deleted, 0);
         assert!(!img1.exists());
         assert!(!txt1.exists());
+        assert!(!json1.exists());
         assert!(!img2.exists());
 
         let _ = fs::remove_dir_all(dir);

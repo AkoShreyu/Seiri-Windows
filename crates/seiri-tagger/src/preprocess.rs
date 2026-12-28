@@ -44,6 +44,15 @@ pub fn preprocess_rgba(
     width: u32,
     height: u32,
 ) -> Result<(Vec<i64>, Vec<f32>), TaggerError> {
+    if matches!(
+        kind,
+        PreprocessKind::LlamaMmproj | PreprocessKind::WhisperGgml
+    ) {
+        return Err(TaggerError::InvalidModel(format!(
+            "{} does not use ONNX image tensor preprocessing",
+            kind.as_str()
+        )));
+    }
     validate_dims(rgba, width, height)?;
     let rgb = flatten_rgba_to_rgb(rgba, width, height);
     Ok(preprocess_rgb_flattened(
@@ -65,6 +74,15 @@ pub fn preprocess_bgra(
     width: u32,
     height: u32,
 ) -> Result<(Vec<i64>, Vec<f32>), TaggerError> {
+    if matches!(
+        kind,
+        PreprocessKind::LlamaMmproj | PreprocessKind::WhisperGgml
+    ) {
+        return Err(TaggerError::InvalidModel(format!(
+            "{} does not use ONNX image tensor preprocessing",
+            kind.as_str()
+        )));
+    }
     validate_dims(bgra, width, height)?;
     let rgb = flatten_bgra_to_rgb(bgra, width, height);
     Ok(preprocess_rgb_flattened(
@@ -168,6 +186,7 @@ fn preprocess_rgb_flattened(
             let resized = bilinear_rgb(rgb, width, height, CLIP_SIZE, CLIP_SIZE);
             normalize_clip_nchw(&resized, CLIP_SIZE)
         }
+        PreprocessKind::LlamaMmproj | PreprocessKind::WhisperGgml => (Vec::new(), Vec::new()),
     }
 }
 

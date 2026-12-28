@@ -5,12 +5,15 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use seiri_core::{MediaKind, MediaUpsert, Rating, TagCategory, TagSource};
-use seiri_db::{LibraryDb, MediaStamp, ScoredTag};
+use seiri_db::{CaptionKind, LibraryDb, MediaCaptionRecord, MediaStamp, ScoredTag};
 
 use crate::classify::extension_of;
 use crate::error::MediaError;
 use crate::probe::probe_file;
-use crate::sidecar::{read_sidecar, sidecar_path_for, sidecar_rel_for};
+use crate::sidecar::{
+    SeiriMetadataSidecar, read_seiri_sidecar, read_sidecar, seiri_sidecar_path_for,
+    sidecar_path_for, sidecar_rel_for,
+};
 use crate::timefmt::format_system_time;
 use crate::walk::{
     WalkedFile, normalize_lexical, relative_unix, walk_under, walk_under_with_progress,
@@ -205,6 +208,12 @@ enum PreparedSidecarOp {
     },
 }
 
+struct PreparedSeiriSync {
+    media_id: i64,
+    seiri_mtime: Option<String>,
+    doc: Option<SeiriMetadataSidecar>,
+}
+
 struct PreparedIngestOp<'a> {
     file: &'a WalkedFile,
     rel: String,
@@ -213,12 +222,18 @@ struct PreparedIngestOp<'a> {
     sidecar_rel: Option<String>,
     sidecar_mtime: Option<String>,
     sidecar_payload: Option<SidecarPayload>,
+    seiri_mtime: Option<String>,
+    seiri_doc: Option<SeiriMetadataSidecar>,
 }
 
 enum PreparedWalkOp<'a> {
     Sidecar {
         raw_rel: &'a str,
         op: PreparedSidecarOp,
+    },
+    SeiriJson {
+        raw_rel: &'a str,
+        op: PreparedSeiriSync,
     },
     Ingest(PreparedIngestOp<'a>),
 }
@@ -274,6 +289,7 @@ fn apply_walk(
             if let Some(stamp) = by_path.get(rel.as_str())
                 && is_unchanged(stamp, file)
             {
+                let mut any_sync = false;
                 match prepare_sidecar_sync(
                     root,
                     &file.absolute,
@@ -282,15 +298,33 @@ fn apply_walk(
                     stamp.sidecar_mtime.as_deref(),
                     stamp.has_sidecar_tags,
                 ) {
-                    Ok(Some(op)) => ops.push(PreparedWalkOp::Sidecar {
-                        raw_rel: &file.relative_unix,
-                        op,
-                    }),
-                    Ok(None) => report.skipped += 1,
+                    Ok(Some(op)) => {
+                        any_sync = true;
+                        ops.push(PreparedWalkOp::Sidecar {
+                            raw_rel: &file.relative_unix,
+                            op,
+                        });
+                    }
+                    Ok(None) => {}
                     Err(err) => {
-                        report.skipped += 1;
                         report.errors.push(format!("{}: {err}", file.relative_unix));
                     }
+                }
+                match prepare_seiri_sync(&file.absolute, stamp.id, stamp.seiri_mtime.as_deref()) {
+                    Ok(Some(op)) => {
+                        any_sync = true;
+                        ops.push(PreparedWalkOp::SeiriJson {
+                            raw_rel: &file.relative_unix,
+                            op,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        report.errors.push(format!("{}: {err}", file.relative_unix));
+                    }
+                }
+                if !any_sync {
+                    report.skipped += 1;
                 }
                 continue;
             }
@@ -311,6 +345,14 @@ fn apply_walk(
                                 report.errors.push(format!("{raw_rel}: {err}"));
                             }
                         },
+                        PreparedWalkOp::SeiriJson { raw_rel, op } => {
+                            match apply_seiri_sync_op(db, op) {
+                                Ok(()) => report.updated += 1,
+                                Err(err) => {
+                                    report.errors.push(format!("{raw_rel}: {err}"));
+                                }
+                            }
+                        }
                         PreparedWalkOp::Ingest(op) => {
                             let raw_rel = &op.file.relative_unix;
                             match apply_ingest_op(db, folder_id, op, &mut missing_by_hash) {
@@ -402,6 +444,72 @@ fn apply_sidecar_op(db: &LibraryDb, op: PreparedSidecarOp) -> Result<(), seiri_d
     Ok(())
 }
 
+fn prepare_seiri_sync(
+    media_abs: &Path,
+    media_id: i64,
+    prev_mtime: Option<&str>,
+) -> Result<Option<PreparedSeiriSync>, MediaError> {
+    let cur_mtime = seiri_sidecar_mtime(media_abs);
+    if cur_mtime.as_deref() == prev_mtime {
+        return Ok(None);
+    }
+    let doc = if cur_mtime.is_some() {
+        Some(read_seiri_sidecar(&seiri_sidecar_path_for(media_abs))?)
+    } else {
+        None
+    };
+    Ok(Some(PreparedSeiriSync {
+        media_id,
+        seiri_mtime: cur_mtime,
+        doc,
+    }))
+}
+
+fn apply_seiri_sync_op(db: &LibraryDb, op: PreparedSeiriSync) -> Result<(), seiri_db::DbError> {
+    let records = op
+        .doc
+        .as_ref()
+        .map(|doc| seiri_doc_to_records(op.media_id, doc))
+        .unwrap_or_default();
+    db.replace_media_captions(op.media_id, &records)?;
+    db.set_seiri_mtime(op.media_id, op.seiri_mtime.as_deref())?;
+    Ok(())
+}
+
+fn seiri_sidecar_mtime(media: &Path) -> Option<String> {
+    let p = seiri_sidecar_path_for(media);
+    let meta = std::fs::metadata(p).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    meta.modified().ok().map(format_system_time)
+}
+
+fn seiri_doc_to_records(media_id: i64, doc: &SeiriMetadataSidecar) -> Vec<MediaCaptionRecord> {
+    let mut out = Vec::with_capacity(doc.captions.len() + doc.transcripts.len());
+    for (model_id, cap) in &doc.captions {
+        out.push(MediaCaptionRecord {
+            media_id,
+            model_id: model_id.clone(),
+            kind: CaptionKind::Caption,
+            text: cap.text.clone(),
+            lang: None,
+            updated_at: cap.updated_at.clone(),
+        });
+    }
+    for (model_id, tr) in &doc.transcripts {
+        out.push(MediaCaptionRecord {
+            media_id,
+            model_id: model_id.clone(),
+            kind: CaptionKind::Transcript,
+            text: tr.text.clone(),
+            lang: tr.lang.clone(),
+            updated_at: tr.updated_at.clone(),
+        });
+    }
+    out
+}
+
 fn prepare_ingest<'a>(
     root: &Path,
     file: &'a WalkedFile,
@@ -415,6 +523,12 @@ fn prepare_ingest<'a>(
     } else {
         None
     };
+    let seiri_mtime = seiri_sidecar_mtime(&file.absolute);
+    let seiri_doc = if seiri_mtime.is_some() {
+        read_seiri_sidecar(&seiri_sidecar_path_for(&file.absolute)).ok()
+    } else {
+        None
+    };
     Ok(PreparedIngestOp {
         file,
         rel,
@@ -423,6 +537,8 @@ fn prepare_ingest<'a>(
         sidecar_rel,
         sidecar_mtime,
         sidecar_payload,
+        seiri_mtime,
+        seiri_doc,
     })
 }
 
@@ -451,6 +567,14 @@ fn apply_ingest_op(
         } else if prev_had_sidecar {
             db.replace_tags(old.id, TagSource::Sidecar, None, &[])?;
         }
+        apply_seiri_sync_op(
+            db,
+            PreparedSeiriSync {
+                media_id: old.id,
+                seiri_mtime: op.seiri_mtime,
+                doc: op.seiri_doc,
+            },
+        )?;
         return Ok(Ingest::Updated);
     }
     let prev_had_sidecar = op
@@ -467,6 +591,16 @@ fn apply_ingest_op(
         write_sidecar_payload(db, id, payload)?;
     } else if prev_had_sidecar {
         db.replace_tags(id, TagSource::Sidecar, None, &[])?;
+    }
+    if op.seiri_doc.is_some() || op.existing.is_some_and(|old| old.seiri_mtime.is_some()) {
+        apply_seiri_sync_op(
+            db,
+            PreparedSeiriSync {
+                media_id: id,
+                seiri_mtime: op.seiri_mtime,
+                doc: op.seiri_doc,
+            },
+        )?;
     }
     Ok(if op.existing.is_some() {
         Ingest::Updated
@@ -553,7 +687,7 @@ pub fn sync_paths(
                 Ok(walked) => ingest.extend(walked.files),
                 Err(err) => gone.push(path_rel(&root, &path).unwrap_or_else(|| err.to_string())),
             }
-        } else if is_sidecar_txt(&path) {
+        } else if is_sidecar_txt(&path) || is_seiri_json(&path) {
             if !sidecars.iter().any(|seen| seen == &path) {
                 sidecars.push(path);
             }
@@ -582,7 +716,11 @@ pub fn sync_paths(
         changes.extend(mark_gone(db, &root, folder_id, &rel)?);
     }
     for sidecar_path in sidecars {
-        sync_sidecar_path(db, &root, folder_id, &sidecar_path, &mut changes)?;
+        if is_seiri_json(&sidecar_path) {
+            sync_seiri_json_path(db, &root, folder_id, &sidecar_path, &mut changes)?;
+        } else {
+            sync_sidecar_path(db, &root, folder_id, &sidecar_path, &mut changes)?;
+        }
     }
     Ok(changes)
 }
@@ -598,6 +736,11 @@ fn sync_one(
         && row.folder_id == Some(folder_id)
     {
         let has_sidecar_tags = db.media_has_sidecar_tags(row.id)?;
+        let prev_seiri_mtime = db
+            .media_stamps_for_sidecar(folder_id, &row.rel_path, &[])?
+            .into_iter()
+            .find(|s| s.id == row.id)
+            .and_then(|s| s.seiri_mtime);
         let stamp = MediaStamp {
             id: row.id,
             rel_path: row.rel_path.clone(),
@@ -611,6 +754,7 @@ fn sync_one(
             sidecar_rel: row.sidecar_rel.clone(),
             sidecar_mtime: row.sidecar_mtime.clone(),
             has_sidecar_tags,
+            seiri_mtime: prev_seiri_mtime.clone(),
         };
         if is_unchanged(&stamp, file) {
             let sidecar_changed = sync_media_sidecar(
@@ -622,6 +766,14 @@ fn sync_one(
                 row.sidecar_mtime.as_deref(),
                 has_sidecar_tags,
             )?;
+            let seiri_changed = if let Some(op) =
+                prepare_seiri_sync(&file.absolute, row.id, prev_seiri_mtime.as_deref())?
+            {
+                apply_seiri_sync_op(db, op)?;
+                true
+            } else {
+                false
+            };
             if row.is_missing {
                 db.set_missing(row.id, false)?;
                 return Ok(Some(LibraryChange::Upserted {
@@ -629,7 +781,7 @@ fn sync_one(
                     rel_path: row.rel_path.clone(),
                 }));
             }
-            if sidecar_changed {
+            if sidecar_changed || seiri_changed {
                 return Ok(Some(LibraryChange::Modified {
                     id: row.id,
                     rel_path: row.rel_path.clone(),
@@ -666,6 +818,9 @@ fn sync_one(
             sidecar_present,
             old.sidecar_rel.is_some() || old.has_sidecar_tags,
         )?;
+        if let Some(op) = prepare_seiri_sync(&file.absolute, old.id, old.seiri_mtime.as_deref())? {
+            apply_seiri_sync_op(db, op)?;
+        }
         return Ok(Some(LibraryChange::Renamed {
             id: old.id,
             from,
@@ -688,6 +843,9 @@ fn sync_one(
     let id = db.upsert_media(&item)?;
     db.set_color_bucket(id, probe.color_bucket.as_deref())?;
     apply_sidecar_after_upsert(db, &file.absolute, id, sidecar_present, prev_had_sidecar)?;
+    if let Some(op) = prepare_seiri_sync(&file.absolute, id, None)? {
+        apply_seiri_sync_op(db, op)?;
+    }
     let change = if same_folder {
         LibraryChange::Modified {
             id,
@@ -908,6 +1066,61 @@ fn is_sidecar_txt(path: &Path) -> bool {
         .is_some_and(|name| extension_of(&name.to_string_lossy()) == "txt")
 }
 
+fn is_seiri_json(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        name.to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".seiri.json")
+    })
+}
+
+fn sync_seiri_json_path(
+    db: &LibraryDb,
+    root: &Path,
+    folder_id: i64,
+    seiri_path: &Path,
+    changes: &mut Vec<LibraryChange>,
+) -> Result<(), MediaError> {
+    let Some(seiri_rel) = path_rel(root, seiri_path) else {
+        return Ok(());
+    };
+    let stem_rel = seiri_rel.strip_suffix(".seiri.json").unwrap_or(&seiri_rel);
+    let root_name = root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "root".to_string());
+    let tag = &blake3::hash(root.to_string_lossy().as_bytes())
+        .to_hex()
+        .to_string()[..8];
+    let prefixes = [
+        stem_rel.to_string(),
+        format!("{root_name}/{stem_rel}"),
+        format!("{root_name}-{tag}/{stem_rel}"),
+    ];
+    for stamp in db.media_stamps_for_sidecar(folder_id, &seiri_rel, &prefixes)? {
+        if stamp.is_missing {
+            continue;
+        }
+        let media_abs = resolve_media_path(root, &stamp.rel_path);
+        if !media_abs.is_file() || !paths_match(&seiri_sidecar_path_for(&media_abs), seiri_path) {
+            continue;
+        }
+        if let Some(op) = prepare_seiri_sync(&media_abs, stamp.id, stamp.seiri_mtime.as_deref())? {
+            apply_seiri_sync_op(db, op)?;
+            if !changes
+                .iter()
+                .any(|change| change_media_id(change) == stamp.id)
+            {
+                changes.push(LibraryChange::Modified {
+                    id: stamp.id,
+                    rel_path: stamp.rel_path,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn sync_sidecar_path(
     db: &LibraryDb,
     root: &Path,
@@ -1068,6 +1281,7 @@ mod tests {
             sidecar_rel: None,
             sidecar_mtime: None,
             has_sidecar_tags: false,
+            seiri_mtime: None,
         };
         assert!(is_unchanged(&stamp, &file));
         stamp.width = None;
@@ -1392,6 +1606,57 @@ mod tests {
                 .iter()
                 .any(|e| e.phase == ScanPhase::Finalizing && e.total == 2)
         );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn db_rebuild_restores_captions_and_transcripts_from_seiri_json() {
+        use crate::sidecar::{upsert_seiri_caption, upsert_seiri_transcript};
+
+        let root = temp_dir("seiri-json-rebuild");
+        let img = root.join("hero.png");
+        write_png(&img, [12, 34, 56], 8, 8);
+        upsert_seiri_caption(
+            &img,
+            "toriigate-0.5",
+            "sunset cityscape",
+            "2026-12-28T00:00:00Z",
+        )
+        .unwrap();
+        upsert_seiri_transcript(
+            &img,
+            "whisper-large-v3-turbo-q5_0",
+            "ambient wind",
+            Some("en"),
+            "2026-12-28T00:01:00Z",
+        )
+        .unwrap();
+
+        // First scan populates DB from `.seiri.json`.
+        let db1 = LibraryDb::open_in_memory().unwrap();
+        let rep1 = scan_roots(&db1, &[ScanRoot::new(&root)]).unwrap();
+        assert_eq!(rep1.added, 1);
+        let row1 = db1.media_by_path("hero.png").unwrap().unwrap();
+        assert_eq!(db1.list_media_captions(row1.id).unwrap().len(), 2);
+
+        // Fresh empty DB (simulating deleting & rebuilding library.db) restores identically.
+        let db2 = LibraryDb::open_in_memory().unwrap();
+        let rep2 = scan_roots(&db2, &[ScanRoot::new(&root)]).unwrap();
+        assert_eq!(rep2.added, 1);
+        let row2 = db2.media_by_path("hero.png").unwrap().unwrap();
+        let captions = db2.list_media_captions(row2.id).unwrap();
+        assert_eq!(captions.len(), 2);
+        assert!(
+            captions
+                .iter()
+                .any(|c| c.model_id == "toriigate-0.5" && c.text == "sunset cityscape")
+        );
+        assert!(captions.iter().any(|c| {
+            c.model_id == "whisper-large-v3-turbo-q5_0"
+                && c.text == "ambient wind"
+                && c.lang.as_deref() == Some("en")
+        }));
 
         let _ = std::fs::remove_dir_all(root);
     }

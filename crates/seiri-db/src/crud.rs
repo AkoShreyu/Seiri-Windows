@@ -52,6 +52,44 @@ pub struct MediaStamp {
     pub sidecar_rel: Option<String>,
     pub sidecar_mtime: Option<String>,
     pub has_sidecar_tags: bool,
+    pub seiri_mtime: Option<String>,
+}
+
+/// Kind of generated or manual text metadata stored in `media_captions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CaptionKind {
+    Caption,
+    Transcript,
+}
+
+impl CaptionKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Caption => "caption",
+            Self::Transcript => "transcript",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "caption" => Some(Self::Caption),
+            "transcript" => Some(Self::Transcript),
+            _ => None,
+        }
+    }
+}
+
+/// One caption or transcript row stored in `media_captions` (cached from `<stem>.seiri.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaCaptionRecord {
+    pub media_id: i64,
+    pub model_id: String,
+    pub kind: CaptionKind,
+    pub text: String,
+    pub lang: Option<String>,
+    pub updated_at: String,
 }
 
 /// A tag currently linked to a media row.
@@ -205,6 +243,85 @@ impl LibraryDb {
         Ok(())
     }
 
+    pub fn set_seiri_mtime(&self, id: i64, seiri_mtime: Option<&str>) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE media SET seiri_mtime = ?1 WHERE id = ?2",
+            params![seiri_mtime, id],
+        )?;
+        Ok(())
+    }
+
+    /// List all captions and transcripts cached for `media_id` ordered deterministically.
+    pub fn list_media_captions(&self, media_id: i64) -> Result<Vec<MediaCaptionRecord>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT media_id, model_id, kind, text, lang, updated_at
+             FROM media_captions
+             WHERE media_id = ?1
+             ORDER BY CASE kind WHEN 'caption' THEN 0 ELSE 1 END, updated_at DESC, model_id ASC",
+        )?;
+        let rows = stmt.query_map([media_id], |row| {
+            let kind_str: String = row.get(2)?;
+            Ok(MediaCaptionRecord {
+                media_id: row.get(0)?,
+                model_id: row.get(1)?,
+                kind: CaptionKind::parse(&kind_str).unwrap_or(CaptionKind::Caption),
+                text: row.get(3)?,
+                lang: row.get(4)?,
+                updated_at: row.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    /// Insert or update a single caption/transcript entry for `(media_id, model_id, kind)`.
+    pub fn upsert_media_caption(&self, rec: &MediaCaptionRecord) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO media_captions (media_id, model_id, kind, text, lang, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(media_id, model_id, kind) DO UPDATE SET
+                text = excluded.text,
+                lang = excluded.lang,
+                updated_at = excluded.updated_at",
+            params![
+                rec.media_id,
+                rec.model_id,
+                rec.kind.as_str(),
+                rec.text,
+                rec.lang,
+                rec.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Delete one caption/transcript entry for `(media_id, model_id, kind)`.
+    pub fn delete_media_caption(
+        &self,
+        media_id: i64,
+        model_id: &str,
+        kind: CaptionKind,
+    ) -> Result<bool, DbError> {
+        let deleted = self.conn.execute(
+            "DELETE FROM media_captions WHERE media_id = ?1 AND model_id = ?2 AND kind = ?3",
+            params![media_id, model_id, kind.as_str()],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    /// Replace all cached captions and transcripts for `media_id` from `.seiri.json`.
+    pub fn replace_media_captions(
+        &self,
+        media_id: i64,
+        records: &[MediaCaptionRecord],
+    ) -> Result<(), DbError> {
+        if self.conn.is_autocommit() {
+            return self.in_transaction(|db| replace_captions_conn(&db.conn, media_id, records));
+        }
+        let sp = SavepointTx::begin(&self.conn)?;
+        replace_captions_conn(&self.conn, media_id, records)?;
+        sp.commit()
+    }
+
     pub fn media_has_sidecar_tags(&self, media_id: i64) -> Result<bool, DbError> {
         let has: i64 = self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM media_tags WHERE media_id = ?1 AND source = 'sidecar')",
@@ -237,7 +354,8 @@ impl LibraryDb {
                     EXISTS (
                         SELECT 1 FROM media_tags mt
                         WHERE mt.media_id = m.id AND mt.source = 'sidecar'
-                    ) AS has_sidecar_tags
+                    ) AS has_sidecar_tags,
+                    m.seiri_mtime
              FROM media m WHERE m.folder_id = ?1 ORDER BY m.rel_path",
         )?;
         let rows = stmt.query_map([folder_id], read_stamp)?;
@@ -259,7 +377,8 @@ impl LibraryDb {
                     EXISTS (
                         SELECT 1 FROM media_tags mt
                         WHERE mt.media_id = m.id AND mt.source = 'sidecar'
-                    ) AS has_sidecar_tags
+                    ) AS has_sidecar_tags,
+                    m.seiri_mtime
              FROM media m WHERE m.folder_id = ?1 AND m.content_hash = ?2 ORDER BY m.id",
         )?;
         let rows = stmt.query_map(params![folder_id, hash], read_stamp)?;
@@ -285,7 +404,8 @@ impl LibraryDb {
                     EXISTS (
                         SELECT 1 FROM media_tags mt
                         WHERE mt.media_id = m.id AND mt.source = 'sidecar'
-                    ) AS has_sidecar_tags
+                    ) AS has_sidecar_tags,
+                    m.seiri_mtime
              FROM media m
              WHERE m.folder_id = ?1 AND m.rel_path >= ?2 AND m.rel_path < ?3
              ORDER BY m.id",
@@ -309,7 +429,8 @@ impl LibraryDb {
                     EXISTS (
                         SELECT 1 FROM media_tags mt
                         WHERE mt.media_id = m.id AND mt.source = 'sidecar'
-                    ) AS has_sidecar_tags
+                    ) AS has_sidecar_tags,
+                    m.seiri_mtime
              FROM media m
              WHERE m.folder_id = ?1 AND m.sidecar_rel = ?2
              ORDER BY m.id",
@@ -1185,6 +1306,33 @@ fn refresh_tag_count(conn: &rusqlite::Connection, media_id: i64) -> Result<(), D
     set_media_tag_count(conn, media_id, count)
 }
 
+fn replace_captions_conn(
+    conn: &rusqlite::Connection,
+    media_id: i64,
+    records: &[MediaCaptionRecord],
+) -> Result<(), DbError> {
+    conn.execute("DELETE FROM media_captions WHERE media_id = ?1", [media_id])?;
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO media_captions (media_id, model_id, kind, text, lang, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(media_id, model_id, kind) DO UPDATE SET
+            text = excluded.text,
+            lang = excluded.lang,
+            updated_at = excluded.updated_at",
+    )?;
+    for rec in records {
+        stmt.execute(params![
+            media_id,
+            rec.model_id,
+            rec.kind.as_str(),
+            rec.text,
+            rec.lang,
+            rec.updated_at,
+        ])?;
+    }
+    Ok(())
+}
+
 fn read_stamp(row: &rusqlite::Row<'_>) -> Result<MediaStamp, rusqlite::Error> {
     Ok(MediaStamp {
         id: row.get(0)?,
@@ -1199,6 +1347,7 @@ fn read_stamp(row: &rusqlite::Row<'_>) -> Result<MediaStamp, rusqlite::Error> {
         sidecar_rel: row.get(9)?,
         sidecar_mtime: row.get(10)?,
         has_sidecar_tags: row.get::<_, i64>(11)? != 0,
+        seiri_mtime: row.get(12)?,
     })
 }
 

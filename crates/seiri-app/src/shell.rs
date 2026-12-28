@@ -17,7 +17,8 @@ use seiri_core::{
     GalleryLayoutMode, MediaItem, MediaKind, QuickAction, Settings, TagCategory, TagSource,
 };
 use seiri_db::{
-    FolderDirectoryTree, FolderRecord, LibraryCounts, TagExplorerRow, TagLink, TagSuggestion,
+    CaptionKind, FolderDirectoryTree, FolderRecord, LibraryCounts, MediaCaptionRecord,
+    TagExplorerRow, TagLink, TagSuggestion,
 };
 use seiri_media::{
     ConfirmedPermanent, DeleteMode, ScanPhase, ScanProgress, SidecarTag, decode_preview_frames,
@@ -45,11 +46,12 @@ use seiri_app::gallery_layout::{
 use seiri_app::library::{
     InspectorData, LibrarySnapshot, WatcherPool, abs_path_for, add_manual_tags,
     batch_remove_all_tags, batch_remove_manual_tags, check_media_embedding, copy_media_paths,
-    copy_paths_as_text, delete_media_items, ensure_clip_embedding_for_item, export_media_sidecar,
-    load_common_tags, load_folder_trees, load_item_inspector, normalize_root_key, open_media_file,
-    query_snapshot, read_media_sidecar, reconcile_roots_with_folders, remove_folder_from_db,
-    remove_item_tag, rescan_roots_with_progress, reveal_media_file, set_items_rating,
-    set_media_favorite, suggest_query_tags,
+    copy_paths_as_text, delete_item_caption_or_transcript, delete_media_items,
+    ensure_clip_embedding_for_item, export_media_sidecar, load_common_tags, load_folder_trees,
+    load_item_inspector, normalize_root_key, open_media_file, query_snapshot, read_media_sidecar,
+    reconcile_roots_with_folders, remove_folder_from_db, remove_item_tag,
+    rescan_roots_with_progress, reveal_media_file, save_item_caption_or_transcript,
+    set_items_rating, set_media_favorite, suggest_query_tags,
 };
 use seiri_app::query_ux::{
     QueryValidation, SearchChipPolarity, SearchTagChip, extract_tag_draft, remove_search_chip,
@@ -260,6 +262,10 @@ pub struct SeiriShell {
     pub(crate) preview_tag_input: Entity<InputState>,
     pub(crate) preview_tag_category: TagCategory,
     pub(crate) preview_tag_suggestions: Vec<TagSuggestion>,
+    pub(crate) preview_caption_editing: Option<(i64, String, CaptionKind)>,
+    pub(crate) preview_caption_lang: Option<String>,
+    pub(crate) preview_caption_input: Entity<InputState>,
+    pub(crate) preview_caption_picker_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub(crate) lightbox: Option<LightboxState>,
     pub(crate) update_state: AppUpdateState,
     pub(crate) tagger_ui: TaggerUiState,
@@ -311,6 +317,11 @@ impl SeiriShell {
         let tag_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tags…"));
         let preview_tag_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("+ Add tag (Enter)…"));
+        let preview_caption_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .auto_grow(3, 8)
+                .placeholder("Write caption or note…")
+        });
 
         let sub_search = cx.subscribe_in(
             &search_input,
@@ -374,12 +385,33 @@ impl SeiriShell {
                 _ => {}
             },
         );
+        let sub_pv_caption = cx.subscribe_in(
+            &preview_caption_input,
+            window,
+            |this, _, event, window, cx| {
+                if matches!(
+                    event,
+                    InputEvent::PressEnter {
+                        secondary: true,
+                        ..
+                    }
+                ) {
+                    this.commit_preview_caption_edit(window, cx);
+                }
+            },
+        );
 
         let _ = seiri_db::LibraryDb::open(&db_path);
         let cache_dir = seiri_app::data_directory().join("thumbs");
         let mem_mb = settings.cache.memory_limit_mb;
         let disk_mb = settings.cache.disk_limit_mb;
-        let mut subscriptions = vec![sub_search, sub_accent, sub_tag_search, sub_pv_tag];
+        let mut subscriptions = vec![
+            sub_search,
+            sub_accent,
+            sub_tag_search,
+            sub_pv_tag,
+            sub_pv_caption,
+        ];
         let mut thumb_error = None;
         let thumb_cache = match GpuThumbCache::new(db_path.clone(), cache_dir, mem_mb, disk_mb) {
             Ok(cache) => {
@@ -513,6 +545,12 @@ impl SeiriShell {
             preview_tag_input,
             preview_tag_category: TagCategory::General,
             preview_tag_suggestions: Vec::new(),
+            preview_caption_editing: None,
+            preview_caption_lang: None,
+            preview_caption_input,
+            preview_caption_picker_bounds: std::rc::Rc::new(
+                std::cell::Cell::new(Bounds::default()),
+            ),
             lightbox: None,
             update_state: AppUpdateState::default(),
             tagger_ui: TaggerUiState::new(window, cx),
@@ -1304,6 +1342,14 @@ impl SeiriShell {
         let db_path = self.db_path.clone();
         let data_dir = seiri_app::data_directory();
         let media_id = item.id;
+        if self
+            .preview_caption_editing
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id != media_id)
+        {
+            self.preview_caption_editing = None;
+            self.preview_caption_lang = None;
+        }
         let file_name = item.file_name.clone();
         let abs = abs_path_for(item, &self.snapshot.folder_roots);
         let clip_id = "clip-vit-b32-openai".to_string();
@@ -1579,6 +1625,8 @@ impl SeiriShell {
             self.preview_inspector = None;
             self.preview_common_tags = None;
             self.preview_add_tag_open = false;
+            self.preview_caption_editing = None;
+            self.preview_caption_lang = None;
             self.drop_preview_image(cx);
             video_host::hide_immediate();
             return;
@@ -1586,6 +1634,8 @@ impl SeiriShell {
         if sel_count > 1 {
             self.preview_sidecar = None;
             self.preview_inspector = None;
+            self.preview_caption_editing = None;
+            self.preview_caption_lang = None;
             self.drop_preview_image(cx);
             video_host::hide_immediate();
             let mut ids: Vec<i64> = self.current_tab().selected_ids.iter().copied().collect();
@@ -1627,6 +1677,14 @@ impl SeiriShell {
             return;
         };
         let media_id = item.id;
+        if self
+            .preview_caption_editing
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id != media_id)
+        {
+            self.preview_caption_editing = None;
+            self.preview_caption_lang = None;
+        }
         let is_video = item.kind == MediaKind::Video;
         if is_video {
             self.drop_preview_image(cx);
@@ -1690,6 +1748,152 @@ impl SeiriShell {
                     }
                 }
             }
+        })
+        .detach();
+    }
+
+    pub(crate) fn begin_preview_caption_edit(
+        &mut self,
+        record: MediaCaptionRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview_caption_editing = Some((record.media_id, record.model_id, record.kind));
+        self.preview_caption_lang = record.lang;
+        self.preview_caption_input.update(cx, |s, cx| {
+            s.set_value(record.text, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_preview_caption_edit(&mut self, cx: &mut Context<Self>) {
+        self.preview_caption_editing = None;
+        self.preview_caption_lang = None;
+        cx.notify();
+    }
+
+    pub(crate) fn commit_preview_caption_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((media_id, model_id, kind)) = self.preview_caption_editing.take() else {
+            return;
+        };
+        let lang = self.preview_caption_lang.take();
+        let text = self.preview_caption_input.read(cx).value().to_string();
+        self.preview_caption_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+
+        let Some(item) = self
+            .visible_items
+            .iter()
+            .find(|it| it.id == media_id)
+            .cloned()
+        else {
+            cx.notify();
+            return;
+        };
+        let Some(media_abs) = abs_path_for(&item, &self.snapshot.folder_roots) else {
+            cx.notify();
+            return;
+        };
+
+        let db_path = self.db_path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    save_item_caption_or_transcript(
+                        &db_path,
+                        &media_abs,
+                        &MediaCaptionRecord {
+                            media_id,
+                            model_id,
+                            kind,
+                            text,
+                            lang,
+                            updated_at: String::new(),
+                        },
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(caps) => {
+                        if let Some((cur_id, insp)) = shell.preview_inspector.as_mut()
+                            && *cur_id == media_id
+                        {
+                            insp.captions = caps;
+                        }
+                        shell.status_notice = Some(match kind {
+                            CaptionKind::Caption => "Saved caption to .seiri.json".to_string(),
+                            CaptionKind::Transcript => {
+                                "Saved transcript to .seiri.json".to_string()
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        shell.status_notice = Some(format!("Failed saving sidecar: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn delete_preview_caption_entry(
+        &mut self,
+        media_id: i64,
+        model_id: String,
+        kind: CaptionKind,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .preview_caption_editing
+            .as_ref()
+            .is_some_and(|(id, mid, k)| *id == media_id && *mid == model_id && *k == kind)
+        {
+            self.preview_caption_editing = None;
+            self.preview_caption_lang = None;
+        }
+        let Some(item) = self
+            .visible_items
+            .iter()
+            .find(|it| it.id == media_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(media_abs) = abs_path_for(&item, &self.snapshot.folder_roots) else {
+            return;
+        };
+        let db_path = self.db_path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    delete_item_caption_or_transcript(
+                        &db_path, &media_abs, media_id, &model_id, kind,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(caps) => {
+                        if let Some((cur_id, insp)) = shell.preview_inspector.as_mut()
+                            && *cur_id == media_id
+                        {
+                            insp.captions = caps;
+                        }
+                        shell.status_notice = Some("Removed entry from .seiri.json".to_string());
+                    }
+                    Err(err) => {
+                        shell.status_notice = Some(format!("Delete failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -4881,6 +5085,33 @@ impl SeiriShell {
                 None => "Installing ffmpeg…".to_string(),
             };
             activities.push((label, frac));
+        }
+        if self.tagger_ui.llama_installing {
+            let frac = self.tagger_ui.llama_progress.as_ref().and_then(|prog| {
+                prog.total_bytes
+                    .filter(|&t| t > 0)
+                    .map(|t| (prog.bytes_received as f32 / t as f32).clamp(0.02, 0.99))
+            });
+            let label = match frac {
+                Some(f) => format!("Installing llama.cpp · {:.0}%", f * 100.0),
+                None => "Installing llama.cpp…".to_string(),
+            };
+            activities.push((label, frac));
+        }
+        if self.tagger_ui.whisper_installing {
+            let frac = self.tagger_ui.whisper_progress.as_ref().and_then(|prog| {
+                prog.total_bytes
+                    .filter(|&t| t > 0)
+                    .map(|t| (prog.bytes_received as f32 / t as f32).clamp(0.02, 0.99))
+            });
+            let label = match frac {
+                Some(f) => format!("Installing whisper.cpp · {:.0}%", f * 100.0),
+                None => "Installing whisper.cpp…".to_string(),
+            };
+            activities.push((label, frac));
+        }
+        if let Some(ref label) = self.tagger_ui.active_vlm_whisper_label {
+            activities.push((label.clone(), None));
         }
         if self.organize_ui.phash_scanning {
             if let Some(ref prog) = self.organize_ui.phash_progress {

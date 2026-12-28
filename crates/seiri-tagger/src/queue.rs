@@ -11,7 +11,9 @@ use seiri_core::{Settings, TagSource};
 use seiri_db::{LibraryDb, ScoredTag};
 use seiri_media::{SidecarTag, sidecar_path_for, write_sidecar};
 
-use crate::catalog::{ModelCatalogEntry, is_model_installed, merged_catalog};
+use crate::catalog::{
+    MediaTargets, ModelCatalogEntry, TagMediaKind, is_model_installed, merged_catalog,
+};
 use crate::labels::{TagThresholdConfig, scores_to_tag_result};
 use crate::protocol::{HelloModelSpec, ReadyModelInfo, WorkerRequest};
 use crate::supervisor::{
@@ -32,6 +34,7 @@ pub struct TagWorkItem {
     pub path: PathBuf,
     pub display_name: String,
     pub priority: TagPriority,
+    pub media_kind: TagMediaKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,20 +198,48 @@ impl BatchTagConfig {
     }
 }
 
-/// Resolve enabled tagger models from settings against the merged catalog.
+/// Resolve enabled tagger models from settings against the merged catalog,
+/// computing strict effective [`MediaTargets`] from image and video toggles.
 #[must_use]
-pub fn resolve_enabled_taggers(settings: &Settings) -> Vec<ModelCatalogEntry> {
+pub fn resolve_routed_taggers(settings: &Settings) -> Vec<(ModelCatalogEntry, MediaTargets)> {
     let catalog = merged_catalog(&settings.tagger.custom_models);
     catalog
         .into_iter()
-        .filter(|m| {
-            m.is_tagger()
+        .filter(|m| m.is_tagger())
+        .filter_map(|m| {
+            let in_image = m.targets.image
                 && settings
                     .tagger
                     .enabled_model_ids
                     .iter()
-                    .any(|id| id.eq_ignore_ascii_case(&m.id))
+                    .any(|id| id.eq_ignore_ascii_case(&m.id));
+            let in_video = m.targets.video
+                && settings
+                    .tagger
+                    .enabled_video_model_ids
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(&m.id));
+            if !in_image && !in_video {
+                return None;
+            }
+            Some((
+                m,
+                MediaTargets {
+                    image: in_image,
+                    video: in_video,
+                    audio: false,
+                },
+            ))
         })
+        .collect()
+}
+
+/// Resolve enabled tagger models from settings against the merged catalog.
+#[must_use]
+pub fn resolve_enabled_taggers(settings: &Settings) -> Vec<ModelCatalogEntry> {
+    resolve_routed_taggers(settings)
+        .into_iter()
+        .map(|(m, _)| m)
         .collect()
 }
 
@@ -222,10 +253,11 @@ pub struct TaggerSelectionOutcome {
 
 /// Resolve enabled tagger models that are actually installed in `models_dir`.
 ///
-/// Undownloaded IDs in `settings.tagger.enabled_model_ids` are recorded in
-/// `skipped_missing_ids` rather than blocking installed models. If no enabled
-/// tagger is installed, falls back to the first installed tagger on disk so
-/// one-click Retag works out of the box when any tagger model is present.
+/// Undownloaded IDs in `settings.tagger.enabled_model_ids` or
+/// `settings.tagger.enabled_video_model_ids` are recorded in `skipped_missing_ids`
+/// rather than blocking installed models. If no enabled tagger is installed, falls
+/// back to the first installed tagger on disk so one-click Retag works out of the
+/// box when any tagger model is present.
 #[must_use]
 pub fn resolve_installed_taggers(settings: &Settings, models_dir: &Path) -> TaggerSelectionOutcome {
     let catalog = merged_catalog(&settings.tagger.custom_models);
@@ -236,11 +268,18 @@ pub fn resolve_installed_taggers(settings: &Settings, models_dir: &Path) -> Tagg
         if !entry.is_tagger() {
             continue;
         }
-        let is_enabled = settings
-            .tagger
-            .enabled_model_ids
-            .iter()
-            .any(|id| id.eq_ignore_ascii_case(&entry.id));
+        let is_enabled = (entry.targets.image
+            && settings
+                .tagger
+                .enabled_model_ids
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(&entry.id)))
+            || (entry.targets.video
+                && settings
+                    .tagger
+                    .enabled_video_model_ids
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(&entry.id)));
         if !is_enabled {
             continue;
         }
@@ -271,20 +310,52 @@ pub fn resolve_installed_taggers(settings: &Settings, models_dir: &Path) -> Tagg
 /// Run an AI tagging batch across `items`, persisting `source = 'model'` tags cleanly
 /// without ever removing `source = 'manual'` tags, restarting crashed workers automatically.
 ///
+/// Enforces strict media-type routing: items without a matching enabled tagger are skipped cleanly.
+///
 /// # Errors
 ///
-/// Returns [`TaggerError`] if no tagger model is installed, worker fails startup, or restarts exceed cap.
+/// Returns [`TaggerError`] if no tagger model is enabled/installed, worker fails startup, or restarts exceed cap.
 pub fn run_tagging_batch(
     cfg: &BatchTagConfig,
     items: Vec<TagWorkItem>,
     handle: &TagQueueHandle,
     on_progress: &mut dyn FnMut(QueueProgress),
 ) -> Result<BatchRunSummary, TaggerError> {
-    let enabled = resolve_enabled_taggers(&cfg.settings);
-    if enabled.is_empty() {
+    let routed = resolve_routed_taggers(&cfg.settings);
+    if routed.is_empty() {
         return Err(TaggerError::InvalidModel(
             "enable at least one tagger model before starting AI tagging".to_string(),
         ));
+    }
+
+    let has_any_supported = items
+        .iter()
+        .any(|it| routed.iter().any(|(_, tgt)| tgt.supports(it.media_kind)));
+    if !has_any_supported {
+        let skipped = items.len();
+        on_progress(QueueProgress {
+            phase: QueuePhase::Done,
+            done: skipped,
+            total: skipped,
+            tagged: 0,
+            failed: 0,
+            skipped,
+            restarts: 0,
+            items_per_sec: 0.0,
+            current_file: String::new(),
+            ready_models: Vec::new(),
+            log_line: Some(format!(
+                "Skipped {skipped} item(s) — no enabled tagger supports those media types"
+            )),
+            updated_media_id: None,
+        });
+        return Ok(BatchRunSummary {
+            tagged: 0,
+            failed: 0,
+            skipped,
+            restarts: 0,
+            cancelled: false,
+        });
     }
 
     let thresholds = TagThresholdConfig {
@@ -298,14 +369,17 @@ pub fn run_tagging_batch(
 
     let models_dir = models_directory(&cfg.data_dir);
     let log_dir = cfg.data_dir.join("logs");
-    let hello_models: Vec<HelloModelSpec> = enabled
+    let active_targets: Vec<MediaTargets> = routed.iter().map(|(_, tgt)| *tgt).collect();
+    let hello_models: Vec<HelloModelSpec> = routed
         .iter()
-        .map(|m| HelloModelSpec {
+        .map(|(m, tgt)| HelloModelSpec {
             id: m.id.clone(),
             preprocess: m.preprocess,
             thresholds,
+            targets: *tgt,
         })
         .collect();
+    let enabled_len = hello_models.len();
     let hello = WorkerRequest::Hello {
         models_dir,
         log_dir: Some(log_dir),
@@ -329,7 +403,7 @@ pub fn run_tagging_batch(
         items_per_sec: 0.0,
         current_file: "Starting ONNX tagger worker…".to_string(),
         ready_models: Vec::new(),
-        log_line: Some(format!("Loading {} model(s)…", enabled.len())),
+        log_line: Some(format!("Loading {enabled_len} model(s)…")),
         updated_media_id: None,
     });
 
@@ -388,7 +462,7 @@ pub fn run_tagging_batch(
     let mut done = 0usize;
     let mut tagged = 0usize;
     let mut failed = 0usize;
-    let skipped = 0usize;
+    let mut skipped = 0usize;
     let mut restarts = 0usize;
     let mut current_ready = ready_models;
 
@@ -437,11 +511,41 @@ pub fn run_tagging_batch(
             break;
         };
         initial_total = done + 1 + queue_len(handle);
+        if !active_targets
+            .iter()
+            .any(|tgt| tgt.supports(item.media_kind))
+        {
+            skipped += 1;
+            done += 1;
+            on_progress(QueueProgress {
+                phase: QueuePhase::Tagging,
+                done,
+                total: initial_total,
+                tagged,
+                failed,
+                skipped,
+                restarts,
+                items_per_sec: rate(done, started_at),
+                current_file: item.display_name.clone(),
+                ready_models: current_ready.clone(),
+                log_line: Some(format!(
+                    "Skipped {} (no active tagger for {:?})",
+                    item.display_name, item.media_kind
+                )),
+                updated_media_id: None,
+            });
+            continue;
+        }
         let req_id = item.media_id.to_string();
 
         let mut retried = false;
         loop {
-            match supervisor.tag_item(&req_id, &item.path, &handle.inner.cancel) {
+            match supervisor.tag_item_with_kind(
+                &req_id,
+                &item.path,
+                item.media_kind,
+                &handle.inner.cancel,
+            ) {
                 Ok(output) => {
                     persist_tag_output(&db, &item, &output, cfg.settings.tagger.write_sidecar)?;
                     tagged += 1;
@@ -576,7 +680,9 @@ pub fn run_tagging_batch(
         items_per_sec: rate(done, started_at),
         current_file: String::new(),
         ready_models: current_ready,
-        log_line: Some(format!("Finished: {tagged} tagged, {failed} failed")),
+        log_line: Some(format!(
+            "Finished: {tagged} tagged, {skipped} skipped, {failed} failed"
+        )),
         updated_media_id: None,
     });
     Ok(BatchRunSummary {
@@ -618,6 +724,7 @@ pub fn run_clip_embedding_batch(
             id: entry.id.clone(),
             preprocess: entry.preprocess,
             thresholds: TagThresholdConfig::default(),
+            targets: entry.targets,
         }],
     };
 
@@ -892,5 +999,57 @@ mod tests {
             outcome.fallback_activated_ids,
             vec!["pixai-tagger-v1.0".to_string()]
         );
+    }
+
+    #[test]
+    fn strict_routing_enforces_image_vs_video_targets() {
+        let mut settings = Settings::default();
+        // PixAI v1.0 is image-only; JoyTag is enabled ONLY for video.
+        settings.tagger.enabled_model_ids = vec!["pixai-tagger-v1.0".to_string()];
+        settings.tagger.enabled_video_model_ids = vec!["joytag".to_string()];
+
+        let routed = resolve_routed_taggers(&settings);
+        let pixai_tgt = routed
+            .iter()
+            .find(|(m, _)| m.id == "pixai-tagger-v1.0")
+            .expect("pixai")
+            .1;
+        let joy_tgt = routed
+            .iter()
+            .find(|(m, _)| m.id == "joytag")
+            .expect("joytag")
+            .1;
+
+        assert!(pixai_tgt.supports(TagMediaKind::Image));
+        assert!(pixai_tgt.supports(TagMediaKind::Gif));
+        assert!(!pixai_tgt.supports(TagMediaKind::Video));
+
+        assert!(!joy_tgt.supports(TagMediaKind::Image));
+        assert!(!joy_tgt.supports(TagMediaKind::Gif));
+        assert!(joy_tgt.supports(TagMediaKind::Video));
+
+        // Image-only batch skips video gracefully without error or DB failure.
+        let mut img_only = Settings::default();
+        img_only.tagger.enabled_model_ids = vec!["pixai-tagger-v1.0".to_string()];
+        let tmp = unique_temp_dir("route-skip");
+        let cfg = BatchTagConfig::new(
+            tmp.join("lib.db"),
+            tmp.clone(),
+            tmp.join("missing-worker.exe"),
+            img_only,
+        );
+        let video_items = vec![TagWorkItem {
+            media_id: 1,
+            path: tmp.join("clip.mp4"),
+            display_name: "clip.mp4".to_string(),
+            priority: TagPriority::Normal,
+            media_kind: TagMediaKind::Video,
+        }];
+        let handle = TagQueueHandle::new();
+        let summary = run_tagging_batch(&cfg, video_items, &handle, &mut |_| {}).unwrap();
+        assert_eq!(summary.tagged, 0);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.skipped, 1);
+        let _ = std::fs::remove_dir_all(tmp);
     }
 }

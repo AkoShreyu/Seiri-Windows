@@ -37,6 +37,28 @@ impl RgbaThumb {
     }
 }
 
+/// Encode packed RGBA8 pixels as a PNG file at `path`.
+///
+/// # Errors
+///
+/// Returns [`MediaError`] if dimensions are invalid or writing fails.
+pub fn encode_rgba_png_to_path(
+    path: &Path,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(), MediaError> {
+    let img = RgbaImage::from_raw(width, height, rgba.to_vec())
+        .ok_or_else(|| MediaError::message("invalid RGBA dimensions for PNG encode"))?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    img.save_with_format(path, image::ImageFormat::Png)
+        .map_err(|err| MediaError::message(format!("PNG encode failed: {err}")))
+}
+
 /// Fit `width`/`height` inside a square of `edge` pixels, preserving aspect.
 #[must_use]
 pub fn fit_size(width: u32, height: u32, edge: u32) -> (u32, u32) {

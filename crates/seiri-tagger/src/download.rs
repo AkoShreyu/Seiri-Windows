@@ -315,7 +315,7 @@ pub fn sha256_file(path: &Path) -> Result<String, TaggerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::{ModelFile, PreprocessKind};
+    use crate::catalog::{MediaTargets, ModelFile, ModelRole, PreprocessKind};
     use std::net::TcpListener;
     use std::path::PathBuf;
     use std::thread;
@@ -349,6 +349,9 @@ mod tests {
             repo: "org/test".to_string(),
             license: "MIT".to_string(),
             description: String::new(),
+            role: ModelRole::ImageTagger,
+            targets: MediaTargets::image_only(),
+            approx_vram: String::new(),
             preprocess: PreprocessKind::WdV3,
             size_bytes: full_onnx.len() as u64,
             files: vec![
@@ -454,6 +457,9 @@ mod tests {
             repo: "org/bad".to_string(),
             license: "MIT".to_string(),
             description: String::new(),
+            role: ModelRole::ImageTagger,
+            targets: MediaTargets::image_only(),
+            approx_vram: String::new(),
             preprocess: PreprocessKind::WdV3,
             size_bytes: 10,
             files: vec![ModelFile {

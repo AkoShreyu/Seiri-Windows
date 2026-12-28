@@ -10,11 +10,12 @@ use crate::{DbError, backup_file};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MigrationKind {
     Created,
-    AlreadyV6,
+    AlreadyLatest,
+    MigratedFromV6,
     MigratedFromV5,
 }
 
-const SCHEMA_V6: &str = r#"
+const SCHEMA_V7: &str = r#"
 CREATE TABLE IF NOT EXISTS library_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -49,7 +50,8 @@ CREATE TABLE IF NOT EXISTS media (
     rating        TEXT,
     tag_error     TEXT,
     color_bucket  TEXT,
-    perceptual_hash INTEGER
+    perceptual_hash INTEGER,
+    seiri_mtime   TEXT
 );
 CREATE TABLE IF NOT EXISTS tags (
     id        INTEGER PRIMARY KEY,
@@ -99,6 +101,15 @@ CREATE TABLE IF NOT EXISTS smart_albums (
     query_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS media_captions (
+    media_id   INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    model_id   TEXT NOT NULL,
+    kind       TEXT NOT NULL CHECK (kind IN ('caption', 'transcript')),
+    text       TEXT NOT NULL,
+    lang       TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (media_id, model_id, kind)
+);
 CREATE INDEX IF NOT EXISTS ix_media_taken ON media(taken_at);
 CREATE INDEX IF NOT EXISTS ix_media_kind ON media(kind);
 CREATE INDEX IF NOT EXISTS ix_media_rel ON media(rel_path);
@@ -116,28 +127,38 @@ CREATE INDEX IF NOT EXISTS ix_alias_canonical ON tag_aliases(canonical_name);
 CREATE INDEX IF NOT EXISTS ix_impl_consequent ON tag_implications(consequent);
 CREATE INDEX IF NOT EXISTS ix_impl_antecedent ON tag_implications(antecedent);
 CREATE INDEX IF NOT EXISTS ix_tag_failures_at ON tag_failures(failed_at DESC);
+CREATE INDEX IF NOT EXISTS ix_media_captions_media ON media_captions(media_id);
 "#;
 
 pub(crate) fn prepare(conn: &Connection, path: Option<&Path>) -> Result<MigrationKind, DbError> {
     let version = schema_version(conn)?;
-    if version >= 6 {
+    if version >= 7 {
+        ensure_media_columns(conn)?;
+        conn.execute_batch(SCHEMA_V7)?;
+        return Ok(MigrationKind::AlreadyLatest);
+    }
+    if version == 6 {
         let had_failures_table = table_exists(conn, "tag_failures")?;
         ensure_media_columns(conn)?;
-        conn.execute_batch(SCHEMA_V6)?;
+        conn.execute_batch(SCHEMA_V7)?;
         if !had_failures_table {
             backfill_tag_failures(conn)?;
         }
-        return Ok(MigrationKind::AlreadyV6);
+        set_version(conn, 7)?;
+        return Ok(MigrationKind::MigratedFromV6);
     }
     if version == 0 && !table_exists(conn, "media")? {
-        conn.execute_batch(SCHEMA_V6)?;
-        set_version(conn, 6)?;
+        conn.execute_batch(SCHEMA_V7)?;
+        set_version(conn, 7)?;
         return Ok(MigrationKind::Created);
     }
     if let Some(path) = path {
         let _backup = backup_file(conn, path)?;
     }
     migrate_v5_to_v6(conn)?;
+    ensure_media_columns(conn)?;
+    conn.execute_batch(SCHEMA_V7)?;
+    set_version(conn, 7)?;
     Ok(MigrationKind::MigratedFromV5)
 }
 
@@ -273,6 +294,7 @@ fn ensure_media_columns(conn: &Connection) -> Result<(), DbError> {
         ("tag_error", "TEXT"),
         ("color_bucket", "TEXT"),
         ("perceptual_hash", "INTEGER"),
+        ("seiri_mtime", "TEXT"),
     ] {
         if !have.iter().any(|column| column.eq_ignore_ascii_case(name)) {
             conn.execute(&format!("ALTER TABLE media ADD COLUMN {name} {ddl}"), [])?;

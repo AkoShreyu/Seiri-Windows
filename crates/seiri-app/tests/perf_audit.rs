@@ -24,6 +24,7 @@ use seiri_core::{
 };
 use seiri_db::{LibraryDb, ScoredTag};
 use seiri_media::{RgbaThumb, ThumbDisk, ThumbKey};
+use seiri_tagger::catalog::TagMediaKind;
 use seiri_tagger::queue::{
     BatchTagConfig, QueuePhase, TagPriority, TagQueueHandle, TagWorkItem, run_tagging_batch,
 };
@@ -406,6 +407,7 @@ fn audit_100k_db_sort_group_layouts_and_caches() {
                     path: dir.join(&rel),
                     display_name: rel,
                     priority: TagPriority::Normal,
+                    media_kind: TagMediaKind::Image,
                 });
             }
             Ok(())

@@ -7,10 +7,15 @@ use gpui::{
     Role, StatefulInteractiveElement, Styled, canvas, div, px, rgb,
 };
 use seiri_core::{ExecutionProvider, QuickAction, UpdateChannel};
-use seiri_tagger::catalog::{PreprocessKind, ThresholdPreset, is_model_installed, merged_catalog};
+use seiri_tagger::catalog::{
+    ModelCatalogEntry, ModelRole, PreprocessKind, ThresholdPreset, is_model_installed,
+    merged_catalog,
+};
 use seiri_tagger::cuda_runtime::CudaInstallPhase;
 use seiri_tagger::ffmpeg_runtime::FfmpegInstallPhase;
+use seiri_tagger::llama_runtime::LlamaInstallPhase;
 use seiri_tagger::models_directory;
+use seiri_tagger::whisper_runtime::WhisperInstallPhase;
 use seiri_ui::input::Input;
 use seiri_ui::scrollbar::{Scrollbar, ScrollbarMode};
 use seiri_ui::tokens::{BORDER, icon, radius, space, typography};
@@ -839,6 +844,385 @@ fn render_quick_actions_section(
         .into_any_element()
 }
 
+#[derive(Clone, Copy)]
+enum ToggleTarget {
+    Image,
+    Video,
+    Captioner,
+    Transcriber,
+    None,
+}
+
+fn target_list_for_mut(
+    tagger: &mut seiri_core::TaggerSettings,
+    target: ToggleTarget,
+) -> Option<&mut Vec<String>> {
+    match target {
+        ToggleTarget::Image => Some(&mut tagger.enabled_model_ids),
+        ToggleTarget::Video => Some(&mut tagger.enabled_video_model_ids),
+        ToggleTarget::Captioner => Some(&mut tagger.enabled_captioner_ids),
+        ToggleTarget::Transcriber => Some(&mut tagger.enabled_transcriber_ids),
+        ToggleTarget::None => None,
+    }
+}
+
+fn is_enabled_in_target(
+    tagger: &seiri_core::TaggerSettings,
+    target: ToggleTarget,
+    id: &str,
+) -> bool {
+    let list: &[String] = match target {
+        ToggleTarget::Image => &tagger.enabled_model_ids,
+        ToggleTarget::Video => &tagger.enabled_video_model_ids,
+        ToggleTarget::Captioner => &tagger.enabled_captioner_ids,
+        ToggleTarget::Transcriber => &tagger.enabled_transcriber_ids,
+        ToggleTarget::None => &[],
+    };
+    list.iter().any(|x| x.eq_ignore_ascii_case(id))
+}
+
+fn small_badge(label: impl Into<gpui::SharedString>, accent: bool, p: &Palette) -> AnyElement {
+    div()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(radius::SMALL)
+        .bg(if accent { p.selection } else { p.hover })
+        .border(BORDER)
+        .border_color(if accent {
+            p.selection_border
+        } else {
+            p.divider
+        })
+        .text_xs()
+        .text_color(if accent { p.accent } else { p.text_secondary })
+        .child(label.into())
+        .into_any_element()
+}
+
+fn render_model_row(
+    entry: &ModelCatalogEntry,
+    id_ns: &str,
+    toggle_target: ToggleTarget,
+    shell: &SeiriShell,
+    models_dir: &std::path::Path,
+    p: &Palette,
+    cx: &mut Context<SeiriShell>,
+) -> AnyElement {
+    let ts = &shell.settings.tagger;
+    let st = &shell.tagger_ui;
+    let is_busy = st.running_job.is_some() || st.active_vlm_whisper_label.is_some();
+    let installed = is_model_installed(models_dir, entry);
+    let dl_state = st.downloads.get(&entry.id);
+    let enabled = is_enabled_in_target(ts, toggle_target, &entry.id);
+    let key_hash = seahash_str(&format!("{id_ns}:{}", entry.id));
+
+    let size_txt = if entry.size_bytes > 0 {
+        format_bytes(i64::try_from(entry.size_bytes).unwrap_or(i64::MAX))
+    } else {
+        "Custom".to_string()
+    };
+    let meta_line = if let Some(dl) = dl_state {
+        let bytes = format_bytes(i64::try_from(dl.received).unwrap_or(i64::MAX));
+        match dl.total {
+            Some(t) if t > 0 => {
+                let pct = ((dl.received as f64 / t as f64) * 100.0).clamp(0.0, 100.0);
+                format!("Downloading {}: {bytes} ({pct:.0}%)", dl.file_name)
+            }
+            _ => format!("Downloading {}: {bytes}", dl.file_name),
+        }
+    } else if installed {
+        format!(
+            "Installed • {size_txt} • {} • {}",
+            entry.license, entry.approx_vram
+        )
+    } else {
+        format!(
+            "Not downloaded • {size_txt} • {} • {}",
+            entry.license, entry.approx_vram
+        )
+    };
+
+    let dl_frac = dl_state.and_then(|dl| {
+        dl.total
+            .filter(|&t| t > 0)
+            .map(|t| (dl.received as f32 / t as f32).clamp(0.0, 1.0))
+    });
+
+    let entry_dl = entry.clone();
+    let entry_del = entry.clone();
+    let id_enable = entry.id.clone();
+
+    let mut badges: Vec<AnyElement> = Vec::new();
+    if entry.role == ModelRole::Transcriber {
+        badges.push(small_badge("Video Audio", true, p));
+    } else if entry.role == ModelRole::Captioner {
+        if entry.targets.image {
+            badges.push(small_badge("Image", true, p));
+        }
+        if entry.targets.video {
+            badges.push(small_badge("Video", true, p));
+        }
+    }
+    if entry.is_custom() {
+        badges.push(small_badge(entry.preprocess.as_str(), false, p));
+    }
+
+    let mut title_row = h_flex().gap(px(6.)).items_center().min_w_0().child(
+        div()
+            .text_sm()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(p.text)
+            .truncate()
+            .child(entry.display_name.clone()),
+    );
+    for b in badges {
+        title_row = title_row.child(b);
+    }
+
+    let mut row = v_flex()
+        .p(px(10.))
+        .gap(px(4.))
+        .rounded(radius::SMALL)
+        .bg(p.tile_bg)
+        .border(BORDER)
+        .border_color(if enabled && installed {
+            p.accent
+        } else {
+            p.border
+        })
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap(px(8.))
+                .child(title_row)
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .when(
+                            !matches!(toggle_target, ToggleTarget::None) && installed,
+                            |d| {
+                                let id_en = id_enable.clone();
+                                d.child(fluent_switch(
+                                    ("st-mdl-en", key_hash),
+                                    enabled,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Some(list) = target_list_for_mut(
+                                            &mut this.settings.tagger,
+                                            toggle_target,
+                                        ) {
+                                            if let Some(pos) = list
+                                                .iter()
+                                                .position(|x| x.eq_ignore_ascii_case(&id_en))
+                                            {
+                                                list.remove(pos);
+                                            } else {
+                                                list.push(id_en.clone());
+                                            }
+                                            this.persist_settings();
+                                            this.refresh_tagging_dashboard(cx);
+                                            cx.notify();
+                                        }
+                                    }),
+                                ))
+                            },
+                        )
+                        .when(dl_state.is_some(), |d| {
+                            let id_c = entry.id.clone();
+                            d.child(action_chip(
+                                ("st-mdl-cancel", key_hash),
+                                "Cancel",
+                                IconName::X,
+                                false,
+                                p,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(dl) = this.tagger_ui.downloads.get(&id_c) {
+                                        dl.cancel.store(true, Ordering::SeqCst);
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                        })
+                        .when(
+                            dl_state.is_none() && !installed && !entry.repo.is_empty(),
+                            |d| {
+                                d.child(primary_btn_owned(
+                                    ("st-mdl-dl", key_hash),
+                                    "Download",
+                                    IconName::Download,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.start_model_download(entry_dl.clone(), cx);
+                                    }),
+                                ))
+                            },
+                        )
+                        .when(installed, |d| {
+                            d.child(
+                                h_flex()
+                                    .id(("st-mdl-del", key_hash))
+                                    .role(Role::Button)
+                                    .h(px(28.))
+                                    .px(px(8.))
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .rounded(radius::SMALL)
+                                    .bg(p.hover)
+                                    .border(BORDER)
+                                    .border_color(p.border)
+                                    .text_xs()
+                                    .text_color(if is_busy { p.text_tertiary } else { p.danger })
+                                    .when(!is_busy, |b| {
+                                        b.cursor_pointer().hover(|s| s.bg(p.pressed)).on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.delete_installed_model(&entry_del, cx);
+                                            }),
+                                        )
+                                    })
+                                    .child(Icon::new(IconName::Trash).size(icon::XS))
+                                    .child("Delete"),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(p.text_secondary)
+                .child(entry.description.clone()),
+        )
+        .child(div().text_xs().text_color(p.text_tertiary).child(meta_line));
+
+    if let Some(frac) = dl_frac {
+        row = row.child(
+            div()
+                .w_full()
+                .h(px(4.))
+                .mt(px(2.))
+                .rounded_full()
+                .bg(p.hover)
+                .overflow_hidden()
+                .child(div().h_full().w(gpui::relative(frac)).bg(p.accent)),
+        );
+    }
+    row.into_any_element()
+}
+
+fn render_runtime_progress_row(
+    cancel_id: &'static str,
+    label: String,
+    frac: f32,
+    p: &Palette,
+    on_cancel: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    v_flex()
+        .p(px(10.))
+        .gap(px(6.))
+        .rounded(radius::SMALL)
+        .bg(p.tile_bg)
+        .border(BORDER)
+        .border_color(p.border)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(p.text)
+                        .truncate()
+                        .child(label),
+                )
+                .child(action_chip(
+                    cancel_id,
+                    "Cancel",
+                    IconName::X,
+                    false,
+                    p,
+                    on_cancel,
+                )),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(4.))
+                .rounded_full()
+                .bg(p.hover)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(gpui::relative(frac.clamp(0.02, 1.0)))
+                        .bg(p.accent),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_runtime_ready_row(
+    remove_id: Option<&'static str>,
+    badge_text: String,
+    detail: String,
+    can_remove: bool,
+    p: &Palette,
+    on_remove: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    h_flex()
+        .justify_between()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.))
+        .py(px(2.))
+        .child(
+            h_flex()
+                .gap(px(8.))
+                .items_center()
+                .flex_wrap()
+                .child(
+                    div()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(8.))
+                        .bg(gpui::hsla(0.36, 0.55, 0.45, 0.18))
+                        .border(BORDER)
+                        .border_color(gpui::hsla(0.36, 0.55, 0.55, 0.45))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(gpui::hsla(0.36, 0.65, 0.68, 1.0))
+                        .child(badge_text),
+                )
+                .child(div().text_xs().text_color(p.text_tertiary).child(detail)),
+        )
+        .when_some(remove_id, |d, id| {
+            d.child(
+                div()
+                    .id(id)
+                    .role(Role::Button)
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(radius::SMALL)
+                    .text_xs()
+                    .text_color(if can_remove {
+                        p.text_secondary
+                    } else {
+                        p.text_tertiary
+                    })
+                    .when(can_remove, |b| {
+                        b.cursor_pointer()
+                            .hover(|s| s.bg(p.hover).text_color(p.danger))
+                            .on_click(on_remove)
+                    })
+                    .child("Remove"),
+            )
+        })
+        .into_any_element()
+}
+
 fn render_tagging_section(
     shell: &SeiriShell,
     p: &Palette,
@@ -846,267 +1230,186 @@ fn render_tagging_section(
 ) -> AnyElement {
     let ts = &shell.settings.tagger;
     let st = &shell.tagger_ui;
-    let is_busy = st.running_job.is_some();
+    let is_busy = st.running_job.is_some() || st.active_vlm_whisper_label.is_some();
     let models_dir = models_directory(&seiri_app::data_directory());
     let catalog = merged_catalog(&ts.custom_models);
-    let clip_installed = catalog
-        .iter()
-        .find(|m| m.id == "clip-vit-b32-openai")
-        .is_some_and(|e| is_model_installed(&models_dir, e));
 
-    // 1. Models Catalog Card
-    let enabled_installed_count = catalog
+    let clip_entry = catalog.iter().find(|m| m.id == "clip-vit-b32-openai");
+    let clip_installed = clip_entry.is_some_and(|e| is_model_installed(&models_dir, e));
+
+    // 1. Image Taggers
+    let image_taggers: Vec<&ModelCatalogEntry> = catalog
+        .iter()
+        .filter(|m| m.is_tagger() && m.targets.image)
+        .collect();
+    let active_img_count = image_taggers
         .iter()
         .filter(|m| {
-            m.is_tagger()
-                && is_model_installed(&models_dir, m)
-                && ts
-                    .enabled_model_ids
-                    .iter()
-                    .any(|id| id.eq_ignore_ascii_case(&m.id))
+            is_model_installed(&models_dir, m)
+                && is_enabled_in_target(ts, ToggleTarget::Image, &m.id)
         })
         .count();
+    let mut image_card = section_card(
+        "Image Taggers",
+        Some(format!("{active_img_count} active (images & GIFs only)")),
+        p,
+    );
+    for entry in image_taggers {
+        image_card = image_card.child(render_model_row(
+            entry,
+            "img",
+            ToggleTarget::Image,
+            shell,
+            &models_dir,
+            p,
+            cx,
+        ));
+    }
 
-    let mut models_card = section_card(
-        "Models",
+    // 2. Video Taggers
+    let video_taggers: Vec<&ModelCatalogEntry> = catalog
+        .iter()
+        .filter(|m| m.is_tagger() && m.targets.video)
+        .collect();
+    let active_vid_count = video_taggers
+        .iter()
+        .filter(|m| {
+            is_model_installed(&models_dir, m)
+                && is_enabled_in_target(ts, ToggleTarget::Video, &m.id)
+        })
+        .count();
+    let mut video_card = section_card(
+        "Video Taggers",
         Some(format!(
-            "{} active tagger{}",
-            enabled_installed_count,
-            if enabled_installed_count == 1 {
-                ""
-            } else {
-                "s"
-            }
+            "{active_vid_count} active (multi-frame videos only)"
         )),
         p,
     );
+    for entry in video_taggers {
+        video_card = video_card.child(render_model_row(
+            entry,
+            "vid",
+            ToggleTarget::Video,
+            shell,
+            &models_dir,
+            p,
+            cx,
+        ));
+    }
+    video_card = video_card
+        .child(div().h(px(1.)).my(px(2.)).bg(p.divider))
+        .child(keyframes_slider_row(ts.video_keyframes, p, cx));
 
-    for entry in &catalog {
-        let installed = is_model_installed(&models_dir, entry);
-        let dl_state = st.downloads.get(&entry.id);
-        let enabled = ts
-            .enabled_model_ids
-            .iter()
-            .any(|id| id.eq_ignore_ascii_case(&entry.id));
-        let is_tagger = entry.is_tagger();
-
-        let status_label = if let Some(dl) = dl_state {
-            let bytes = format_bytes(i64::try_from(dl.received).unwrap_or(i64::MAX));
-            match dl.total {
-                Some(t) if t > 0 => {
-                    let pct = ((dl.received as f64 / t as f64) * 100.0).clamp(0.0, 100.0);
-                    format!("Downloading {}: {bytes} ({pct:.0}%)", dl.file_name)
-                }
-                _ => format!("Downloading {}: {bytes}", dl.file_name),
-            }
-        } else if installed {
-            let size_txt = if entry.size_bytes > 0 {
-                format_bytes(i64::try_from(entry.size_bytes).unwrap_or(i64::MAX))
-            } else {
-                "Ready".to_string()
-            };
-            format!("Installed • {size_txt}")
+    // 3. Captioning (Experimental)
+    let captioners: Vec<&ModelCatalogEntry> = catalog.iter().filter(|m| m.is_captioner()).collect();
+    let mut caption_card = section_card(
+        "Captioning (Experimental)",
+        Some(if st.llama_status.installed {
+            "Writes to <stem>.seiri.json • requires llama.cpp".to_string()
         } else {
-            let size_txt = if entry.size_bytes > 0 {
-                format_bytes(i64::try_from(entry.size_bytes).unwrap_or(i64::MAX))
+            "Install llama.cpp under Runtimes to run local VLM captioners".to_string()
+        }),
+        p,
+    );
+    for entry in captioners {
+        caption_card = caption_card.child(render_model_row(
+            entry,
+            "cap",
+            ToggleTarget::Captioner,
+            shell,
+            &models_dir,
+            p,
+            cx,
+        ));
+    }
+
+    // 4. Audio Transcription
+    let transcribers: Vec<&ModelCatalogEntry> =
+        catalog.iter().filter(|m| m.is_transcriber()).collect();
+    let mut transcribe_card = section_card(
+        "Audio Transcription",
+        Some(
+            if st.whisper_status.installed && st.ffmpeg_status.installed {
+                "Writes to <stem>.seiri.json • skips silent videos cleanly".to_string()
             } else {
-                "Custom".to_string()
-            };
-            format!("Not downloaded • {size_txt}")
-        };
+                "Requires ffmpeg + whisper.cpp under Runtimes".to_string()
+            },
+        ),
+        p,
+    );
+    for entry in transcribers {
+        transcribe_card = transcribe_card.child(render_model_row(
+            entry,
+            "asr",
+            ToggleTarget::Transcriber,
+            shell,
+            &models_dir,
+            p,
+            cx,
+        ));
+    }
 
-        let dl_frac = dl_state.and_then(|dl| {
-            dl.total
-                .filter(|&t| t > 0)
-                .map(|t| (dl.received as f32 / t as f32).clamp(0.0, 1.0))
-        });
-
-        let entry_dl = entry.clone();
-        let entry_del = entry.clone();
-        let id_enable = entry.id.clone();
-
-        let mut row = v_flex()
-            .p(px(10.))
-            .gap(px(4.))
-            .rounded(radius::SMALL)
-            .bg(p.tile_bg)
-            .border(BORDER)
-            .border_color(if enabled && installed {
-                p.accent
-            } else {
-                p.border
-            })
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        h_flex()
-                            .gap(px(8.))
-                            .items_center()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(p.text)
-                                    .truncate()
-                                    .child(entry.display_name.clone()),
-                            )
-                            .when(entry.is_custom(), |d| {
-                                d.child(
-                                    div()
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded(radius::SMALL)
-                                        .bg(p.hover)
-                                        .text_xs()
-                                        .text_color(p.text_secondary)
-                                        .child(entry.preprocess.as_str()),
-                                )
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(8.))
-                            .items_center()
-                            .when(is_tagger && installed, |d| {
-                                let id_en = id_enable.clone();
-                                d.child(fluent_switch(
-                                    ("st-mdl-en", seahash_str(&entry.id)),
-                                    enabled,
-                                    p,
-                                    cx.listener(move |this, _, _, cx| {
-                                        let list = &mut this.settings.tagger.enabled_model_ids;
-                                        if let Some(pos) =
-                                            list.iter().position(|x| x.eq_ignore_ascii_case(&id_en))
-                                        {
-                                            list.remove(pos);
-                                        } else {
-                                            list.push(id_en.clone());
-                                        }
-                                        this.persist_settings();
-                                        this.refresh_tagging_dashboard(cx);
-                                        cx.notify();
-                                    }),
-                                ))
-                            })
-                            .when(dl_state.is_some(), |d| {
-                                let id_c = entry.id.clone();
-                                d.child(action_chip(
-                                    ("st-mdl-cancel", seahash_str(&entry.id)),
-                                    "Cancel",
-                                    IconName::X,
-                                    false,
-                                    p,
-                                    cx.listener(move |this, _, _, cx| {
-                                        if let Some(dl) = this.tagger_ui.downloads.get(&id_c) {
-                                            dl.cancel.store(true, Ordering::SeqCst);
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                            })
-                            .when(
-                                dl_state.is_none() && !installed && !entry.repo.is_empty(),
-                                |d| {
-                                    d.child(primary_btn_owned(
-                                        ("st-mdl-dl", seahash_str(&entry.id)),
-                                        "Download",
-                                        IconName::Download,
-                                        p,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.start_model_download(entry_dl.clone(), cx);
-                                        }),
-                                    ))
-                                },
-                            )
-                            .when(installed, |d| {
-                                d.child(
-                                    h_flex()
-                                        .id(("st-mdl-del", seahash_str(&entry.id)))
-                                        .role(Role::Button)
-                                        .h(px(28.))
-                                        .px(px(8.))
-                                        .gap(px(4.))
-                                        .items_center()
-                                        .rounded(radius::SMALL)
-                                        .bg(p.hover)
-                                        .border(BORDER)
-                                        .border_color(p.border)
-                                        .text_xs()
-                                        .text_color(if is_busy {
-                                            p.text_tertiary
-                                        } else {
-                                            p.danger
-                                        })
-                                        .when(!is_busy, |b| {
-                                            b.cursor_pointer().hover(|s| s.bg(p.pressed)).on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.delete_installed_model(&entry_del, cx);
-                                                }),
-                                            )
-                                        })
-                                        .child(Icon::new(IconName::Trash).size(icon::XS))
-                                        .child("Delete"),
-                                )
-                            }),
-                    ),
-            )
+    // 5. Similarity
+    let mut similarity_card = section_card(
+        "Similarity",
+        Some("Powers Organize → Similar and Find Similar".to_string()),
+        p,
+    );
+    if let Some(clip) = clip_entry {
+        similarity_card = similarity_card.child(render_model_row(
+            clip,
+            "emb",
+            ToggleTarget::None,
+            shell,
+            &models_dir,
+            p,
+            cx,
+        ));
+    }
+    similarity_card = similarity_card.child(
+        h_flex()
+            .justify_between()
+            .items_center()
+            .pt(px(2.))
             .child(
                 div()
                     .text_xs()
                     .text_color(p.text_secondary)
-                    .child(entry.description.clone()),
+                    .child(if clip_installed {
+                        "Compute missing CLIP visual embeddings for your library."
+                    } else {
+                        "Download CLIP ViT-B/32 above to index visual similarity."
+                    }),
             )
             .child(
-                div()
-                    .text_xs()
-                    .text_color(p.text_tertiary)
-                    .child(status_label),
-            );
-
-        if let Some(frac) = dl_frac {
-            row = row.child(
-                div()
-                    .w_full()
-                    .h(px(4.))
-                    .mt(px(2.))
-                    .rounded_full()
+                h_flex()
+                    .id("st-compute-clip")
+                    .role(Role::Button)
+                    .h(px(28.))
+                    .px(px(10.))
+                    .gap(px(6.))
+                    .items_center()
+                    .rounded(radius::SMALL)
                     .bg(p.hover)
-                    .overflow_hidden()
-                    .child(div().h_full().w(gpui::relative(frac)).bg(p.accent)),
-            );
-        }
-        models_card = models_card.child(row);
-    }
+                    .border(BORDER)
+                    .border_color(p.border)
+                    .text_xs()
+                    .text_color(if is_busy || !clip_installed {
+                        p.text_tertiary
+                    } else {
+                        p.text
+                    })
+                    .when(!is_busy && clip_installed, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(p.pressed))
+                            .on_click(cx.listener(|this, _, _, cx| this.start_clip_embeddings(cx)))
+                    })
+                    .child(Icon::new(IconName::Images).size(icon::XS))
+                    .child("Compute CLIP"),
+            ),
+    );
 
-    let providers = [
-        (ExecutionProvider::Auto, "Auto"),
-        (ExecutionProvider::Cuda, "CUDA"),
-        (ExecutionProvider::DirectMl, "DirectML"),
-        (ExecutionProvider::Cpu, "CPU"),
-    ];
-    let active_provider_badge = st
-        .last_active_provider
-        .clone()
-        .map(|prov| format!("Active: {prov}"));
-    let provider_hint = st.last_provider_note.clone().or_else(|| {
-        if matches!(
-            ts.execution_provider,
-            ExecutionProvider::Auto | ExecutionProvider::Cuda
-        ) && !st.cuda_status.installed
-        {
-            Some(
-                "Auto tries CUDA → DirectML → CPU. CUDA requires CUDA 13 & cuDNN 9 DLLs in PATH or %LOCALAPPDATA%\\Seiri\\cuda."
-                    .to_string(),
-            )
-        } else {
-            None
-        }
-    });
-
+    // 6. Runtimes (CUDA Runtime, ffmpeg, llama.cpp, whisper.cpp)
     let cuda_row: AnyElement = if st.cuda_installing {
         let (label, frac) = if let Some(ref prog) = st.cuda_progress {
             let phase = match prog.phase {
@@ -1144,114 +1447,46 @@ fn render_tagging_section(
         } else {
             ("Preparing CUDA runtime install…".to_string(), 0.02)
         };
-
-        v_flex()
-            .p(px(10.))
-            .gap(px(6.))
-            .rounded(radius::SMALL)
-            .bg(p.tile_bg)
-            .border(BORDER)
-            .border_color(p.border)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(p.text)
-                            .truncate()
-                            .child(label),
-                    )
-                    .child(action_chip(
-                        "st-cuda-cancel",
-                        "Cancel",
-                        IconName::X,
-                        false,
-                        p,
-                        cx.listener(|this, _, _, cx| this.cancel_cuda_runtime_install(cx)),
-                    )),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(4.))
-                    .rounded_full()
-                    .bg(p.hover)
-                    .overflow_hidden()
-                    .child(div().h_full().w(gpui::relative(frac)).bg(p.accent)),
-            )
-            .into_any_element()
+        render_runtime_progress_row(
+            "st-cuda-cancel",
+            label,
+            frac,
+            p,
+            cx.listener(|this, _, _, cx| this.cancel_cuda_runtime_install(cx)),
+        )
     } else if st.cuda_status.installed {
         let size_txt = format_bytes(i64::try_from(st.cuda_status.total_bytes).unwrap_or(i64::MAX));
-        h_flex()
-            .justify_between()
-            .items_center()
-            .flex_wrap()
-            .gap(px(8.))
-            .pt(px(2.))
-            .child(
-                h_flex()
-                    .gap(px(6.))
-                    .items_center()
-                    .child(
-                        div()
-                            .px(px(8.))
-                            .py(px(2.))
-                            .rounded(px(8.))
-                            .bg(gpui::hsla(0.36, 0.55, 0.45, 0.18))
-                            .border(BORDER)
-                            .border_color(gpui::hsla(0.36, 0.55, 0.55, 0.45))
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(gpui::hsla(0.36, 0.65, 0.68, 1.0))
-                            .child(format!("CUDA Runtime installed • {size_txt}")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_tertiary)
-                            .child(format!("{} DLLs", st.cuda_status.dll_count)),
-                    ),
-            )
-            .child(
-                div()
-                    .id("st-cuda-remove")
-                    .role(Role::Button)
-                    .px(px(8.))
-                    .py(px(3.))
-                    .rounded(radius::SMALL)
-                    .text_xs()
-                    .text_color(if is_busy {
-                        p.text_tertiary
-                    } else {
-                        p.text_secondary
-                    })
-                    .when(!is_busy, |d| {
-                        d.cursor_pointer()
-                            .hover(|s| s.bg(p.hover).text_color(p.danger))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.remove_cuda_runtime_files(cx);
-                            }))
-                    })
-                    .child("Remove"),
-            )
-            .into_any_element()
+        render_runtime_ready_row(
+            Some("st-cuda-remove"),
+            format!("CUDA Runtime • {size_txt}"),
+            format!("{} DLLs for ONNX CUDA EP", st.cuda_status.dll_count),
+            !is_busy,
+            p,
+            cx.listener(|this, _, _, cx| this.remove_cuda_runtime_files(cx)),
+        )
     } else {
         h_flex()
             .justify_between()
             .items_center()
             .flex_wrap()
             .gap(px(8.))
-            .pt(px(2.))
+            .py(px(2.))
             .child(
-                div()
-                    .text_xs()
-                    .text_color(p.text_secondary)
-                    .child("Downloads NVIDIA CUDA 13 & cuDNN 9 DLLs for Nvidia GPU acceleration"),
+                v_flex()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child("CUDA Runtime"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child("NVIDIA CUDA 13 & cuDNN 9 DLLs for fast ONNX GPU tagging"),
+                    ),
             )
             .child(action_chip(
                 "st-cuda-install",
@@ -1264,8 +1499,295 @@ fn render_tagging_section(
             .into_any_element()
     };
 
-    // 2. Everyday Tagging Options Card
-    let options_card = section_card("Tagging Options", None, p)
+    let ffmpeg_row: AnyElement = if st.ffmpeg_installing {
+        let (label, frac_dl) = if let Some(ref prog) = st.ffmpeg_progress {
+            let phase = match prog.phase {
+                FfmpegInstallPhase::Querying => "Resolving ffmpeg",
+                FfmpegInstallPhase::Downloading => "Downloading ffmpeg",
+                FfmpegInstallPhase::Extracting => "Extracting ffmpeg",
+            };
+            let bytes = format_bytes(i64::try_from(prog.bytes_received).unwrap_or(i64::MAX));
+            let text = match prog.total_bytes {
+                Some(t) if t > 0 => {
+                    let pct = ((prog.bytes_received as f64 / t as f64) * 100.0).clamp(0.0, 100.0);
+                    format!("{phase} • {bytes} ({pct:.0}%)")
+                }
+                _ => format!("{phase} • {bytes}"),
+            };
+            let dl_frac = match prog.phase {
+                FfmpegInstallPhase::Querying => 0.05,
+                FfmpegInstallPhase::Downloading => {
+                    prog.total_bytes.filter(|&t| t > 0).map_or(0.35, |t| {
+                        (prog.bytes_received as f32 / t as f32).clamp(0.05, 0.95)
+                    })
+                }
+                FfmpegInstallPhase::Extracting => 0.96,
+            };
+            (text, dl_frac)
+        } else {
+            ("Preparing ffmpeg install…".to_string(), 0.04)
+        };
+        render_runtime_progress_row(
+            "st-ffmpeg-cancel",
+            label,
+            frac_dl,
+            p,
+            cx.listener(|this, _, _, cx| this.cancel_ffmpeg_install(cx)),
+        )
+    } else if st.ffmpeg_status.installed {
+        let badge_txt = if st.ffmpeg_status.on_system_path {
+            "ffmpeg (system PATH)".to_string()
+        } else {
+            let size_txt =
+                format_bytes(i64::try_from(st.ffmpeg_status.size_bytes).unwrap_or(i64::MAX));
+            format!("ffmpeg • {size_txt}")
+        };
+        render_runtime_ready_row(
+            (!st.ffmpeg_status.on_system_path).then_some("st-ffmpeg-remove"),
+            badge_txt,
+            "Scene-change sampling, AV1 thumbnails & Whisper audio".to_string(),
+            !is_busy,
+            p,
+            cx.listener(|this, _, _, cx| this.remove_ffmpeg_files(cx)),
+        )
+    } else {
+        h_flex()
+            .justify_between()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
+            .py(px(2.))
+            .child(
+                v_flex()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child("ffmpeg"),
+                    )
+                    .child(
+                        div().text_xs().text_color(p.text_tertiary).child(
+                            "Universal video thumbnails, scene keyframes & audio extraction",
+                        ),
+                    ),
+            )
+            .child(action_chip(
+                "st-ffmpeg-install",
+                "Install ffmpeg",
+                IconName::Download,
+                false,
+                p,
+                cx.listener(|this, _, _, cx| this.start_ffmpeg_install(cx)),
+            ))
+            .into_any_element()
+    };
+
+    let llama_row: AnyElement = if st.llama_installing {
+        let (label, frac_dl) = if let Some(ref prog) = st.llama_progress {
+            let phase = match prog.phase {
+                LlamaInstallPhase::Querying => "Resolving llama.cpp",
+                LlamaInstallPhase::Downloading => "Downloading",
+                LlamaInstallPhase::Extracting => "Extracting",
+            };
+            let bytes = format_bytes(i64::try_from(prog.bytes_received).unwrap_or(i64::MAX));
+            let text = match prog.total_bytes {
+                Some(t) if t > 0 => {
+                    let pct = ((prog.bytes_received as f64 / t as f64) * 100.0).clamp(0.0, 100.0);
+                    format!("{phase} {} • {bytes} ({pct:.0}%)", prog.artifact)
+                }
+                _ => format!("{phase} {} • {bytes}", prog.artifact),
+            };
+            let frac = match prog.phase {
+                LlamaInstallPhase::Querying => 0.05,
+                LlamaInstallPhase::Downloading => {
+                    prog.total_bytes.filter(|&t| t > 0).map_or(0.4, |t| {
+                        (prog.bytes_received as f32 / t as f32).clamp(0.05, 0.95)
+                    })
+                }
+                LlamaInstallPhase::Extracting => 0.96,
+            };
+            (text, frac)
+        } else {
+            ("Preparing llama.cpp install…".to_string(), 0.04)
+        };
+        render_runtime_progress_row(
+            "st-llama-cancel",
+            label,
+            frac_dl,
+            p,
+            cx.listener(|this, _, _, cx| this.cancel_llama_runtime_install(cx)),
+        )
+    } else if st.llama_status.installed {
+        let size_txt = format_bytes(i64::try_from(st.llama_status.total_bytes).unwrap_or(i64::MAX));
+        let backend = st.llama_status.backend.as_deref().unwrap_or("Ready");
+        render_runtime_ready_row(
+            Some("st-llama-remove"),
+            format!("llama.cpp ({backend}) • {size_txt}"),
+            format!(
+                "llama-mtmd-cli + {} DLLs for GGUF VLM captioners",
+                st.llama_status.dll_count
+            ),
+            !is_busy,
+            p,
+            cx.listener(|this, _, _, cx| this.remove_llama_runtime_files(cx)),
+        )
+    } else {
+        h_flex()
+            .justify_between()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
+            .py(px(2.))
+            .child(
+                v_flex()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child("llama.cpp"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child("llama-mtmd-cli + CUDA 12.4 (or Vulkan) for VLM captioners"),
+                    ),
+            )
+            .child(action_chip(
+                "st-llama-install",
+                "Install llama.cpp",
+                IconName::Download,
+                false,
+                p,
+                cx.listener(|this, _, _, cx| this.start_llama_runtime_install(cx)),
+            ))
+            .into_any_element()
+    };
+
+    let whisper_row: AnyElement = if st.whisper_installing {
+        let (label, frac_dl) = if let Some(ref prog) = st.whisper_progress {
+            let phase = match prog.phase {
+                WhisperInstallPhase::Querying => "Resolving whisper.cpp",
+                WhisperInstallPhase::Downloading => "Downloading",
+                WhisperInstallPhase::Extracting => "Extracting",
+            };
+            let bytes = format_bytes(i64::try_from(prog.bytes_received).unwrap_or(i64::MAX));
+            let text = match prog.total_bytes {
+                Some(t) if t > 0 => {
+                    let pct = ((prog.bytes_received as f64 / t as f64) * 100.0).clamp(0.0, 100.0);
+                    format!("{phase} {} • {bytes} ({pct:.0}%)", prog.artifact)
+                }
+                _ => format!("{phase} {} • {bytes}", prog.artifact),
+            };
+            let frac = match prog.phase {
+                WhisperInstallPhase::Querying => 0.05,
+                WhisperInstallPhase::Downloading => {
+                    prog.total_bytes.filter(|&t| t > 0).map_or(0.4, |t| {
+                        (prog.bytes_received as f32 / t as f32).clamp(0.05, 0.95)
+                    })
+                }
+                WhisperInstallPhase::Extracting => 0.96,
+            };
+            (text, frac)
+        } else {
+            ("Preparing whisper.cpp install…".to_string(), 0.04)
+        };
+        render_runtime_progress_row(
+            "st-whisper-cancel",
+            label,
+            frac_dl,
+            p,
+            cx.listener(|this, _, _, cx| this.cancel_whisper_runtime_install(cx)),
+        )
+    } else if st.whisper_status.installed {
+        let size_txt =
+            format_bytes(i64::try_from(st.whisper_status.total_bytes).unwrap_or(i64::MAX));
+        let backend = st.whisper_status.backend.as_deref().unwrap_or("Ready");
+        render_runtime_ready_row(
+            Some("st-whisper-remove"),
+            format!("whisper.cpp ({backend}) • {size_txt}"),
+            format!(
+                "whisper-cli + {} DLLs for audio transcription",
+                st.whisper_status.dll_count
+            ),
+            !is_busy,
+            p,
+            cx.listener(|this, _, _, cx| this.remove_whisper_runtime_files(cx)),
+        )
+    } else {
+        h_flex()
+            .justify_between()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
+            .py(px(2.))
+            .child(
+                v_flex()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child("whisper.cpp"),
+                    )
+                    .child(
+                        div().text_xs().text_color(p.text_tertiary).child(
+                            "whisper-cli + CUDA 12.4 (or CPU) for video speech transcription",
+                        ),
+                    ),
+            )
+            .child(action_chip(
+                "st-whisper-install",
+                "Install whisper.cpp",
+                IconName::Download,
+                false,
+                p,
+                cx.listener(|this, _, _, cx| this.start_whisper_runtime_install(cx)),
+            ))
+            .into_any_element()
+    };
+
+    let runtimes_card = section_card("Runtimes", None, p)
+        .child(cuda_row)
+        .child(div().h(px(1.)).my(px(2.)).bg(p.divider))
+        .child(ffmpeg_row)
+        .child(div().h(px(1.)).my(px(2.)).bg(p.divider))
+        .child(llama_row)
+        .child(div().h(px(1.)).my(px(2.)).bg(p.divider))
+        .child(whisper_row);
+
+    // 7. Options Card (Hardware Acceleration, sidecars, thresholds)
+    let providers = [
+        (ExecutionProvider::Auto, "Auto"),
+        (ExecutionProvider::Cuda, "CUDA"),
+        (ExecutionProvider::DirectMl, "DirectML"),
+        (ExecutionProvider::Cpu, "CPU"),
+    ];
+    let active_provider_badge = st
+        .last_active_provider
+        .clone()
+        .map(|prov| format!("Active: {prov}"));
+    let provider_hint = st.last_provider_note.clone().or_else(|| {
+        if matches!(
+            ts.execution_provider,
+            ExecutionProvider::Auto | ExecutionProvider::Cuda
+        ) && !st.cuda_status.installed
+        {
+            Some(
+                "Auto tries CUDA → DirectML → CPU. Install CUDA Runtime above to enable ONNX CUDA."
+                    .to_string(),
+            )
+        } else {
+            None
+        }
+    });
+
+    let options_card = section_card("Options", None, p)
         .child(
             v_flex()
                 .gap(px(6.))
@@ -1321,8 +1843,7 @@ fn render_tagging_section(
                 )
                 .when_some(provider_hint, |d, hint| {
                     d.child(div().text_xs().text_color(p.text_tertiary).child(hint))
-                })
-                .child(cuda_row),
+                }),
         )
         .child(div().h(px(1.)).my(px(2.)).bg(p.divider))
         .child(
@@ -1384,7 +1905,6 @@ fn render_tagging_section(
                     }),
                 )),
         )
-        .child(keyframes_slider_row(ts.video_keyframes, st, p, cx))
         .child(div().h(px(1.)).my(px(2.)).bg(p.divider))
         .child(
             h_flex()
@@ -1470,7 +1990,7 @@ fn render_tagging_section(
                 )),
         );
 
-    // 3. Collapsible Advanced Section
+    // 8. Collapsible Advanced Section
     let adv_open = shell.settings_tagger_advanced_open;
     let preprocess_bounds = st.preprocess_dropdown_bounds.clone();
     let preprocess_paint = preprocess_bounds.clone();
@@ -1516,7 +2036,7 @@ fn render_tagging_section(
                         div()
                             .text_xs()
                             .text_color(p.text_tertiary)
-                            .child("Custom ONNX, Danbooru graph sync, CLIP embeddings"),
+                            .child("Custom ONNX models & Danbooru tag graph sync"),
                     )
                 })
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1694,65 +2214,18 @@ fn render_tagging_section(
                                 "Sync Graph"
                             }),
                     ),
-            )
-            .child(div().h(px(1.)).bg(p.divider))
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(10.))
-                    .child(
-                        v_flex()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(p.text)
-                                    .child("Compute CLIP embeddings"),
-                            )
-                            .child(div().text_xs().text_color(p.text_secondary).child(
-                                if clip_installed {
-                                    "Powers Find Similar across your library."
-                                } else {
-                                    "Powers Find Similar (install CLIP ViT-B/32 above first)."
-                                },
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .id("st-compute-clip")
-                            .role(Role::Button)
-                            .h(px(30.))
-                            .px(px(10.))
-                            .gap(px(6.))
-                            .items_center()
-                            .rounded(radius::SMALL)
-                            .bg(p.hover)
-                            .border(BORDER)
-                            .border_color(p.border)
-                            .text_xs()
-                            .text_color(if is_busy || !clip_installed {
-                                p.text_tertiary
-                            } else {
-                                p.text
-                            })
-                            .when(!is_busy && clip_installed, |d| {
-                                d.cursor_pointer().hover(|s| s.bg(p.pressed)).on_click(
-                                    cx.listener(|this, _, _, cx| this.start_clip_embeddings(cx)),
-                                )
-                            })
-                            .child(Icon::new(IconName::Images).size(icon::XS))
-                            .child("Compute CLIP"),
-                    ),
             );
     }
 
     v_flex()
         .max_w(px(740.))
         .gap(px(14.))
-        .child(models_card)
+        .child(image_card)
+        .child(video_card)
+        .child(caption_card)
+        .child(transcribe_card)
+        .child(similarity_card)
+        .child(runtimes_card)
         .child(options_card)
         .child(adv_card)
         .into_any_element()
@@ -1760,7 +2233,6 @@ fn render_tagging_section(
 
 fn keyframes_slider_row(
     keyframes: u32,
-    st: &crate::tagging_view::TaggerUiState,
     p: &Palette,
     cx: &mut Context<SeiriShell>,
 ) -> impl IntoElement {
@@ -1768,273 +2240,110 @@ fn keyframes_slider_row(
     let frac = ((clamped - 1) as f32 / 15.0).clamp(0.0, 1.0);
     let track_bounds = std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::default()));
     let track_paint = track_bounds.clone();
-    let is_busy = st.running_job.is_some();
 
-    let ffmpeg_row: AnyElement = if st.ffmpeg_installing {
-        let (label, frac_dl) = if let Some(ref prog) = st.ffmpeg_progress {
-            let phase = match prog.phase {
-                FfmpegInstallPhase::Querying => "Resolving ffmpeg",
-                FfmpegInstallPhase::Downloading => "Downloading ffmpeg",
-                FfmpegInstallPhase::Extracting => "Extracting ffmpeg",
-            };
-            let bytes = format_bytes(i64::try_from(prog.bytes_received).unwrap_or(i64::MAX));
-            let text = match prog.total_bytes {
-                Some(t) if t > 0 => {
-                    let pct = ((prog.bytes_received as f64 / t as f64) * 100.0).clamp(0.0, 100.0);
-                    format!("{phase} • {bytes} ({pct:.0}%)")
-                }
-                _ => format!("{phase} • {bytes}"),
-            };
-            let dl_frac = match prog.phase {
-                FfmpegInstallPhase::Querying => 0.05,
-                FfmpegInstallPhase::Downloading => {
-                    prog.total_bytes.filter(|&t| t > 0).map_or(0.35, |t| {
-                        (prog.bytes_received as f32 / t as f32).clamp(0.05, 0.95)
-                    })
-                }
-                FfmpegInstallPhase::Extracting => 0.96,
-            };
-            (text, dl_frac)
-        } else {
-            ("Preparing ffmpeg install…".to_string(), 0.04)
-        };
-        v_flex()
-            .p(px(10.))
-            .gap(px(6.))
-            .rounded(radius::SMALL)
-            .bg(p.tile_bg)
-            .border(BORDER)
-            .border_color(p.border)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(p.text)
-                            .truncate()
-                            .child(label),
-                    )
-                    .child(action_chip(
-                        "st-ffmpeg-cancel",
-                        "Cancel",
-                        IconName::X,
-                        false,
-                        p,
-                        cx.listener(|this, _, _, cx| this.cancel_ffmpeg_install(cx)),
-                    )),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(4.))
-                    .rounded_full()
-                    .bg(p.hover)
-                    .overflow_hidden()
-                    .child(div().h_full().w(gpui::relative(frac_dl)).bg(p.accent)),
-            )
-            .into_any_element()
-    } else if st.ffmpeg_status.installed {
-        let badge_txt = if st.ffmpeg_status.on_system_path {
-            "ffmpeg active (system PATH)".to_string()
-        } else {
-            let size_txt =
-                format_bytes(i64::try_from(st.ffmpeg_status.size_bytes).unwrap_or(i64::MAX));
-            format!("ffmpeg installed • {size_txt}")
-        };
+    v_flex().gap(px(4.)).py(px(2.)).child(
         h_flex()
             .justify_between()
             .items_center()
-            .flex_wrap()
-            .gap(px(8.))
-            .pt(px(2.))
-            .child(
-                h_flex()
-                    .gap(px(6.))
-                    .items_center()
-                    .child(
-                        div()
-                            .px(px(8.))
-                            .py(px(2.))
-                            .rounded(px(8.))
-                            .bg(gpui::hsla(0.36, 0.55, 0.45, 0.18))
-                            .border(BORDER)
-                            .border_color(gpui::hsla(0.36, 0.55, 0.55, 0.45))
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(gpui::hsla(0.36, 0.65, 0.68, 1.0))
-                            .child(badge_txt),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_tertiary)
-                            .child("Scene-change sampling + universal video thumbnails"),
-                    ),
-            )
-            .when(!st.ffmpeg_status.on_system_path, |d| {
-                d.child(
-                    div()
-                        .id("st-ffmpeg-remove")
-                        .role(Role::Button)
-                        .px(px(8.))
-                        .py(px(3.))
-                        .rounded(radius::SMALL)
-                        .text_xs()
-                        .text_color(if is_busy {
-                            p.text_tertiary
-                        } else {
-                            p.text_secondary
-                        })
-                        .when(!is_busy, |d| {
-                            d.cursor_pointer()
-                                .hover(|s| s.bg(p.hover).text_color(p.danger))
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.remove_ffmpeg_files(cx)),
-                                )
-                        })
-                        .child("Remove"),
-                )
-            })
-            .into_any_element()
-    } else {
-        h_flex()
-            .justify_between()
-            .items_center()
-            .flex_wrap()
-            .gap(px(8.))
-            .pt(px(2.))
+            .gap(px(12.))
             .child(
                 div()
                     .text_xs()
-                    .text_color(p.text_tertiary)
-                    .child(
-                        "Using Windows Media Foundation (install ffmpeg for AV1/VP9 thumbnails & scene-change sampling)",
-                    ),
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(p.text)
+                    .child("Video keyframes"),
             )
-            .child(action_chip(
-                "st-ffmpeg-install",
-                "Install ffmpeg",
-                IconName::Download,
-                false,
-                p,
-                cx.listener(|this, _, _, cx| this.start_ffmpeg_install(cx)),
-            ))
-            .into_any_element()
-    };
-
-    v_flex()
-        .gap(px(4.))
-        .py(px(2.))
-        .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(p.text)
-                        .child("Video keyframes"),
-                )
-                .child(
-                    h_flex()
-                        .gap(px(8.))
-                        .items_center()
-                        .child(
-                            div()
-                                .id("st-kf-dec")
-                                .px(px(7.))
-                                .py(px(2.))
-                                .rounded(radius::SMALL)
-                                .bg(p.hover)
-                                .text_xs()
-                                .text_color(p.text)
-                                .cursor_pointer()
-                                .child("−")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings.tagger.video_keyframes =
-                                        clamped.saturating_sub(1).max(1);
-                                    this.persist_settings();
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("st-kf-track")
-                                .relative()
-                                .w(px(140.))
-                                .h(px(16.))
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                        let b = track_bounds.get();
-                                        if f32::from(b.size.width) > 1.0 {
-                                            let t = ((f32::from(ev.position.x - b.left()))
-                                                / f32::from(b.size.width))
-                                            .clamp(0.0, 1.0);
-                                            let next = (1.0 + t * 15.0).round() as u32;
-                                            this.settings.tagger.video_keyframes =
-                                                next.clamp(1, 16);
-                                            this.persist_settings();
-                                            cx.notify();
-                                        }
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(6.))
-                                        .rounded_full()
-                                        .bg(p.hover)
-                                        .overflow_hidden()
-                                        .child(div().h_full().w(gpui::relative(frac)).bg(p.accent)),
-                                )
-                                .child(
-                                    canvas(move |b, _, _| track_paint.set(b), |_, _, _, _| {})
-                                        .absolute()
-                                        .inset_0(),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("st-kf-inc")
-                                .px(px(7.))
-                                .py(px(2.))
-                                .rounded(radius::SMALL)
-                                .bg(p.hover)
-                                .text_xs()
-                                .text_color(p.text)
-                                .cursor_pointer()
-                                .child("+")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings.tagger.video_keyframes = (clamped + 1).min(16);
-                                    this.persist_settings();
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .w(px(56.))
-                                .text_xs()
-                                .text_color(p.text_secondary)
-                                .child(if clamped == 1 {
-                                    "1 frame".to_string()
-                                } else {
-                                    format!("{clamped} frames")
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        div()
+                            .id("st-kf-dec")
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(radius::SMALL)
+                            .bg(p.hover)
+                            .text_xs()
+                            .text_color(p.text)
+                            .cursor_pointer()
+                            .child("−")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.tagger.video_keyframes =
+                                    clamped.saturating_sub(1).max(1);
+                                this.persist_settings();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("st-kf-track")
+                            .relative()
+                            .w(px(140.))
+                            .h(px(16.))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    let b = track_bounds.get();
+                                    if f32::from(b.size.width) > 1.0 {
+                                        let t = ((f32::from(ev.position.x - b.left()))
+                                            / f32::from(b.size.width))
+                                        .clamp(0.0, 1.0);
+                                        let next = (1.0 + t * 15.0).round() as u32;
+                                        this.settings.tagger.video_keyframes = next.clamp(1, 16);
+                                        this.persist_settings();
+                                        cx.notify();
+                                    }
                                 }),
-                        ),
-                ),
-        )
-        .child(ffmpeg_row)
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(p.hover)
+                                    .overflow_hidden()
+                                    .child(div().h_full().w(gpui::relative(frac)).bg(p.accent)),
+                            )
+                            .child(
+                                canvas(move |b, _, _| track_paint.set(b), |_, _, _, _| {})
+                                    .absolute()
+                                    .inset_0(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("st-kf-inc")
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(radius::SMALL)
+                            .bg(p.hover)
+                            .text_xs()
+                            .text_color(p.text)
+                            .cursor_pointer()
+                            .child("+")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.tagger.video_keyframes = (clamped + 1).min(16);
+                                this.persist_settings();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .w(px(56.))
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .child(if clamped == 1 {
+                                "1 frame".to_string()
+                            } else {
+                                format!("{clamped} frames")
+                            }),
+                    ),
+            ),
+    )
 }
 
 fn threshold_preset_btn(

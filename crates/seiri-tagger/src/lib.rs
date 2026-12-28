@@ -16,11 +16,14 @@ pub mod dml_sanitizer;
 pub mod download;
 pub mod ffmpeg_runtime;
 pub mod labels;
+pub mod llama_runtime;
 pub mod nudenet;
 pub mod preprocess;
 pub mod protocol;
 pub mod queue;
 pub mod supervisor;
+pub mod vlm_whisper;
+pub mod whisper_runtime;
 
 use std::path::{Path, PathBuf};
 

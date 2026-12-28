@@ -19,7 +19,8 @@ use ort::value::{Tensor, TensorElementType, ValueType};
 use seiri_core::{ExecutionProvider, MediaKind};
 use seiri_media::{RgbaThumb, classify_ext, decode_thumbnail, extract_video_keyframes};
 use seiri_tagger::catalog::{
-    PreprocessKind, built_in_catalog, resolve_model_labels_path, resolve_model_onnx_path,
+    MediaTargets, PreprocessKind, built_in_catalog, resolve_model_labels_path,
+    resolve_model_onnx_path,
 };
 use seiri_tagger::dml_sanitizer::try_prepare_dml_model;
 use seiri_tagger::labels::{
@@ -64,6 +65,7 @@ struct LoadedModel {
     allow_directml: bool,
     provider_note: Option<String>,
     input_is_f16: bool,
+    targets: MediaTargets,
 }
 
 impl LoadedModel {
@@ -144,6 +146,7 @@ impl LoadedModel {
             allow_directml,
             provider_note,
             input_is_f16,
+            targets: spec.targets,
         })
     }
 
@@ -681,12 +684,31 @@ fn main() {
                 );
                 break;
             }
-            WorkerRequest::Tag { id, path } => {
+            WorkerRequest::Tag {
+                id,
+                path,
+                media_kind,
+            } => {
                 let file_name = path
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_string();
+                if !loaded
+                    .iter()
+                    .any(|m| m.preprocess.is_tagger() && m.targets.supports(media_kind))
+                {
+                    send(
+                        &mut out,
+                        &WorkerResponse::Ok {
+                            id,
+                            file_name,
+                            rating: None,
+                            tags: Vec::new(),
+                        },
+                    );
+                    continue;
+                }
                 let frames = match decode_frames_for_request(&path, video_keyframes, decode_edge) {
                     Ok(f) => f,
                     Err(msg) => {
@@ -717,7 +739,7 @@ fn main() {
                 'frames: for frame in &frames {
                     let mut per_model_results = Vec::new();
                     for model in &mut loaded {
-                        if !model.preprocess.is_tagger() {
+                        if !model.preprocess.is_tagger() || !model.targets.supports(media_kind) {
                             continue;
                         }
                         let (shape, data) = match preprocess_rgba(

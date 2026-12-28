@@ -11,25 +11,27 @@ use seiri_core::{
     ExecutionProvider, Group, MediaItem, MediaKind, QueryExpr, Settings, TagCategory, TagSource,
 };
 use seiri_db::{
-    DuplicateItem, ExactDuplicateGroup, FolderCoverage, FolderDirectoryTree, FolderRecord,
-    LibraryCounts, LibraryDb, NearDuplicateGroup, SimilarImageGroup, SmartAlbumQuery,
-    SmartAlbumSummary, TagExplorerRow, TagFailureRecord, TagHit, TagLink, TagSuggestion,
-    TaggingDashboardItem, TaggingListFilter,
+    CaptionKind, DuplicateItem, ExactDuplicateGroup, FolderCoverage, FolderDirectoryTree,
+    FolderRecord, LibraryCounts, LibraryDb, MediaCaptionRecord, NearDuplicateGroup,
+    SimilarImageGroup, SmartAlbumQuery, SmartAlbumSummary, TagExplorerRow, TagFailureRecord,
+    TagHit, TagLink, TagSuggestion, TaggingDashboardItem, TaggingListFilter,
 };
 use seiri_media::{
     ConfirmedPermanent, DEFAULT_DEBOUNCE, DeleteMode, DeleteReport, LibraryChange, LibraryWatcher,
     ScanProgress, ScanReport, ScanRoot, SidecarTag, TrashLayout, compute_dhash_for_media,
     delete_paths, is_file_corrupt_or_unreadable, is_screenshot_candidate, open_path,
     read_exif_summary, read_sidecar, recycle_empty_directories, recycle_media_with_sidecars,
-    resolve_media_path, reveal_path, scan_filesystem_cleanup, scan_roots_with_progress,
-    sidecar_path_for, write_sidecar,
+    remove_seiri_entry, resolve_media_path, reveal_path, scan_filesystem_cleanup,
+    scan_roots_with_progress, seiri_sidecar_path_for, sidecar_path_for, upsert_seiri_caption,
+    upsert_seiri_transcript, write_sidecar,
 };
-use seiri_tagger::catalog::PreprocessKind;
+use seiri_tagger::catalog::{MediaTargets, PreprocessKind, TagMediaKind};
 use seiri_tagger::labels::TagThresholdConfig;
 use seiri_tagger::models_directory;
 use seiri_tagger::protocol::{HelloModelSpec, WorkerRequest};
 use seiri_tagger::queue::{TagPriority, TagWorkItem};
 use seiri_tagger::supervisor::{WorkerSupervisor, resolve_worker_exe_path};
+use seiri_tagger::vlm_whisper::current_utc_iso_string;
 
 use crate::state::{
     NavSection, TabState, build_query_expr_with_chips, sort_and_group_items_with_seed,
@@ -362,9 +364,10 @@ pub struct InspectorData {
     pub tags: Vec<TagLink>,
     pub exif: Vec<(String, String)>,
     pub sidecar: Option<(PathBuf, Vec<SidecarTag>)>,
+    pub captions: Vec<MediaCaptionRecord>,
 }
 
-/// Load tags, EXIF metadata, and sidecar `.txt` tags off the UI thread.
+/// Load tags, EXIF metadata, sidecar `.txt` tags, and cached captions/transcripts off the UI thread.
 pub fn load_item_inspector(
     db_path: &Path,
     media_id: i64,
@@ -372,13 +375,100 @@ pub fn load_item_inspector(
 ) -> Result<InspectorData, String> {
     let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
     let tags = db.tags_for(media_id).map_err(|err| err.to_string())?;
+    let captions = db
+        .list_media_captions(media_id)
+        .map_err(|err| err.to_string())?;
     let exif = abs_path.map(read_exif_summary).unwrap_or_default();
     let sidecar = abs_path.and_then(|p| read_media_sidecar(p).ok());
     Ok(InspectorData {
         tags,
         exif,
         sidecar,
+        captions,
     })
+}
+
+fn current_seiri_mtime(media_abs: &Path) -> Option<String> {
+    let p = seiri_sidecar_path_for(media_abs);
+    let m = std::fs::metadata(p).ok()?.modified().ok()?;
+    let d = m.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(seiri_tagger::vlm_whisper::format_unix_utc(d.as_secs()))
+}
+
+/// Save a generated or manually edited caption/transcript atomically to `<stem>.seiri.json`
+/// and update `library.db`'s `media_captions` cache immediately.
+///
+/// Empty or whitespace-only text removes the entry.
+pub fn save_item_caption_or_transcript(
+    db_path: &Path,
+    media_abs: &Path,
+    record: &MediaCaptionRecord,
+) -> Result<Vec<MediaCaptionRecord>, String> {
+    let trimmed = record.text.trim();
+    if trimmed.is_empty() {
+        return delete_item_caption_or_transcript(
+            db_path,
+            media_abs,
+            record.media_id,
+            &record.model_id,
+            record.kind,
+        );
+    }
+    let updated_at = if record.updated_at.trim().is_empty() {
+        current_utc_iso_string()
+    } else {
+        record.updated_at.clone()
+    };
+    match record.kind {
+        CaptionKind::Caption => {
+            upsert_seiri_caption(media_abs, &record.model_id, trimmed, &updated_at)
+                .map_err(|e| e.to_string())?;
+        }
+        CaptionKind::Transcript => {
+            upsert_seiri_transcript(
+                media_abs,
+                &record.model_id,
+                trimmed,
+                record.lang.as_deref(),
+                &updated_at,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    let db = LibraryDb::open(db_path).map_err(|e| e.to_string())?;
+    db.upsert_media_caption(&MediaCaptionRecord {
+        media_id: record.media_id,
+        model_id: record.model_id.clone(),
+        kind: record.kind,
+        text: trimmed.to_string(),
+        lang: record.lang.clone(),
+        updated_at,
+    })
+    .map_err(|e| e.to_string())?;
+    let mtime = current_seiri_mtime(media_abs);
+    db.set_seiri_mtime(record.media_id, mtime.as_deref())
+        .map_err(|e| e.to_string())?;
+    db.list_media_captions(record.media_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Remove one model's caption/transcript entry from `<stem>.seiri.json` and `library.db`.
+pub fn delete_item_caption_or_transcript(
+    db_path: &Path,
+    media_abs: &Path,
+    media_id: i64,
+    model_id: &str,
+    kind: CaptionKind,
+) -> Result<Vec<MediaCaptionRecord>, String> {
+    remove_seiri_entry(media_abs, model_id, kind == CaptionKind::Transcript)
+        .map_err(|e| e.to_string())?;
+    let db = LibraryDb::open(db_path).map_err(|e| e.to_string())?;
+    db.delete_media_caption(media_id, model_id, kind)
+        .map_err(|e| e.to_string())?;
+    let mtime = current_seiri_mtime(media_abs);
+    db.set_seiri_mtime(media_id, mtime.as_deref())
+        .map_err(|e| e.to_string())?;
+    db.list_media_captions(media_id).map_err(|e| e.to_string())
 }
 
 /// Add a `source = 'manual'` tag across `media_ids` (`M5-T02`).
@@ -587,11 +677,13 @@ pub fn collect_untagged_work_items(db_path: &Path) -> Result<Vec<TagWorkItem>, S
         .into_iter()
         .filter_map(|item| {
             let abs = abs_path_for(&item, &roots)?;
+            let media_kind = TagMediaKind::from_ext_and_kind(&item.ext, item.kind);
             Some(TagWorkItem {
                 media_id: item.id,
                 path: abs,
                 display_name: item.file_name,
                 priority: TagPriority::Normal,
+                media_kind,
             })
         })
         .collect())
@@ -622,11 +714,13 @@ fn collect_work_items_from_db(
             continue;
         }
         if let Some(abs) = abs_path_for(&item, &roots) {
+            let media_kind = TagMediaKind::from_ext_and_kind(&item.ext, item.kind);
             out.push(TagWorkItem {
                 media_id: item.id,
                 path: abs,
                 display_name: item.file_name,
                 priority,
+                media_kind,
             });
         }
     }
@@ -1440,11 +1534,13 @@ pub fn collect_missing_clip_work_items(
         .filter(|item| !existing.contains(&item.id))
         .filter_map(|item| {
             let abs = abs_path_for(&item, &roots)?;
+            let media_kind = TagMediaKind::from_ext_and_kind(&item.ext, item.kind);
             Some(TagWorkItem {
                 media_id: item.id,
                 path: abs,
                 display_name: item.file_name,
                 priority: TagPriority::Normal,
+                media_kind,
             })
         })
         .collect())
@@ -1476,6 +1572,7 @@ pub fn ensure_clip_embedding_for_item(
                 id: clip_model_id.to_string(),
                 preprocess: PreprocessKind::Clip224,
                 thresholds: TagThresholdConfig::default(),
+                targets: MediaTargets::image_and_video(),
             }],
         };
         let cancel = std::sync::atomic::AtomicBool::new(false);
@@ -1961,6 +2058,75 @@ mod tests {
             &mut settings.library.roots,
             &snap.folders
         ));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn inspector_caption_save_writes_seiri_json_and_survives_db_rebuild() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("seiri-cap-save-{nanos}"));
+        let root = dir.join("art");
+        std::fs::create_dir_all(&root).unwrap();
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let img = root.join("scene.png");
+        std::fs::write(&img, PNG_1X1).unwrap();
+
+        let db1_path = dir.join("lib1.db");
+        let root_str = root.display().to_string();
+        rescan_roots(&db1_path, std::slice::from_ref(&root_str)).unwrap();
+        let db1 = LibraryDb::open(&db1_path).unwrap();
+        let row1 = db1.media_by_path("scene.png").unwrap().unwrap();
+        drop(db1);
+
+        let caps = save_item_caption_or_transcript(
+            &db1_path,
+            &img,
+            &MediaCaptionRecord {
+                media_id: row1.id,
+                model_id: "toriigate-0.5".to_string(),
+                kind: CaptionKind::Caption,
+                text: "moonlit rooftop".to_string(),
+                lang: None,
+                updated_at: "2026-12-28T10:00:00Z".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(caps.len(), 1);
+        assert!(seiri_sidecar_path_for(&img).is_file());
+
+        let caps2 = save_item_caption_or_transcript(
+            &db1_path,
+            &img,
+            &MediaCaptionRecord {
+                media_id: row1.id,
+                model_id: "qwen3-vl-8b-abliterated".to_string(),
+                kind: CaptionKind::Caption,
+                text: "second model view".to_string(),
+                lang: None,
+                updated_at: "2026-12-28T10:01:00Z".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(caps2.len(), 2);
+
+        // Rebuild a completely fresh DB and ensure both captions return from `.seiri.json`.
+        let db2_path = dir.join("lib2.db");
+        rescan_roots(&db2_path, std::slice::from_ref(&root_str)).unwrap();
+        let db2 = LibraryDb::open(&db2_path).unwrap();
+        let row2 = db2.media_by_path("scene.png").unwrap().unwrap();
+        drop(db2);
+        let insp = load_item_inspector(&db2_path, row2.id, Some(&img)).unwrap();
+        assert_eq!(insp.captions.len(), 2);
 
         let _ = std::fs::remove_dir_all(dir);
     }

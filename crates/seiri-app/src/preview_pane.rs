@@ -8,13 +8,17 @@ use gpui::{
     Role, StatefulInteractiveElement, Styled, StyledImage as _, Window, canvas, div, hsla, img, px,
 };
 use seiri_core::{MediaItem, MediaKind, QuickAction, Rating, TagCategory};
-use seiri_db::TagLink;
-use seiri_ui::input::Input;
+use seiri_db::{CaptionKind, MediaCaptionRecord, TagLink};
+use seiri_tagger::catalog::{TagMediaKind, is_model_installed, merged_catalog};
+use seiri_tagger::models_directory;
+use seiri_ui::input::{Input, Textarea};
 use seiri_ui::scrollbar::{Scrollbar, ScrollbarMode};
 use seiri_ui::tokens::{BORDER, icon, radius};
 use seiri_ui::{FluentBuilder as _, Icon, IconName, Palette, h_flex, v_flex};
 
+use crate::menu::{MenuItem, OpenMenu};
 use crate::quick_actions;
+use crate::settings_view::SettingsSection;
 use crate::shell::{SeiriShell, category_color};
 use crate::video_host;
 use seiri_app::gallery_layout::format_duration;
@@ -409,6 +413,570 @@ fn render_quick_action_row(
     row.into_any_element()
 }
 
+fn friendly_model_label(
+    model_id: &str,
+    catalog: &[seiri_tagger::catalog::ModelCatalogEntry],
+) -> String {
+    if model_id.eq_ignore_ascii_case("manual") {
+        return "Manual note".to_string();
+    }
+    if let Some(entry) = catalog.iter().find(|m| m.id.eq_ignore_ascii_case(model_id)) {
+        return entry.display_name.clone();
+    }
+    model_id.to_string()
+}
+
+fn render_caption_editor_box(
+    shell: &SeiriShell,
+    kind: CaptionKind,
+    p: &Palette,
+    cx: &mut Context<SeiriShell>,
+) -> AnyElement {
+    let ns = match kind {
+        CaptionKind::Caption => "cap",
+        CaptionKind::Transcript => "tr",
+    };
+    v_flex()
+        .gap(px(6.))
+        .p(px(8.))
+        .rounded(radius::SMALL)
+        .bg(p.card_bg.opacity(0.75))
+        .border(BORDER)
+        .border_color(p.accent.opacity(0.65))
+        .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+            if ev.keystroke.key == "escape" {
+                this.cancel_preview_caption_edit(cx);
+            }
+        }))
+        .child(Textarea::dialog(
+            &shell.preview_caption_input,
+            noop_ctx_menu,
+            p.hover,
+            None,
+        ))
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child("Ctrl+Enter to save"),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id(("pv-cap-cancel", if ns == "cap" { 1u64 } else { 2u64 }))
+                                .role(Role::Button)
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(radius::SMALL)
+                                .border(BORDER)
+                                .border_color(p.border)
+                                .bg(p.hover)
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.pressed))
+                                .child("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_preview_caption_edit(cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(("pv-cap-save", if ns == "cap" { 1u64 } else { 2u64 }))
+                                .role(Role::Button)
+                                .h(px(24.))
+                                .px(px(10.))
+                                .rounded(radius::SMALL)
+                                .bg(p.accent)
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(p.accent_text)
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .child("Save")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.commit_preview_caption_edit(window, cx);
+                                })),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_captions_card(
+    shell: &SeiriShell,
+    item: &MediaItem,
+    abs_path: Option<&std::path::Path>,
+    all_entries: &[MediaCaptionRecord],
+    card_kind: CaptionKind,
+    p: &Palette,
+    cx: &mut Context<SeiriShell>,
+) -> AnyElement {
+    let entries: Vec<&MediaCaptionRecord> =
+        all_entries.iter().filter(|e| e.kind == card_kind).collect();
+    let item_id = item.id;
+    let media_kind = TagMediaKind::from_ext_and_kind(&item.ext, item.kind);
+    let data_dir = seiri_app::data_directory();
+    let models_dir = models_directory(&data_dir);
+    let catalog = merged_catalog(&shell.settings.tagger.custom_models);
+
+    let compatible_installed: Vec<seiri_tagger::catalog::ModelCatalogEntry> = catalog
+        .iter()
+        .filter(|m| {
+            let role_ok = match card_kind {
+                CaptionKind::Caption => m.is_captioner(),
+                CaptionKind::Transcript => m.is_transcriber(),
+            };
+            role_ok && m.supports_media(media_kind) && is_model_installed(&models_dir, m)
+        })
+        .cloned()
+        .collect();
+
+    let card_title = match card_kind {
+        CaptionKind::Caption => {
+            if entries.is_empty() {
+                "Captions".to_string()
+            } else {
+                format!("Captions ({})", entries.len())
+            }
+        }
+        CaptionKind::Transcript => {
+            if entries.is_empty() {
+                "Transcript".to_string()
+            } else {
+                format!("Transcript ({})", entries.len())
+            }
+        }
+    };
+    let run_label = match card_kind {
+        CaptionKind::Caption => "Run Captioner",
+        CaptionKind::Transcript => "Transcribe",
+    };
+    let id_base: u64 = match card_kind {
+        CaptionKind::Caption => 101,
+        CaptionKind::Transcript => 202,
+    };
+
+    let existing_manual_text = entries
+        .iter()
+        .find(|e| e.model_id.eq_ignore_ascii_case("manual"))
+        .map(|e| e.text.clone())
+        .unwrap_or_default();
+
+    let is_busy = shell.tagger_ui.active_vlm_whisper_label.is_some();
+    let picker_bounds = shell.preview_caption_picker_bounds.clone();
+    let picker_paint = picker_bounds.clone();
+    let abs_owned = abs_path.map(std::path::Path::to_path_buf);
+
+    let mut card = v_flex()
+        .flex_shrink_0()
+        .gap(px(8.))
+        .p(px(10.))
+        .rounded(radius::MEDIUM)
+        .bg(p.tile_bg)
+        .border(BORDER)
+        .border_color(p.border)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(p.text_secondary)
+                        .child(card_title),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(5.))
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .id(("pv-cap-add", id_base))
+                                .role(Role::Button)
+                                .h(px(22.))
+                                .px(px(7.))
+                                .gap(px(3.))
+                                .items_center()
+                                .rounded(radius::SMALL)
+                                .border(BORDER)
+                                .border_color(p.border)
+                                .bg(p.hover.opacity(0.65))
+                                .text_xs()
+                                .text_color(p.text)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.hover))
+                                .child(
+                                    Icon::new(IconName::Plus)
+                                        .size(icon::XS)
+                                        .text_color(p.accent),
+                                )
+                                .child("Add")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.begin_preview_caption_edit(
+                                        MediaCaptionRecord {
+                                            media_id: item_id,
+                                            model_id: "manual".to_string(),
+                                            kind: card_kind,
+                                            text: existing_manual_text.clone(),
+                                            lang: None,
+                                            updated_at: String::new(),
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            h_flex()
+                                .id(("pv-cap-run", id_base))
+                                .role(Role::Button)
+                                .relative()
+                                .h(px(22.))
+                                .px(px(7.))
+                                .gap(px(4.))
+                                .items_center()
+                                .rounded(radius::SMALL)
+                                .border(BORDER)
+                                .border_color(if compatible_installed.is_empty() {
+                                    p.border
+                                } else {
+                                    p.selection_border
+                                })
+                                .bg(if compatible_installed.is_empty() {
+                                    p.hover.opacity(0.55)
+                                } else {
+                                    p.selection
+                                })
+                                .text_xs()
+                                .text_color(if is_busy {
+                                    p.text_tertiary
+                                } else if compatible_installed.is_empty() {
+                                    p.text_secondary
+                                } else {
+                                    p.accent
+                                })
+                                .when(!is_busy && abs_owned.is_some(), |d| {
+                                    let models = compatible_installed.clone();
+                                    let media_p = abs_owned.clone();
+                                    d.cursor_pointer().hover(|s| s.bg(p.hover)).on_click(
+                                        cx.listener(move |this, _, window, cx| {
+                                            let Some(path) = media_p.clone() else {
+                                                return;
+                                            };
+                                            if models.is_empty() {
+                                                this.status_notice = Some(match card_kind {
+                                                    CaptionKind::Caption => {
+                                                        "Download a captioner model under Settings → Tagging & Models".to_string()
+                                                    }
+                                                    CaptionKind::Transcript => {
+                                                        "Download Whisper under Settings → Tagging & Models".to_string()
+                                                    }
+                                                });
+                                                this.open_settings_section(
+                                                    SettingsSection::Tagging,
+                                                    window,
+                                                    cx,
+                                                );
+                                                return;
+                                            }
+                                            if models.len() == 1 {
+                                                let m = models[0].clone();
+                                                match card_kind {
+                                                    CaptionKind::Caption => {
+                                                        this.run_captioner_on_item(
+                                                            item_id,
+                                                            path,
+                                                            media_kind,
+                                                            m,
+                                                            cx,
+                                                        );
+                                                    }
+                                                    CaptionKind::Transcript => {
+                                                        this.run_transcriber_on_item(
+                                                            item_id, path, m, cx,
+                                                        );
+                                                    }
+                                                }
+                                            } else {
+                                                let b = picker_bounds.get();
+                                                let pos = gpui::point(b.left(), b.bottom() + px(4.));
+                                                let entity = cx.entity().downgrade();
+                                                let items = models
+                                                    .iter()
+                                                    .map(|m| {
+                                                        let ent = entity.clone();
+                                                        let mdl = m.clone();
+                                                        let p_clone = path.clone();
+                                                        MenuItem::action(
+                                                            m.display_name.clone(),
+                                                            None,
+                                                            move |_, cx| {
+                                                                let _ = ent.update(cx, |shell, cx| {
+                                                                    match card_kind {
+                                                                        CaptionKind::Caption => {
+                                                                            shell.run_captioner_on_item(
+                                                                                item_id,
+                                                                                p_clone.clone(),
+                                                                                media_kind,
+                                                                                mdl.clone(),
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                        CaptionKind::Transcript => {
+                                                                            shell.run_transcriber_on_item(
+                                                                                item_id,
+                                                                                p_clone.clone(),
+                                                                                mdl.clone(),
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                });
+                                                            },
+                                                        )
+                                                    })
+                                                    .collect();
+                                                this.open_popover = None;
+                                                this.open_menu = Some(
+                                                    OpenMenu::new(pos, items).with_width(px(210.)),
+                                                );
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                })
+                                .child(
+                                    canvas(move |b, _, _| picker_paint.set(b), |_, _, _, _| {})
+                                        .absolute()
+                                        .inset_0(),
+                                )
+                                .child(Icon::new(match card_kind {
+                                    CaptionKind::Caption => IconName::Sparkles,
+                                    CaptionKind::Transcript => IconName::Mic,
+                                })
+                                .size(icon::XS))
+                                .child(run_label),
+                        ),
+                ),
+        );
+
+    let active_edit = shell
+        .preview_caption_editing
+        .as_ref()
+        .filter(|(id, _, k)| *id == item_id && *k == card_kind)
+        .map(|(_, mid, _)| mid.clone());
+
+    let editing_existing = active_edit
+        .as_ref()
+        .is_some_and(|mid| entries.iter().any(|e| e.model_id == *mid));
+
+    if let Some(ref _new_mid) = active_edit
+        && !editing_existing
+    {
+        card = card.child(render_caption_editor_box(shell, card_kind, p, cx));
+    }
+
+    if entries.is_empty() && active_edit.is_none() {
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .child(match card_kind {
+                    CaptionKind::Caption => "No captions yet. Run a captioner or click + Add.",
+                    CaptionKind::Transcript => "No transcript yet. Click Transcribe or + Add.",
+                }),
+        );
+        return card.into_any_element();
+    }
+
+    for entry in entries {
+        let is_editing_this = active_edit
+            .as_deref()
+            .is_some_and(|mid| mid == entry.model_id);
+        let badge_name = friendly_model_label(&entry.model_id, &catalog);
+        let date_short = if entry.updated_at.len() >= 10 {
+            entry.updated_at[..10].to_string()
+        } else {
+            entry.updated_at.clone()
+        };
+        let entry_key = gpui::SharedString::from(format!(
+            "{}:{}:{}",
+            item_id,
+            card_kind.as_str(),
+            entry.model_id
+        ));
+        let text_copy = entry.text.clone();
+        let text_edit = entry.text.clone();
+        let model_edit = entry.model_id.clone();
+        let lang_edit = entry.lang.clone();
+        let model_del = entry.model_id.clone();
+
+        let mut box_entry = v_flex()
+            .gap(px(5.))
+            .p(px(8.))
+            .rounded(radius::SMALL)
+            .bg(p.card_bg.opacity(0.65))
+            .border(BORDER)
+            .border_color(p.divider)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        h_flex()
+                            .gap(px(5.))
+                            .items_center()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(radius::SMALL)
+                                    .bg(p.selection)
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(p.accent)
+                                    .truncate()
+                                    .child(badge_name),
+                            )
+                            .when_some(entry.lang.as_ref(), |d, lang| {
+                                d.child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(radius::SMALL)
+                                        .bg(p.hover)
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .child(lang.to_ascii_uppercase()),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .child(date_short),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(2.))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id((entry_key.clone(), 1))
+                                    .role(Role::Button)
+                                    .aria_label("Copy text")
+                                    .size(px(22.))
+                                    .rounded(radius::SMALL)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.hover))
+                                    .tooltip(|_, cx| seiri_ui::tooltip::label("Copy", cx))
+                                    .child(
+                                        Icon::new(IconName::Copy)
+                                            .size(icon::XS)
+                                            .text_color(p.text_secondary),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            text_copy.clone(),
+                                        ));
+                                        this.status_notice =
+                                            Some("Copied to clipboard".to_string());
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id((entry_key.clone(), 2))
+                                    .role(Role::Button)
+                                    .aria_label("Edit text")
+                                    .size(px(22.))
+                                    .rounded(radius::SMALL)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.hover))
+                                    .tooltip(|_, cx| seiri_ui::tooltip::label("Edit", cx))
+                                    .child(
+                                        Icon::new(IconName::Pencil)
+                                            .size(icon::XS)
+                                            .text_color(p.text_secondary),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.begin_preview_caption_edit(
+                                            MediaCaptionRecord {
+                                                media_id: item_id,
+                                                model_id: model_edit.clone(),
+                                                kind: card_kind,
+                                                text: text_edit.clone(),
+                                                lang: lang_edit.clone(),
+                                                updated_at: String::new(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id((entry_key, 3))
+                                    .role(Role::Button)
+                                    .aria_label("Delete entry")
+                                    .size(px(22.))
+                                    .rounded(radius::SMALL)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.hover))
+                                    .tooltip(|_, cx| seiri_ui::tooltip::label("Delete", cx))
+                                    .child(
+                                        Icon::new(IconName::Trash)
+                                            .size(icon::XS)
+                                            .text_color(p.text_tertiary),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_preview_caption_entry(
+                                            item_id,
+                                            model_del.clone(),
+                                            card_kind,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    ),
+            );
+
+        if is_editing_this {
+            box_entry = box_entry.child(render_caption_editor_box(shell, card_kind, p, cx));
+        } else {
+            box_entry =
+                box_entry.child(div().text_xs().text_color(p.text).child(entry.text.clone()));
+        }
+        card = card.child(box_entry);
+    }
+
+    card.into_any_element()
+}
+
 fn render_single_inspector(
     shell: &mut SeiriShell,
     item: &MediaItem,
@@ -683,6 +1251,26 @@ fn render_single_inspector(
             p,
             cx,
         ))
+        .child(render_captions_card(
+            shell,
+            item,
+            abs.as_deref(),
+            &inspector.captions,
+            CaptionKind::Caption,
+            p,
+            cx,
+        ))
+        .when(item.kind == MediaKind::Video, |d| {
+            d.child(render_captions_card(
+                shell,
+                item,
+                abs.as_deref(),
+                &inspector.captions,
+                CaptionKind::Transcript,
+                p,
+                cx,
+            ))
+        })
         .child(details_box);
 
     div()

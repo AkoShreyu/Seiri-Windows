@@ -1,11 +1,229 @@
-//! Danbooru `.txt` sidecars next to a media file.
+//! Danbooru `.txt` sidecars and `.seiri.json` caption/transcript sidecars next to media files.
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use seiri_core::{TagCategory, normalize_tag_name};
+use serde::{Deserialize, Serialize};
 
 use crate::error::MediaError;
+
+/// Current `.seiri.json` schema version.
+pub const SEIRI_SIDECAR_VERSION: u32 = 1;
+
+static SIDECAR_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// One model caption stored in `<stem>.seiri.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeiriCaptionEntry {
+    pub text: String,
+    pub updated_at: String,
+}
+
+/// One model transcript stored in `<stem>.seiri.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeiriTranscriptEntry {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    pub updated_at: String,
+}
+
+/// Portable, per-media metadata sidecar stored alongside media as `<stem>.seiri.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeiriMetadataSidecar {
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub captions: BTreeMap<String, SeiriCaptionEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub transcripts: BTreeMap<String, SeiriTranscriptEntry>,
+}
+
+impl Default for SeiriMetadataSidecar {
+    fn default() -> Self {
+        Self {
+            version: SEIRI_SIDECAR_VERSION,
+            captions: BTreeMap::new(),
+            transcripts: BTreeMap::new(),
+        }
+    }
+}
+
+/// Return `<stem>.seiri.json` next to `media_path` (strips Windows `\\?\` prefix).
+#[must_use]
+pub fn seiri_sidecar_path_for(media_path: &Path) -> PathBuf {
+    let clean = seiri_core::strip_verbatim_path(media_path);
+    clean.with_extension("seiri.json")
+}
+
+/// Return the relative unix `.seiri.json` sidecar path matching `rel_path`.
+#[must_use]
+pub fn seiri_sidecar_rel_for(rel_path: &str) -> String {
+    let normalized = rel_path.replace('\\', "/");
+    let slash = normalized.rfind('/');
+    let dot = normalized.rfind('.');
+    match (slash, dot) {
+        (Some(s), Some(d)) if d > s + 1 => format!("{}.seiri.json", &normalized[..d]),
+        (None, Some(d)) if d > 0 => format!("{}.seiri.json", &normalized[..d]),
+        _ => format!("{normalized}.seiri.json"),
+    }
+}
+
+/// Read `<stem>.seiri.json` from `sidecar_path`.
+///
+/// # Errors
+///
+/// Returns an I/O error or invalid JSON error when the file cannot be read or parsed.
+pub fn read_seiri_sidecar(sidecar_path: &Path) -> Result<SeiriMetadataSidecar, MediaError> {
+    let text = fs::read_to_string(sidecar_path)?;
+    serde_json::from_str::<SeiriMetadataSidecar>(&text)
+        .map_err(|err| MediaError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err)))
+}
+
+/// Read `<stem>.seiri.json` if it exists, otherwise return an empty v1 [`SeiriMetadataSidecar`].
+///
+/// # Errors
+///
+/// Returns I/O/JSON errors except `NotFound`.
+pub fn read_seiri_sidecar_or_default(
+    sidecar_path: &Path,
+) -> Result<SeiriMetadataSidecar, MediaError> {
+    match fs::read_to_string(sidecar_path) {
+        Ok(text) => serde_json::from_str::<SeiriMetadataSidecar>(&text).map_err(|err| {
+            MediaError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(SeiriMetadataSidecar::default())
+        }
+        Err(err) => Err(MediaError::Io(err)),
+    }
+}
+
+/// Atomically write `doc` to `<stem>.seiri.json` next to `media_path` using a sibling temp file + rename.
+///
+/// # Errors
+///
+/// Returns [`MediaError`] on serialization or filesystem failure.
+pub fn write_seiri_sidecar_atomic(
+    media_path: &Path,
+    doc: &SeiriMetadataSidecar,
+) -> Result<PathBuf, MediaError> {
+    let target = seiri_sidecar_path_for(media_path);
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(doc)
+        .map_err(|err| MediaError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err)))?;
+    let seq = SIDECAR_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.tmp.{}.{}",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("meta.seiri.json"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = target.with_file_name(tmp_name);
+    {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(json.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+    }
+    if let Err(err) = fs::rename(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(MediaError::Io(err));
+    }
+    Ok(target)
+}
+
+/// Upsert one caption entry in `<stem>.seiri.json` without touching captions/transcripts from other models.
+///
+/// # Errors
+///
+/// Propagates I/O and JSON errors.
+pub fn upsert_seiri_caption(
+    media_path: &Path,
+    model_id: &str,
+    text: &str,
+    updated_at: &str,
+) -> Result<SeiriMetadataSidecar, MediaError> {
+    let target = seiri_sidecar_path_for(media_path);
+    let mut doc = read_seiri_sidecar_or_default(&target)?;
+    doc.version = SEIRI_SIDECAR_VERSION;
+    doc.captions.insert(
+        model_id.to_string(),
+        SeiriCaptionEntry {
+            text: text.to_string(),
+            updated_at: updated_at.to_string(),
+        },
+    );
+    write_seiri_sidecar_atomic(media_path, &doc)?;
+    Ok(doc)
+}
+
+/// Upsert one transcript entry in `<stem>.seiri.json` without touching captions/transcripts from other models.
+///
+/// # Errors
+///
+/// Propagates I/O and JSON errors.
+pub fn upsert_seiri_transcript(
+    media_path: &Path,
+    model_id: &str,
+    text: &str,
+    lang: Option<&str>,
+    updated_at: &str,
+) -> Result<SeiriMetadataSidecar, MediaError> {
+    let target = seiri_sidecar_path_for(media_path);
+    let mut doc = read_seiri_sidecar_or_default(&target)?;
+    doc.version = SEIRI_SIDECAR_VERSION;
+    doc.transcripts.insert(
+        model_id.to_string(),
+        SeiriTranscriptEntry {
+            text: text.to_string(),
+            lang: lang.map(str::to_string),
+            updated_at: updated_at.to_string(),
+        },
+    );
+    write_seiri_sidecar_atomic(media_path, &doc)?;
+    Ok(doc)
+}
+
+/// Remove one model's caption or transcript entry from `<stem>.seiri.json` (removing the file if empty).
+///
+/// # Errors
+///
+/// Propagates I/O and JSON errors.
+pub fn remove_seiri_entry(
+    media_path: &Path,
+    model_id: &str,
+    is_transcript: bool,
+) -> Result<SeiriMetadataSidecar, MediaError> {
+    let target = seiri_sidecar_path_for(media_path);
+    let mut doc = read_seiri_sidecar_or_default(&target)?;
+    if is_transcript {
+        doc.transcripts.remove(model_id);
+    } else {
+        doc.captions.remove(model_id);
+    }
+    if doc.captions.is_empty() && doc.transcripts.is_empty() {
+        match fs::remove_file(&target) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(MediaError::Io(err)),
+        }
+    } else {
+        write_seiri_sidecar_atomic(media_path, &doc)?;
+    }
+    Ok(doc)
+}
 
 /// One tag stored in a sidecar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,5 +424,79 @@ mod tests {
         write_sidecar(&path, &tags).unwrap();
         assert_eq!(read_sidecar(&path).unwrap().len(), parsed.len());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn seiri_json_sidecar_preserves_multi_model_entries_and_writes_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "seiri-json-side-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let media = dir.join("clip.mp4");
+        assert_eq!(seiri_sidecar_path_for(&media), dir.join("clip.seiri.json"));
+        assert_eq!(
+            seiri_sidecar_rel_for("folder/clip.mp4"),
+            "folder/clip.seiri.json"
+        );
+
+        let d1 = upsert_seiri_caption(
+            &media,
+            "toriigate-0.5",
+            "anime illustration caption",
+            "2026-12-28T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(d1.captions.len(), 1);
+
+        let d2 = upsert_seiri_caption(
+            &media,
+            "qwen3-vl-8b-abliterated",
+            "qwen detailed caption",
+            "2026-12-28T00:01:00Z",
+        )
+        .unwrap();
+        assert_eq!(d2.captions.len(), 2);
+        assert_eq!(
+            d2.captions["toriigate-0.5"].text,
+            "anime illustration caption"
+        );
+
+        let d3 = upsert_seiri_transcript(
+            &media,
+            "whisper-large-v3-turbo-q5_0",
+            "hello world",
+            Some("en"),
+            "2026-12-28T00:02:00Z",
+        )
+        .unwrap();
+        assert_eq!(d3.captions.len(), 2);
+        assert_eq!(
+            d3.transcripts["whisper-large-v3-turbo-q5_0"]
+                .lang
+                .as_deref(),
+            Some("en")
+        );
+
+        let reread = read_seiri_sidecar(&seiri_sidecar_path_for(&media)).unwrap();
+        assert_eq!(reread, d3);
+
+        // No stray .tmp files left behind.
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        remove_seiri_entry(&media, "toriigate-0.5", false).unwrap();
+        remove_seiri_entry(&media, "qwen3-vl-8b-abliterated", false).unwrap();
+        let after_rm = remove_seiri_entry(&media, "whisper-large-v3-turbo-q5_0", true).unwrap();
+        assert!(after_rm.captions.is_empty());
+        assert!(!seiri_sidecar_path_for(&media).exists());
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

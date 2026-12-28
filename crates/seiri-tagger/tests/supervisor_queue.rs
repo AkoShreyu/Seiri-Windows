@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use seiri_core::{MediaKind, MediaUpsert, Settings, TagCategory, TagSource};
 use seiri_db::{LibraryDb, ScoredTag};
+use seiri_tagger::catalog::TagMediaKind;
 use seiri_tagger::queue::{
     BatchTagConfig, QueuePhase, TagPriority, TagQueueHandle, TagWorkItem, run_clip_embedding_batch,
     run_tagging_batch,
@@ -161,6 +162,7 @@ fn seed_media_rows(db_path: &Path, media_dir: &Path, count: usize) -> Vec<TagWor
                 path: full,
                 display_name: file_name,
                 priority: TagPriority::Normal,
+                media_kind: TagMediaKind::Image,
             });
         }
         Ok(())
@@ -350,12 +352,14 @@ fn queue_supports_pause_resume_priority_cancel_and_clip_batch() {
             path: media_dir.join("item_0001.png"),
             display_name: "item_0001.png".to_string(),
             priority: TagPriority::Normal,
+            media_kind: TagMediaKind::Image,
         },
         TagWorkItem {
             media_id: 2,
             path: media_dir.join("match_target.png"),
             display_name: "match_target.png".to_string(),
             priority: TagPriority::Normal,
+            media_kind: TagMediaKind::Image,
         },
     ];
     let clip_cfg = BatchTagConfig::new(
