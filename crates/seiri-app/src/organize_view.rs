@@ -1336,6 +1336,7 @@ fn render_near_duplicates_list(
                 .child(
                     div()
                         .h_full()
+                        .rounded_full()
                         .w(gpui::relative(scan_pct / 100.0))
                         .bg(p.accent),
                 ),
@@ -1405,7 +1406,13 @@ fn render_near_duplicates_list(
                             .rounded_full()
                             .bg(p.hover)
                             .overflow_hidden()
-                            .child(div().h_full().w(gpui::relative(frac)).bg(p.accent)),
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .w(gpui::relative(frac))
+                                    .bg(p.accent),
+                            ),
                     )
                     .child(
                         canvas(move |b, _, _| track_paint.set(b), |_, _, _, _| {})
@@ -1731,7 +1738,13 @@ fn render_similar_tab(
                 .rounded_full()
                 .bg(p.hover)
                 .overflow_hidden()
-                .child(div().h_full().w(gpui::relative(pct)).bg(p.accent)),
+                .child(
+                    div()
+                        .h_full()
+                        .rounded_full()
+                        .w(gpui::relative(pct))
+                        .bg(p.accent),
+                ),
         );
     }
 
@@ -1799,7 +1812,13 @@ fn render_similar_tab(
                             .rounded_full()
                             .bg(p.hover)
                             .overflow_hidden()
-                            .child(div().h_full().w(gpui::relative(frac)).bg(p.accent)),
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .w(gpui::relative(frac))
+                                    .bg(p.accent),
+                            ),
                     )
                     .child(
                         canvas(move |b, _, _| track_paint.set(b), |_, _, _, _| {})

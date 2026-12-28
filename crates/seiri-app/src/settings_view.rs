@@ -3,10 +3,13 @@
 use std::sync::atomic::Ordering;
 
 use gpui::{
-    AnyElement, AppContext, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Role, StatefulInteractiveElement, Styled, canvas, div, px, rgb,
+    AnyElement, AppContext, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Role, StatefulInteractiveElement, Styled, canvas, div, px, rgb,
 };
-use seiri_core::{ExecutionProvider, QuickAction, UpdateChannel};
+use seiri_core::{
+    BadgeCorner, ExecutionProvider, GallerySettings, QuickAction, SelectionIndicatorStyle,
+    TileCornerRadius, UpdateChannel,
+};
 use seiri_tagger::catalog::{
     ModelCatalogEntry, ModelRole, PreprocessKind, ThresholdPreset, is_model_installed,
     merged_catalog,
@@ -17,13 +20,15 @@ use seiri_tagger::llama_runtime::LlamaInstallPhase;
 use seiri_tagger::models_directory;
 use seiri_tagger::whisper_runtime::WhisperInstallPhase;
 use seiri_ui::input::Input;
+use seiri_ui::palette::wash;
 use seiri_ui::scrollbar::{Scrollbar, ScrollbarMode};
 use seiri_ui::tokens::{BORDER, icon, radius, space, typography};
 use seiri_ui::{BackdropMode, FluentBuilder as _, Icon, IconName, Palette, h_flex, themes, v_flex};
 
 use crate::menu::{MenuItem, OpenMenu};
 use crate::quick_actions;
-use crate::shell::SeiriShell;
+use crate::shell::{SeiriShell, append_tile_corner_overlays};
+use seiri_app::gallery_layout::collect_corner_overlays;
 use seiri_app::state::{format_bytes, format_count};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -225,26 +230,57 @@ fn render_appearance_section(
     let active_backdrop = BackdropMode::parse(&shell.settings.appearance.backdrop);
 
     let system_selected = active_theme.eq_ignore_ascii_case("system");
-    let mut theme_grid = h_flex().flex_wrap().gap(px(8.)).child(theme_chip(
-        "theme-system",
-        "Follow System",
-        [0x101418, 0xF3F3F3, 0x60CDFF],
-        system_selected,
-        p,
-        cx.listener(|this, _, window, cx| this.switch_theme("system".to_string(), window, cx)),
-    ));
+    let (system_palette, _) =
+        themes::resolve_palette("system", BackdropMode::Solid, custom_dir.as_deref());
+
+    let mut dark_cards = Vec::new();
+    let mut light_cards = Vec::new();
     for summary in &all_themes {
         let tid = summary.id.clone();
         let selected = active_theme.eq_ignore_ascii_case(&tid);
-        theme_grid = theme_grid.child(theme_chip(
-            ("theme-chip", seahash_str(&tid)),
+        let (preview_palette, _) =
+            themes::resolve_palette(&tid, BackdropMode::Solid, custom_dir.as_deref());
+        let card = theme_preview_card(
+            ("theme-card", seahash_str(&tid)),
             summary.name.clone(),
-            summary.preview,
+            &preview_palette,
             selected,
             p,
             cx.listener(move |this, _, window, cx| this.switch_theme(tid.clone(), window, cx)),
-        ));
+        );
+        if summary.dark {
+            dark_cards.push(card);
+        } else {
+            light_cards.push(card);
+        }
     }
+
+    let themes_header_row = h_flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .flex_wrap()
+        .child(theme_preview_card(
+            "theme-system",
+            "Follow System",
+            &system_palette,
+            system_selected,
+            p,
+            cx.listener(|this, _, window, cx| this.switch_theme("system".to_string(), window, cx)),
+        ))
+        .when_some(custom_dir, |d, dir| {
+            d.child(action_chip(
+                "open-themes-dir",
+                "Themes Folder",
+                IconName::FolderOpen,
+                false,
+                p,
+                cx.listener(move |this, _, _, cx| {
+                    let _ = std::fs::create_dir_all(&dir);
+                    this.open_or_reveal_dir(dir.clone(), cx);
+                }),
+            ))
+        });
 
     let backdrop_row = h_flex()
         .gap(px(8.))
@@ -260,57 +296,226 @@ fn render_appearance_section(
             )
         }));
 
+    let accent_row = h_flex()
+        .gap(px(8.))
+        .flex_wrap()
+        .items_center()
+        .child(
+            div()
+                .text_xs()
+                .text_color(p.text_secondary)
+                .w(px(88.))
+                .child("Accent Color"),
+        )
+        .child(
+            div()
+                .w(px(220.))
+                .child(Input::new(&shell.accent_input, accent_input_menu)),
+        )
+        .child(action_chip(
+            "apply-accent",
+            "Apply",
+            IconName::Check,
+            false,
+            p,
+            cx.listener(|this, _, window, cx| {
+                let text = this.accent_input.read(cx).value().to_string();
+                this.apply_accent_hex(&text, window, cx);
+            }),
+        ))
+        .child(action_chip(
+            "reset-accent",
+            "System Accent",
+            IconName::RotateCcw,
+            false,
+            p,
+            cx.listener(|this, _, window, cx| {
+                this.accent_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                this.apply_accent_hex("", window, cx);
+            }),
+        ));
+
+    let gallery = shell.settings.gallery.clone();
+    let live_preview = render_gallery_live_preview(&gallery, p, cx);
+
+    let corners_row = setting_control_row(
+        "Rounded corners",
+        h_flex()
+            .gap(px(6.))
+            .flex_wrap()
+            .children(TileCornerRadius::ALL.iter().map(|&r| {
+                choice_pill(
+                    ("tile-radius", r as u64),
+                    r.label(),
+                    gallery.tile_corner_radius == r,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.settings.gallery.tile_corner_radius = r;
+                        this.persist_settings();
+                        cx.notify();
+                    }),
+                )
+            })),
+        p,
+    );
+
+    let selection_row = setting_control_row(
+        "Selection indicator",
+        h_flex()
+            .gap(px(10.))
+            .flex_wrap()
+            .items_center()
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .children(SelectionIndicatorStyle::ALL.iter().map(|&style| {
+                        choice_pill(
+                            ("sel-style", style as u64),
+                            style.label(),
+                            gallery.selection_style == style,
+                            p,
+                            cx.listener(move |this, _, _, cx| {
+                                this.settings.gallery.selection_style = style;
+                                this.persist_settings();
+                                cx.notify();
+                            }),
+                        )
+                    })),
+            )
+            .when(gallery.selection_style.shows_tick(), |d| {
+                d.child(corner_selector_pills(
+                    "sel-corner",
+                    gallery.selection_corner,
+                    p,
+                    cx,
+                    |this, corner| this.settings.gallery.selection_corner = corner,
+                ))
+            }),
+        p,
+    );
+
+    let favorite_row = setting_control_row(
+        "Favorite red heart",
+        h_flex()
+            .gap(px(10.))
+            .flex_wrap()
+            .items_center()
+            .child(on_off_pill(
+                "fav-heart-toggle",
+                gallery.show_favorite_heart,
+                p,
+                cx.listener(|this, _, _, cx| {
+                    this.settings.gallery.show_favorite_heart =
+                        !this.settings.gallery.show_favorite_heart;
+                    this.persist_settings();
+                    cx.notify();
+                }),
+            ))
+            .when(gallery.show_favorite_heart, |d| {
+                d.child(corner_selector_pills(
+                    "fav-corner",
+                    gallery.favorite_corner,
+                    p,
+                    cx,
+                    |this, corner| this.settings.gallery.favorite_corner = corner,
+                ))
+            }),
+        p,
+    );
+
+    let tag_count_row = setting_control_row(
+        "Tag count badge",
+        h_flex()
+            .gap(px(10.))
+            .flex_wrap()
+            .items_center()
+            .child(on_off_pill(
+                "tag-count-toggle",
+                gallery.show_tag_count,
+                p,
+                cx.listener(|this, _, _, cx| {
+                    this.settings.gallery.show_tag_count = !this.settings.gallery.show_tag_count;
+                    this.persist_settings();
+                    cx.notify();
+                }),
+            ))
+            .when(gallery.show_tag_count, |d| {
+                d.child(corner_selector_pills(
+                    "tag-corner",
+                    gallery.tag_count_corner,
+                    p,
+                    cx,
+                    |this, corner| this.settings.gallery.tag_count_corner = corner,
+                ))
+            }),
+        p,
+    );
+
+    let topbar_tint_row = setting_control_row(
+        "Accent-tinted gallery top bar",
+        on_off_pill(
+            "topbar-accent-toggle",
+            gallery.gallery_topbar_accent,
+            p,
+            cx.listener(|this, _, _, cx| {
+                this.settings.gallery.gallery_topbar_accent =
+                    !this.settings.gallery.gallery_topbar_accent;
+                this.persist_settings();
+                cx.notify();
+            }),
+        ),
+        p,
+    );
+
     v_flex()
         .max_w(px(740.))
         .gap(px(14.))
-        .child(section_card("Theme", None, p).child(theme_grid))
-        .child(section_card("Window Material", None, p).child(backdrop_row))
         .child(
-            section_card("Accent Color", None, p).child(
-                h_flex()
-                    .gap(px(8.))
-                    .flex_wrap()
+            section_card(
+                "Themes",
+                Some("Simplified preview of each theme's sidebar, top bar, content surface, tiles, and accent".to_string()),
+                p,
+            )
+            .child(
+                v_flex()
+                    .gap(px(12.))
+                    .child(themes_header_row)
+                    .child(theme_subsection_label("Dark", p))
+                    .child(h_flex().flex_wrap().gap(px(10.)).children(dark_cards))
+                    .child(theme_subsection_label("Light", p))
+                    .child(h_flex().flex_wrap().gap(px(10.)).children(light_cards)),
+            ),
+        )
+        .child(
+            section_card("Window Material", None, p).child(
+                v_flex()
+                    .gap(px(10.))
+                    .child(backdrop_row)
+                    .child(div().w_full().h(px(1.)).bg(p.divider))
+                    .child(accent_row),
+            ),
+        )
+        .child(
+            section_card(
+                "Gallery Appearance",
+                Some("Live preview updates as you customize tile corners, badges, and top bar tint".to_string()),
+                p,
+            )
+            .child(
+                v_flex()
+                    .gap(px(12.))
+                    .child(live_preview)
+                    .child(div().w_full().h(px(1.)).bg(p.divider))
                     .child(
-                        div()
-                            .w(px(260.))
-                            .child(Input::new(&shell.accent_input, accent_input_menu)),
-                    )
-                    .child(action_chip(
-                        "apply-accent",
-                        "Apply",
-                        IconName::Check,
-                        false,
-                        p,
-                        cx.listener(|this, _, window, cx| {
-                            let text = this.accent_input.read(cx).value().to_string();
-                            this.apply_accent_hex(&text, window, cx);
-                        }),
-                    ))
-                    .child(action_chip(
-                        "reset-accent",
-                        "System Accent",
-                        IconName::RotateCcw,
-                        false,
-                        p,
-                        cx.listener(|this, _, window, cx| {
-                            this.accent_input
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                            this.apply_accent_hex("", window, cx);
-                        }),
-                    ))
-                    .when_some(custom_dir, |d, dir| {
-                        d.child(action_chip(
-                            "open-themes-dir",
-                            "Themes Folder",
-                            IconName::FolderOpen,
-                            false,
-                            p,
-                            cx.listener(move |this, _, _, cx| {
-                                let _ = std::fs::create_dir_all(&dir);
-                                this.open_or_reveal_dir(dir.clone(), cx);
-                            }),
-                        ))
-                    }),
+                        v_flex()
+                            .gap(px(8.))
+                            .child(corners_row)
+                            .child(selection_row)
+                            .child(favorite_row)
+                            .child(tag_count_row)
+                            .child(topbar_tint_row),
+                    ),
             ),
         )
         .into_any_element()
@@ -1104,7 +1309,13 @@ fn render_model_row(
                 .rounded_full()
                 .bg(p.hover)
                 .overflow_hidden()
-                .child(div().h_full().w(gpui::relative(frac)).bg(p.accent)),
+                .child(
+                    div()
+                        .h_full()
+                        .w(gpui::relative(frac))
+                        .rounded_full()
+                        .bg(p.accent),
+                ),
         );
     }
     row.into_any_element()
@@ -1158,6 +1369,7 @@ fn render_runtime_progress_row(
                     div()
                         .h_full()
                         .w(gpui::relative(frac.clamp(0.02, 1.0)))
+                        .rounded_full()
                         .bg(p.accent),
                 ),
         )
@@ -2306,7 +2518,13 @@ fn keyframes_slider_row(
                                     .rounded_full()
                                     .bg(p.hover)
                                     .overflow_hidden()
-                                    .child(div().h_full().w(gpui::relative(frac)).bg(p.accent)),
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui::relative(frac))
+                                            .rounded_full()
+                                            .bg(p.accent),
+                                    ),
                             )
                             .child(
                                 canvas(move |b, _, _| track_paint.set(b), |_, _, _, _| {})
@@ -2460,7 +2678,13 @@ fn threshold_slider_row(
                         .rounded_full()
                         .bg(p.hover)
                         .overflow_hidden()
-                        .child(div().h_full().w(gpui::relative(frac)).bg(p.accent)),
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(frac))
+                                .rounded_full()
+                                .bg(p.accent),
+                        ),
                 )
                 .child(
                     canvas(move |b, _, _| track_paint.set(b), |_, _, _, _| {})
@@ -2773,39 +2997,483 @@ pub(crate) fn choice_pill(
         .on_click(on_click)
 }
 
-fn theme_chip(
+fn theme_subsection_label(label: &str, p: &Palette) -> impl IntoElement {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.text_secondary)
+        .child(label.to_string())
+}
+
+fn theme_preview_card(
     id: impl Into<gpui::ElementId>,
     name: impl Into<gpui::SharedString>,
-    preview: [u32; 3],
+    tp: &Palette,
     selected: bool,
     p: &Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
+) -> AnyElement {
     let hover = p.tile_hover;
-    h_flex()
+    let name: gpui::SharedString = name.into();
+    let active_accent = tp.accent;
+
+    v_flex()
         .id(id)
         .role(Role::Button)
-        .h(px(34.))
-        .px(px(10.))
-        .gap(px(8.))
-        .rounded(radius::SMALL)
-        .border(BORDER)
+        .w(px(148.))
+        .p(px(6.))
+        .gap(px(6.))
+        .rounded(radius::MEDIUM)
+        .border(if selected { px(2.) } else { BORDER })
         .border_color(if selected { p.accent } else { p.border })
         .bg(if selected { p.selection } else { p.tile_bg })
-        .text_xs()
-        .text_color(p.text)
         .cursor_pointer()
         .hover(move |s| s.bg(if selected { p.selection } else { hover }))
-        .child(h_flex().gap(px(3.)).children(preview.into_iter().map(|c| {
-            div()
-                .size(px(10.))
-                .rounded_full()
-                .bg(rgb(c))
+        .child(
+            // Simplified Seiri UI mini-mockup using the target theme's real Palette.
+            v_flex()
+                .w_full()
+                .h(px(74.))
+                .rounded(radius::SMALL)
                 .border(BORDER)
-                .border_color(p.border)
-        })))
-        .child(name.into())
+                .border_color(tp.border)
+                .bg(tp.window_bg)
+                .overflow_hidden()
+                .child(
+                    // Mini titlebar with active tab pill + accent dot.
+                    h_flex()
+                        .h(px(14.))
+                        .px(px(5.))
+                        .gap(px(4.))
+                        .items_center()
+                        .bg(tp.titlebar_bg)
+                        .border_b(BORDER)
+                        .border_color(tp.divider)
+                        .child(
+                            h_flex()
+                                .px(px(5.))
+                                .h(px(9.))
+                                .gap(px(3.))
+                                .items_center()
+                                .rounded(px(3.))
+                                .bg(tp.tab_active)
+                                .border(BORDER)
+                                .border_color(tp.border)
+                                .child(div().size(px(4.)).rounded_full().bg(active_accent))
+                                .child(div().w(px(20.)).h(px(2.5)).rounded_full().bg(tp.text)),
+                        )
+                        .child(
+                            div()
+                                .w(px(16.))
+                                .h(px(3.))
+                                .rounded_full()
+                                .bg(tp.text_tertiary),
+                        ),
+                )
+                .child(
+                    // Sidebar strip + main content pane.
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .p(px(4.))
+                        .gap(px(4.))
+                        .child(
+                            v_flex()
+                                .w(px(26.))
+                                .h_full()
+                                .p(px(3.))
+                                .gap(px(3.))
+                                .rounded(px(3.))
+                                .bg(tp.sidebar_bg)
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(5.))
+                                        .rounded(px(2.))
+                                        .bg(tp.selection)
+                                        .border(BORDER)
+                                        .border_color(active_accent),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(16.))
+                                        .h(px(3.))
+                                        .rounded_full()
+                                        .bg(tp.text_tertiary),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(14.))
+                                        .h(px(3.))
+                                        .rounded_full()
+                                        .bg(tp.text_tertiary),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .h_full()
+                                .rounded(px(4.))
+                                .border(BORDER)
+                                .border_color(tp.border)
+                                .bg(tp.content_bg)
+                                .overflow_hidden()
+                                .child(
+                                    h_flex()
+                                        .h(px(11.))
+                                        .px(px(4.))
+                                        .gap(px(3.))
+                                        .items_center()
+                                        .bg(tp.commandbar_bg)
+                                        .border_b(BORDER)
+                                        .border_color(tp.divider)
+                                        .child(
+                                            div().flex_1().h(px(5.)).rounded(px(2.)).bg(tp.tile_bg),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(10.))
+                                                .h(px(5.))
+                                                .rounded(px(2.))
+                                                .bg(active_accent),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .p(px(4.))
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .h_full()
+                                                .rounded(px(3.))
+                                                .bg(tp.tile_bg)
+                                                .border(BORDER)
+                                                .border_color(active_accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .h_full()
+                                                .rounded(px(3.))
+                                                .bg(tp.card_bg)
+                                                .border(BORDER)
+                                                .border_color(tp.border),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .h_full()
+                                                .rounded(px(3.))
+                                                .bg(tp.tile_hover)
+                                                .border(BORDER)
+                                                .border_color(tp.border),
+                                        ),
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            h_flex()
+                .px(px(2.))
+                .items_center()
+                .justify_between()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if selected { p.accent } else { p.text })
+                        .child(name),
+                )
+                .when(selected, |d| {
+                    d.child(
+                        div()
+                            .size(px(15.))
+                            .rounded_full()
+                            .bg(p.accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::Check)
+                                    .size(px(9.5))
+                                    .text_color(rgb(0xFFFFFF)),
+                            ),
+                    )
+                }),
+        )
         .on_click(on_click)
+        .into_any_element()
+}
+
+fn render_gallery_live_preview(
+    gallery: &GallerySettings,
+    p: &Palette,
+    cx: &mut Context<SeiriShell>,
+) -> AnyElement {
+    let topbar_bg = if gallery.gallery_topbar_accent {
+        wash(p.content_bg, p.accent, 0.14)
+    } else {
+        p.commandbar_bg
+    };
+    let topbar_border = if gallery.gallery_topbar_accent {
+        p.selection_border
+    } else {
+        p.divider
+    };
+    let corner_px = gallery.tile_corner_radius.px_value();
+
+    struct PreviewSample<'a> {
+        selected: bool,
+        favorite: bool,
+        tag_count: i64,
+        duration: Option<&'a str>,
+        top_hex: u32,
+        bot_hex: u32,
+    }
+
+    let samples = [
+        PreviewSample {
+            selected: true,
+            favorite: true,
+            tag_count: 14,
+            duration: None,
+            top_hex: 0x334168,
+            bot_hex: 0x5C4878,
+        },
+        PreviewSample {
+            selected: false,
+            favorite: true,
+            tag_count: 8,
+            duration: None,
+            top_hex: 0x6B433B,
+            bot_hex: 0x8F6547,
+        },
+        PreviewSample {
+            selected: false,
+            favorite: false,
+            tag_count: 5,
+            duration: Some("0:32"),
+            top_hex: 0x264D59,
+            bot_hex: 0x3C6B6E,
+        },
+        PreviewSample {
+            selected: false,
+            favorite: false,
+            tag_count: 0,
+            duration: None,
+            top_hex: 0x4A3A59,
+            bot_hex: 0x634B69,
+        },
+    ];
+
+    let mut tiles_row = h_flex().gap(px(10.)).p(px(12.)).items_center();
+    for (idx, sample) in samples.iter().enumerate() {
+        let overlays = collect_corner_overlays(
+            gallery,
+            sample.selected,
+            sample.favorite,
+            sample.tag_count,
+            sample.duration,
+        );
+        let tile_bg = if sample.selected && gallery.selection_style.shows_outline() {
+            p.selection
+        } else {
+            p.tile_bg
+        };
+        let border_color = if sample.selected && gallery.selection_style.shows_outline() {
+            p.accent
+        } else {
+            p.border
+        };
+
+        let tile_inner = v_flex()
+            .size_full()
+            .rounded(px(corner_px))
+            .overflow_hidden()
+            .bg(rgb(sample.top_hex))
+            .child(div().flex_1().w_full().bg(rgb(sample.top_hex)))
+            .child(div().h(px(46.)).w_full().bg(rgb(sample.bot_hex)));
+
+        let tile_with_art = div()
+            .id(("gallery-preview-tile", idx))
+            .relative()
+            .flex_1()
+            .h(px(116.))
+            .rounded(px(corner_px))
+            .bg(tile_bg)
+            .border(
+                if sample.selected && gallery.selection_style.shows_outline() {
+                    px(2.)
+                } else {
+                    BORDER
+                },
+            )
+            .border_color(border_color)
+            .overflow_hidden()
+            .child(tile_inner);
+
+        tiles_row = tiles_row.child(append_tile_corner_overlays(
+            tile_with_art,
+            &overlays,
+            None,
+            true,
+            true,
+            p,
+            cx,
+        ));
+    }
+
+    v_flex()
+        .w_full()
+        .rounded(radius::MEDIUM)
+        .border(BORDER)
+        .border_color(p.border)
+        .bg(p.content_bg)
+        .overflow_hidden()
+        .child(
+            // Mini gallery top bar matching the real gallery top bar styling.
+            h_flex()
+                .h(px(36.))
+                .px(px(10.))
+                .gap(px(8.))
+                .items_center()
+                .bg(topbar_bg)
+                .border_b(BORDER)
+                .border_color(topbar_border)
+                .child(
+                    div()
+                        .size(px(22.))
+                        .rounded(radius::SMALL)
+                        .bg(p.tile_bg)
+                        .border(BORDER)
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(IconName::PanelLeft)
+                                .size(icon::XS)
+                                .text_color(p.text_secondary),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .h(px(24.))
+                        .px(px(8.))
+                        .gap(px(6.))
+                        .items_center()
+                        .rounded(radius::SMALL)
+                        .bg(p.card_bg)
+                        .border(BORDER)
+                        .border_color(p.border)
+                        .child(
+                            Icon::new(IconName::Search)
+                                .size(icon::XS)
+                                .text_color(p.text_tertiary),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_tertiary)
+                                .child("Search tags..."),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .h(px(22.))
+                        .px(px(7.))
+                        .gap(px(4.))
+                        .items_center()
+                        .rounded(radius::SMALL)
+                        .bg(p.tile_bg)
+                        .border(BORDER)
+                        .border_color(p.border)
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child("Date")
+                        .child(Icon::new(IconName::ArrowDown).size(px(10.))),
+                )
+                .child(
+                    div()
+                        .size(px(22.))
+                        .rounded(radius::SMALL)
+                        .bg(p.tile_bg)
+                        .border(BORDER)
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(IconName::SlidersHorizontal)
+                                .size(icon::XS)
+                                .text_color(p.text_secondary),
+                        ),
+                ),
+        )
+        .child(tiles_row)
+        .into_any_element()
+}
+
+fn setting_control_row(label: &str, control: impl IntoElement, p: &Palette) -> AnyElement {
+    h_flex()
+        .w_full()
+        .gap(px(12.))
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text)
+                .child(label.to_string()),
+        )
+        .child(control)
+        .into_any_element()
+}
+
+fn on_off_pill(
+    id: impl Into<gpui::ElementId>,
+    enabled: bool,
+    p: &Palette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    choice_pill(id, if enabled { "On" } else { "Off" }, enabled, p, on_click).into_any_element()
+}
+
+fn corner_selector_pills(
+    prefix: &'static str,
+    active: BadgeCorner,
+    p: &Palette,
+    cx: &mut Context<SeiriShell>,
+    setter: fn(&mut SeiriShell, BadgeCorner),
+) -> AnyElement {
+    h_flex()
+        .gap(px(4.))
+        .items_center()
+        .child(div().text_xs().text_color(p.text_tertiary).child("Corner:"))
+        .children(BadgeCorner::ALL.iter().map(|&corner| {
+            let selected = corner == active;
+            choice_pill(
+                (prefix, corner as u64),
+                corner.short_label(),
+                selected,
+                p,
+                cx.listener(move |this, _, _, cx| {
+                    setter(this, corner);
+                    this.persist_settings();
+                    cx.notify();
+                }),
+            )
+        }))
+        .into_any_element()
 }
 
 pub(crate) fn seahash_str(s: &str) -> u64 {

@@ -9,8 +9,8 @@
 use std::collections::{HashMap, HashSet};
 
 use seiri_core::{
-    GalleryLayoutMode, Group, MediaItem, RIVER_GAP_PX, RIVER_UNIT_PX, layout_grid, layout_masonry,
-    layout_river, stored_aspect_ratio,
+    BadgeCorner, GalleryLayoutMode, GallerySettings, Group, MediaItem, RIVER_GAP_PX, RIVER_UNIT_PX,
+    layout_grid, layout_masonry, layout_river, stored_aspect_ratio,
 };
 
 pub const UNIT_PX: f32 = RIVER_UNIT_PX;
@@ -517,6 +517,77 @@ pub fn format_duration(duration_ms: i64) -> String {
     }
 }
 
+/// Overlay pill or button rendered in a tile corner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TileBadge {
+    SelectionTick { selected: bool },
+    FavoriteHeart,
+    TagCount(i64),
+    VideoDuration(String),
+}
+
+/// Non-overlapping corner groups for a single gallery tile.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TileCornerOverlays {
+    pub top_left: Vec<TileBadge>,
+    pub top_right: Vec<TileBadge>,
+    pub bottom_left: Vec<TileBadge>,
+    pub bottom_right: Vec<TileBadge>,
+}
+
+impl TileCornerOverlays {
+    pub fn push(&mut self, corner: BadgeCorner, badge: TileBadge) {
+        match corner {
+            BadgeCorner::TopLeft => self.top_left.push(badge),
+            BadgeCorner::TopRight => self.top_right.push(badge),
+            BadgeCorner::BottomLeft => self.bottom_left.push(badge),
+            BadgeCorner::BottomRight => self.bottom_right.push(badge),
+        }
+    }
+
+    #[must_use]
+    pub fn by_corner(&self) -> [(BadgeCorner, &[TileBadge]); 4] {
+        [
+            (BadgeCorner::TopLeft, &self.top_left),
+            (BadgeCorner::TopRight, &self.top_right),
+            (BadgeCorner::BottomLeft, &self.bottom_left),
+            (BadgeCorner::BottomRight, &self.bottom_right),
+        ]
+    }
+}
+
+/// Group enabled overlays (selection tick, favorite heart, tag count, video duration)
+/// into the four tile corners so badges sharing a corner stack cleanly side-by-side.
+#[must_use]
+pub fn collect_corner_overlays(
+    gallery: &GallerySettings,
+    selected: bool,
+    is_favorite: bool,
+    tag_count: i64,
+    duration_label: Option<&str>,
+) -> TileCornerOverlays {
+    let mut out = TileCornerOverlays::default();
+    if gallery.selection_style.shows_tick() {
+        out.push(
+            gallery.selection_corner,
+            TileBadge::SelectionTick { selected },
+        );
+    }
+    if gallery.show_favorite_heart && is_favorite {
+        out.push(gallery.favorite_corner, TileBadge::FavoriteHeart);
+    }
+    if gallery.show_tag_count && tag_count > 0 {
+        out.push(gallery.tag_count_corner, TileBadge::TagCount(tag_count));
+    }
+    if let Some(dur) = duration_label {
+        out.push(
+            BadgeCorner::BottomRight,
+            TileBadge::VideoDuration(dur.to_string()),
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,5 +713,46 @@ mod tests {
         assert_eq!(layout.range_selection(2, 4), vec![2, 3, 4]);
         assert_eq!(format_duration(95_000), "1:35");
         assert_eq!(format_duration(3_665_000), "1:01:05");
+    }
+
+    #[test]
+    fn collect_corner_overlays_stacks_shared_corners_cleanly() {
+        let mut g = GallerySettings::default();
+        let default_ov = collect_corner_overlays(&g, true, true, 12, Some("0:32"));
+        assert_eq!(
+            default_ov.top_left,
+            vec![TileBadge::SelectionTick { selected: true }]
+        );
+        assert_eq!(default_ov.top_right, vec![TileBadge::FavoriteHeart]);
+        assert_eq!(default_ov.bottom_left, vec![TileBadge::TagCount(12)]);
+        assert_eq!(
+            default_ov.bottom_right,
+            vec![TileBadge::VideoDuration("0:32".to_string())]
+        );
+
+        // Moving all overlays to BottomRight stacks them cleanly in one corner without dropping any.
+        g.selection_corner = BadgeCorner::BottomRight;
+        g.favorite_corner = BadgeCorner::BottomRight;
+        g.tag_count_corner = BadgeCorner::BottomRight;
+        let stacked = collect_corner_overlays(&g, false, true, 5, Some("0:10"));
+        assert!(stacked.top_left.is_empty());
+        assert!(stacked.top_right.is_empty());
+        assert!(stacked.bottom_left.is_empty());
+        assert_eq!(
+            stacked.bottom_right,
+            vec![
+                TileBadge::SelectionTick { selected: false },
+                TileBadge::FavoriteHeart,
+                TileBadge::TagCount(5),
+                TileBadge::VideoDuration("0:10".to_string()),
+            ]
+        );
+
+        // Disabling options omits their badges cleanly.
+        g.selection_style = seiri_core::SelectionIndicatorStyle::Outline;
+        g.show_favorite_heart = false;
+        g.show_tag_count = false;
+        let minimal = collect_corner_overlays(&g, true, true, 14, None);
+        assert!(minimal.by_corner().iter().all(|(_, list)| list.is_empty()));
     }
 }

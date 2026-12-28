@@ -152,6 +152,7 @@ icons! {
     HardDrive => "hard-drive",
     Hash => "hash",
     Headphones => "headphones",
+    HeartFilled => "heart-filled",
     Heart => "heart",
     House => "house",
     Image => "image",

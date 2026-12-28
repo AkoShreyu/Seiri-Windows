@@ -291,6 +291,111 @@ impl QuickAction {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TileCornerRadius {
+    None,
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl TileCornerRadius {
+    pub const ALL: &[Self] = &[Self::None, Self::Small, Self::Medium, Self::Large];
+
+    #[must_use]
+    pub const fn px_value(self) -> f32 {
+        match self {
+            Self::None => 0.0,
+            Self::Small => 6.0,
+            Self::Medium => 10.0,
+            Self::Large => 14.0,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Small => "Small",
+            Self::Medium => "Medium",
+            Self::Large => "Large",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SelectionIndicatorStyle {
+    Tick,
+    Outline,
+    #[default]
+    Both,
+}
+
+impl SelectionIndicatorStyle {
+    pub const ALL: &[Self] = &[Self::Tick, Self::Outline, Self::Both];
+
+    #[must_use]
+    pub const fn shows_tick(self) -> bool {
+        matches!(self, Self::Tick | Self::Both)
+    }
+
+    #[must_use]
+    pub const fn shows_outline(self) -> bool {
+        matches!(self, Self::Outline | Self::Both)
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tick => "Tick",
+            Self::Outline => "Outline",
+            Self::Both => "Both",
+        }
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum BadgeCorner {
+    #[default]
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl BadgeCorner {
+    pub const ALL: &[Self] = &[
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomRight,
+    ];
+
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "TL",
+            Self::TopRight => "TR",
+            Self::BottomLeft => "BL",
+            Self::BottomRight => "BR",
+        }
+    }
+}
+
+const fn default_favorite_corner() -> BadgeCorner {
+    BadgeCorner::TopRight
+}
+
+const fn default_tag_count_corner() -> BadgeCorner {
+    BadgeCorner::BottomLeft
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GallerySettings {
@@ -302,6 +407,22 @@ pub struct GallerySettings {
     pub group_by: GroupMode,
     pub inspector_actions: Vec<QuickAction>,
     pub selection_bar_actions: Vec<QuickAction>,
+    #[serde(default)]
+    pub tile_corner_radius: TileCornerRadius,
+    #[serde(default)]
+    pub selection_style: SelectionIndicatorStyle,
+    #[serde(default)]
+    pub selection_corner: BadgeCorner,
+    #[serde(default = "default_true")]
+    pub show_favorite_heart: bool,
+    #[serde(default = "default_favorite_corner")]
+    pub favorite_corner: BadgeCorner,
+    #[serde(default = "default_true")]
+    pub show_tag_count: bool,
+    #[serde(default = "default_tag_count_corner")]
+    pub tag_count_corner: BadgeCorner,
+    #[serde(default)]
+    pub gallery_topbar_accent: bool,
 }
 
 impl Default for GallerySettings {
@@ -315,6 +436,14 @@ impl Default for GallerySettings {
             group_by: GroupMode::None,
             inspector_actions: QuickAction::default_inspector(),
             selection_bar_actions: QuickAction::default_selection_bar(),
+            tile_corner_radius: TileCornerRadius::Medium,
+            selection_style: SelectionIndicatorStyle::Both,
+            selection_corner: BadgeCorner::TopLeft,
+            show_favorite_heart: true,
+            favorite_corner: BadgeCorner::TopRight,
+            show_tag_count: true,
+            tag_count_corner: BadgeCorner::BottomLeft,
+            gallery_topbar_accent: false,
         }
     }
 }
@@ -615,5 +744,36 @@ mod tests {
         settings.tagger.execution_provider = ExecutionProvider::Cuda;
         let toml = settings.to_toml().unwrap();
         assert!(toml.contains("execution_provider = \"cuda\""));
+    }
+
+    #[test]
+    fn gallery_appearance_defaults_are_backwards_compatible_and_round_trip() {
+        let legacy = Settings::from_toml("[gallery]\nthumbnail_px = 220\n").expect("parse");
+        assert_eq!(legacy.gallery.thumbnail_px, 220);
+        assert_eq!(legacy.gallery.tile_corner_radius, TileCornerRadius::Medium);
+        assert_eq!(
+            legacy.gallery.selection_style,
+            SelectionIndicatorStyle::Both
+        );
+        assert_eq!(legacy.gallery.selection_corner, BadgeCorner::TopLeft);
+        assert!(legacy.gallery.show_favorite_heart);
+        assert_eq!(legacy.gallery.favorite_corner, BadgeCorner::TopRight);
+        assert!(legacy.gallery.show_tag_count);
+        assert_eq!(legacy.gallery.tag_count_corner, BadgeCorner::BottomLeft);
+        assert!(!legacy.gallery.gallery_topbar_accent);
+
+        let mut custom = legacy;
+        custom.gallery.tile_corner_radius = TileCornerRadius::Large;
+        custom.gallery.selection_style = SelectionIndicatorStyle::Tick;
+        custom.gallery.selection_corner = BadgeCorner::BottomRight;
+        custom.gallery.show_favorite_heart = false;
+        custom.gallery.favorite_corner = BadgeCorner::TopLeft;
+        custom.gallery.show_tag_count = true;
+        custom.gallery.tag_count_corner = BadgeCorner::BottomRight;
+        custom.gallery.gallery_topbar_accent = true;
+
+        let serialized = custom.to_toml().expect("serialize");
+        let parsed = Settings::from_toml(&serialized).expect("reparse");
+        assert_eq!(parsed.gallery, custom.gallery);
     }
 }

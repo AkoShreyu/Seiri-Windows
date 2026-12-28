@@ -1852,7 +1852,13 @@ pub(crate) fn render_tagging_view(
                     .rounded_full()
                     .bg(p.hover)
                     .overflow_hidden()
-                    .child(div().h_full().w(gpui::relative(pct / 100.0)).bg(p.accent)),
+                    .child(
+                        div()
+                            .h_full()
+                            .rounded_full()
+                            .w(gpui::relative(pct / 100.0))
+                            .bg(p.accent),
+                    ),
             )
             .child(
                 h_flex()
@@ -2040,6 +2046,7 @@ pub(crate) fn render_tagging_view(
                 .child(
                     div()
                         .h_full()
+                        .rounded_full()
                         .w(gpui::relative(overall_pct / 100.0))
                         .bg(p.accent),
                 ),
@@ -2126,7 +2133,13 @@ pub(crate) fn render_tagging_view(
                             .rounded_full()
                             .bg(p.hover)
                             .overflow_hidden()
-                            .child(div().h_full().w(gpui::relative(f_pct / 100.0)).bg(p.accent)),
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .w(gpui::relative(f_pct / 100.0))
+                                    .bg(p.accent),
+                            ),
                     ),
             );
         }
@@ -2480,7 +2493,13 @@ pub(crate) fn render_tagging_view(
                             .rounded_full()
                             .bg(p.hover)
                             .overflow_hidden()
-                            .child(div().h_full().w(gpui::relative(pct / 100.0)).bg(p.accent)),
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .w(gpui::relative(pct / 100.0))
+                                    .bg(p.accent),
+                            ),
                     ),
             );
         }

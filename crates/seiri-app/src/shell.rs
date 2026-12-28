@@ -11,10 +11,11 @@ use gpui::{
     InteractiveElement, IntoElement, KeyBinding, MouseButton, ObjectFit, ParentElement, Pixels,
     Point, Render, RenderImage, Role, ScrollHandle, ScrollStrategy, SharedString,
     StatefulInteractiveElement, Styled, StyledImage as _, Subscription, UniformListScrollHandle,
-    Window, canvas, div, hsla, img, px, uniform_list,
+    Window, canvas, div, hsla, img, px, rgb, uniform_list,
 };
 use seiri_core::{
-    GalleryLayoutMode, MediaItem, MediaKind, QuickAction, Settings, TagCategory, TagSource,
+    BadgeCorner, GalleryLayoutMode, MediaItem, MediaKind, QuickAction, Settings, TagCategory,
+    TagSource,
 };
 use seiri_db::{
     CaptionKind, FolderDirectoryTree, FolderRecord, LibraryCounts, MediaCaptionRecord,
@@ -41,7 +42,8 @@ use crate::tags_view;
 use crate::updater_ui::{self, AppUpdateState};
 use crate::video_host;
 use seiri_app::gallery_layout::{
-    GAP_PX, GalleryLayout, GallerySlice, PlacedTile, UNIT_PX, format_duration,
+    GAP_PX, GalleryLayout, GallerySlice, PlacedTile, TileBadge, TileCornerOverlays, UNIT_PX,
+    collect_corner_overlays, format_duration,
 };
 use seiri_app::library::{
     InspectorData, LibrarySnapshot, WatcherPool, abs_path_for, add_manual_tags,
@@ -1567,6 +1569,16 @@ impl SeiriShell {
         cx.notify();
     }
 
+    pub(crate) fn toggle_item_selection(&mut self, id: i64, cx: &mut Context<Self>) {
+        let tab = self.current_tab_mut();
+        if !tab.selected_ids.remove(&id) {
+            tab.selected_ids.insert(id);
+            tab.anchor_id = Some(id);
+        }
+        self.refresh_preview_sidecar(cx);
+        cx.notify();
+    }
+
     fn clear_selection(&mut self, cx: &mut Context<Self>) {
         let tab = self.current_tab_mut();
         if !tab.selected_ids.is_empty() || tab.anchor_id.is_some() {
@@ -2948,6 +2960,7 @@ impl SeiriShell {
                             .h(px(4.))
                             .rounded_full()
                             .bg(p.pressed)
+                            .overflow_hidden()
                             .child(
                                 div()
                                     .h_full()
@@ -3882,6 +3895,17 @@ impl SeiriShell {
             .tooltip(|_, cx| seiri_ui::tooltip::label("Toggle Inspector (Ctrl+P)", cx));
 
         let has_chips = !tab.search_chips.is_empty();
+        let topbar_accent = self.settings.gallery.gallery_topbar_accent;
+        let bar_bg = if topbar_accent {
+            seiri_ui::palette::wash(p.content_bg, p.accent, if p.dark { 0.18 } else { 0.12 })
+        } else {
+            p.content_bg
+        };
+        let bar_border = if topbar_accent {
+            p.selection_border.opacity(0.55)
+        } else {
+            p.divider
+        };
 
         v_flex()
             .flex_shrink_0()
@@ -3893,9 +3917,9 @@ impl SeiriShell {
                     .px(px(12.))
                     .gap(px(8.))
                     .items_center()
-                    .bg(p.commandbar_bg)
+                    .bg(bar_bg)
                     .border_b(BORDER)
-                    .border_color(p.divider)
+                    .border_color(bar_border)
                     .child(
                         div()
                             .id("search-box-wrap")
@@ -3964,9 +3988,9 @@ impl SeiriShell {
                     .gap(px(6.))
                     .items_center()
                     .flex_wrap()
-                    .bg(p.commandbar_bg.opacity(0.75))
+                    .bg(bar_bg.opacity(0.85))
                     .border_b(BORDER)
-                    .border_color(p.divider)
+                    .border_color(bar_border)
                     .when_some(similar_chip, |d, (_, name)| {
                         d.child(
                             h_flex()
@@ -4222,86 +4246,76 @@ impl SeiriShell {
                 .into_any_element(),
         };
 
-        div()
+        let gallery_cfg = &self.settings.gallery;
+        let corner_r = px(gallery_cfg.tile_corner_radius.px_value());
+        let show_outline = selected && gallery_cfg.selection_style.shows_outline();
+        let any_selected = !self.current_tab().selected_ids.is_empty();
+        let duration_badge = (item.kind == MediaKind::Video).then(|| {
+            item.duration_ms
+                .map(format_duration)
+                .unwrap_or_else(|| "VID".to_string())
+        });
+        let overlays = collect_corner_overlays(
+            gallery_cfg,
+            selected,
+            item.is_favorite,
+            i64::from(item.tag_count),
+            duration_badge.as_deref(),
+        );
+
+        let tile_el = div()
             .id(("media-tile", item_id as u64))
+            .group("gallery-tile")
             .relative()
             .w(px(tile.width))
             .h(px(tile.height))
-            .rounded(px(4.))
+            .rounded(corner_r)
             .overflow_hidden()
             .bg(p.tile_bg)
-            .border(if selected { px(2.) } else { BORDER })
-            .border_color(if selected { p.accent } else { p.border })
+            .border(if show_outline { px(2.) } else { BORDER })
+            .border_color(if show_outline { p.accent } else { p.border })
             .cursor_pointer()
             .hover(|s| {
-                if selected {
+                if show_outline {
                     s.border_color(p.accent)
                 } else {
                     s.border_color(p.selection_border).bg(p.tile_hover)
                 }
             })
             .child(body)
-            .when(selected, |d| {
+            .when(show_outline, |d| {
                 d.child(div().absolute().inset_0().bg(p.selection.opacity(0.45)))
-            })
-            .when(item.is_favorite, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top(px(5.))
-                        .right(px(5.))
-                        .size(px(20.))
-                        .rounded_full()
-                        .bg(hsla(0., 0., 0., 0.56))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::new(IconName::Heart)
-                                .size(icon::XS)
-                                .text_color(p.danger),
-                        ),
-                )
-            })
-            .when(item.kind == MediaKind::Video, |d| {
-                let badge = item
-                    .duration_ms
-                    .map(format_duration)
-                    .unwrap_or_else(|| "VID".to_string());
-                d.child(
-                    div()
-                        .absolute()
-                        .bottom(px(5.))
-                        .right(px(5.))
-                        .px(px(5.))
-                        .py(px(1.))
-                        .rounded(px(3.))
-                        .bg(hsla(0., 0., 0., 0.72))
-                        .text_xs()
-                        .text_color(hsla(0., 0., 1., 0.95))
-                        .child(badge),
-                )
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    gallery_focus.focus(window, cx);
-                    this.select_item(item_id, ev.modifiers.control, ev.modifiers.shift, cx);
-                    if ev.click_count == 2 {
-                        quick_actions::execute_quick_action(this, QuickAction::Open, window, cx);
-                    }
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.gallery_focus.focus(window, cx);
-                    this.open_item_context_menu(&item_for_ctx, ev.position, cx);
-                }),
-            )
-            .into_any_element()
+            });
+
+        append_tile_corner_overlays(
+            tile_el,
+            &overlays,
+            Some(item_id),
+            any_selected,
+            false,
+            p,
+            cx,
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                gallery_focus.focus(window, cx);
+                this.select_item(item_id, ev.modifiers.control, ev.modifiers.shift, cx);
+                if ev.click_count == 2 {
+                    quick_actions::execute_quick_action(this, QuickAction::Open, window, cx);
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.gallery_focus.focus(window, cx);
+                this.open_item_context_menu(&item_for_ctx, ev.position, cx);
+            }),
+        )
+        .into_any_element()
     }
 
     fn render_batch_bar(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -5192,6 +5206,7 @@ impl SeiriShell {
                             div()
                                 .h_full()
                                 .w(gpui::relative(bar_frac))
+                                .rounded_full()
                                 .bg(p.accent.opacity(if frac.is_some() { 1.0 } else { 0.55 })),
                         ),
                 )
@@ -5658,4 +5673,130 @@ impl Render for SeiriShell {
                 d.child(crate::shortcuts::render_shortcuts_modal(self, &p, cx))
             })
     }
+}
+
+pub(crate) fn append_tile_corner_overlays<E: Styled + ParentElement>(
+    mut container: E,
+    overlays: &TileCornerOverlays,
+    toggle_item_id: Option<i64>,
+    any_selected: bool,
+    compact: bool,
+    p: &Palette,
+    cx: &mut Context<SeiriShell>,
+) -> E {
+    let inset = px(if compact { 4. } else { 5. });
+    let circle_sz = px(if compact { 16. } else { 20. });
+    let check_sz = if compact { px(10.) } else { icon::XS };
+    let heart_sz = if compact { px(9.5) } else { icon::XS };
+    let tag_icon_sz = px(if compact { 8.5 } else { 10. });
+
+    for (corner, badges) in overlays.by_corner() {
+        if badges.is_empty() {
+            continue;
+        }
+        let mut group = h_flex()
+            .gap(px(if compact { 3. } else { 4. }))
+            .items_center();
+        for badge in badges {
+            let el: AnyElement = match badge {
+                TileBadge::SelectionTick { selected } => {
+                    let is_sel = *selected;
+                    let mut btn = div()
+                        .size(circle_sz)
+                        .rounded_full()
+                        .border(BORDER)
+                        .border_color(if is_sel {
+                            hsla(0., 0., 1., 0.35)
+                        } else {
+                            hsla(0., 0., 1., 0.72)
+                        })
+                        .bg(if is_sel {
+                            p.accent
+                        } else {
+                            hsla(0., 0., 0., 0.42)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(!is_sel, |d| d.opacity(if any_selected { 0.7 } else { 0.0 }))
+                        .when(is_sel, |d| {
+                            d.child(
+                                Icon::new(IconName::Check)
+                                    .size(check_sz)
+                                    .text_color(rgb(0xFFFFFF)),
+                            )
+                        });
+                    if toggle_item_id.is_some() && !is_sel {
+                        btn = btn.group_hover("gallery-tile", |s| s.opacity(1.0));
+                    }
+                    if let Some(tid) = toggle_item_id {
+                        btn.id(("tile-tick", tid as u64))
+                            .role(Role::Button)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_item_selection(tid, cx);
+                                }),
+                            )
+                            .into_any_element()
+                    } else {
+                        btn.into_any_element()
+                    }
+                }
+                TileBadge::FavoriteHeart => div()
+                    .size(circle_sz)
+                    .rounded_full()
+                    .bg(hsla(0., 0., 0., 0.62))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(IconName::HeartFilled)
+                            .size(heart_sz)
+                            .text_color(rgb(0xEF4444)),
+                    )
+                    .into_any_element(),
+                TileBadge::TagCount(count) => h_flex()
+                    .px(px(if compact { 4. } else { 5. }))
+                    .py(px(if compact { 0.5 } else { 1. }))
+                    .gap(px(if compact { 2. } else { 3. }))
+                    .items_center()
+                    .rounded(px(4.))
+                    .bg(hsla(0., 0., 0., 0.68))
+                    .text_color(hsla(0., 0., 1., 0.94))
+                    .when(compact, |d| d.text_size(px(9.5)))
+                    .when(!compact, |d| d.text_xs())
+                    .child(
+                        Icon::new(IconName::Tag)
+                            .size(tag_icon_sz)
+                            .text_color(hsla(0., 0., 1., 0.86)),
+                    )
+                    .child(count.to_string())
+                    .into_any_element(),
+                TileBadge::VideoDuration(dur) => div()
+                    .px(px(if compact { 4. } else { 5. }))
+                    .py(px(if compact { 0.5 } else { 1. }))
+                    .rounded(px(4.))
+                    .bg(hsla(0., 0., 0., 0.72))
+                    .text_color(hsla(0., 0., 1., 0.95))
+                    .when(compact, |d| d.text_size(px(9.5)))
+                    .when(!compact, |d| d.text_xs())
+                    .child(dur.clone())
+                    .into_any_element(),
+            };
+            group = group.child(el);
+        }
+
+        let positioned = match corner {
+            BadgeCorner::TopLeft => group.absolute().top(inset).left(inset),
+            BadgeCorner::TopRight => group.absolute().top(inset).right(inset),
+            BadgeCorner::BottomLeft => group.absolute().bottom(inset).left(inset),
+            BadgeCorner::BottomRight => group.absolute().bottom(inset).right(inset),
+        };
+        container = container.child(positioned);
+    }
+
+    container
 }
