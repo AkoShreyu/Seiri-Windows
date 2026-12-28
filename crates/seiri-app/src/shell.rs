@@ -438,7 +438,22 @@ impl SeiriShell {
         };
 
         let bridge_ui = BridgeUiState::new(&settings, window, cx);
+        let tagger_ui = TaggerUiState::new(window, cx);
         let organize_ui = OrganizeUiState::new(window, cx);
+        let sub_queue_search = cx.subscribe_in(
+            &tagger_ui.queue_search_input,
+            window,
+            |this, input, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = input.read(cx).value().to_string();
+                    if this.tagger_ui.queue_search_text != value {
+                        this.tagger_ui.queue_search_text = value;
+                        this.refresh_tagging_dashboard(cx);
+                    }
+                }
+            },
+        );
+        subscriptions.push(sub_queue_search);
         let sub_sa_tag = cx.subscribe_in(
             &organize_ui.sa_tag_input,
             window,
@@ -568,7 +583,7 @@ impl SeiriShell {
             ),
             lightbox: None,
             update_state: AppUpdateState::default(),
-            tagger_ui: TaggerUiState::new(window, cx),
+            tagger_ui,
             organize_ui,
             bridge_ui,
             video_poll_active: false,
@@ -986,6 +1001,47 @@ impl SeiriShell {
             window,
             cx,
         );
+    }
+
+    pub(crate) fn open_rating_in_gallery(
+        &mut self,
+        rating: RatingFilter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.lightbox.is_some() {
+            self.close_lightbox(window, cx);
+        }
+        let idx = self.active_tab;
+        self.tabs[idx].section = NavSection::AllMedia;
+        self.tabs[idx].selected_ids.clear();
+        self.tabs[idx].anchor_id = None;
+        self.tabs[idx].similar_to = None;
+        self.tabs[idx].filters.rating = rating;
+        self.gallery_focus.focus(window, cx);
+        self.replace_search_chips_and_reload(Vec::new(), window, cx);
+    }
+
+    pub(crate) fn open_similar_in_gallery(
+        &mut self,
+        media_id: i64,
+        file_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.lightbox.is_some() {
+            self.close_lightbox(window, cx);
+        }
+        let idx = self.active_tab;
+        self.tabs[idx].section = NavSection::AllMedia;
+        self.tabs[idx].selected_ids.clear();
+        self.tabs[idx].selected_ids.insert(media_id);
+        self.tabs[idx].anchor_id = Some(media_id);
+        self.tabs[idx].similar_to = Some((media_id, file_name.clone()));
+        self.tabs[idx].group_by = GroupMode::None;
+        self.gallery_focus.focus(window, cx);
+        self.status_notice = Some(format!("Filtering visually similar to {file_name}"));
+        self.reload_active_tab(cx);
     }
 
     fn refresh_search_suggestions(&mut self, draft: &str, cx: &mut Context<Self>) {

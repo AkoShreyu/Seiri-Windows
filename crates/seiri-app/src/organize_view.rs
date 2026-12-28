@@ -28,7 +28,7 @@ use seiri_ui::{FluentBuilder as _, Icon, IconName, Palette, h_flex, v_flex};
 
 use crate::organize_cleanup::render_cleanup_tab;
 use crate::organize_smart_albums::render_smart_albums_tab;
-use crate::settings_view::{SettingsSection, action_chip};
+use crate::settings_view::{SettingsSection, action_chip, icon_action_btn};
 use crate::shell::SeiriShell;
 use crate::tagging_view::ActiveTaggerJob;
 use seiri_app::library::{
@@ -683,61 +683,60 @@ pub(crate) fn render_organize_view(
     let active_tab = shell.organize_ui.active_tab;
 
     let subnav = h_flex()
-        .gap(px(6.))
-        .flex_wrap()
-        .items_center()
-        .child(subtab_pill(
+        .w_full()
+        .gap(px(2.))
+        .items_end()
+        .border_b(BORDER)
+        .border_color(p.border)
+        .child(organize_tab_item(
             "org-tab-exact",
-            format!("Exact Duplicates ({})", format_count(exact_count)),
+            "Exact Duplicates",
+            Some(exact_count),
             active_tab == OrganizeTab::ExactDuplicates,
-            false,
             p,
             cx.listener(|this, _, _, cx| {
                 this.organize_ui.active_tab = OrganizeTab::ExactDuplicates;
                 this.close_review(cx);
             }),
         ))
-        .child(subtab_pill(
+        .child(organize_tab_item(
             "org-tab-near",
-            format!("Near-Duplicates ({})", format_count(near_count)),
+            "Near-Duplicates",
+            Some(near_count),
             active_tab == OrganizeTab::NearDuplicates,
-            false,
             p,
             cx.listener(|this, _, _, cx| {
                 this.organize_ui.active_tab = OrganizeTab::NearDuplicates;
                 this.close_review(cx);
             }),
         ))
-        .child(subtab_pill(
+        .child(organize_tab_item(
             "org-tab-similar",
-            format!("Similar ({})", format_count(sim_count)),
+            "Similar",
+            Some(sim_count),
             active_tab == OrganizeTab::Similar,
-            false,
             p,
             cx.listener(|this, _, _, cx| {
                 this.organize_ui.active_tab = OrganizeTab::Similar;
                 this.close_review(cx);
             }),
         ))
-        .child(subtab_pill(
+        .child(organize_tab_item(
             "org-tab-cleanup",
-            match clean_count {
-                Some(n) => format!("Cleanup ({})", format_count(n)),
-                None => "Cleanup".to_string(),
-            },
+            "Cleanup",
+            clean_count,
             active_tab == OrganizeTab::Cleanup,
-            false,
             p,
             cx.listener(|this, _, _, cx| {
                 this.organize_ui.active_tab = OrganizeTab::Cleanup;
                 this.close_review(cx);
             }),
         ))
-        .child(subtab_pill(
+        .child(organize_tab_item(
             "org-tab-smart",
-            format!("Smart Albums ({})", format_count(sa_count)),
+            "Smart Albums",
+            Some(sa_count),
             active_tab == OrganizeTab::SmartAlbums,
-            false,
             p,
             cx.listener(|this, _, _, cx| {
                 this.organize_ui.active_tab = OrganizeTab::SmartAlbums;
@@ -783,48 +782,54 @@ pub(crate) fn render_organize_view(
         .overflow_y_scroll()
         .track_scroll(&shell.organize_ui.scroll)
         .p(px(22.))
-        .gap(space::LG)
+        .items_center()
         .child(
             v_flex()
-                .max_w(px(980.))
-                .gap(px(10.))
+                .w_full()
+                .max_w(px(1140.))
+                .gap(space::LG)
                 .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap(space::MD)
+                    v_flex()
+                        .w_full()
+                        .gap(px(10.))
                         .child(
-                            v_flex()
-                                .gap(px(2.))
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap(space::MD)
                                 .child(
-                                    typography::TITLE
-                                        .apply(div())
-                                        .text_color(p.text)
-                                        .child("Organize"),
+                                    v_flex()
+                                        .gap(px(2.))
+                                        .child(
+                                            typography::TITLE
+                                                .apply(div())
+                                                .text_color(p.text)
+                                                .child("Organize"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_secondary)
+                                                .child("Find exact, near-duplicate, and visually similar media, clean up clutter, and curate Smart Albums. Removed files move to the Recycle Bin."),
+                                        ),
                                 )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.text_secondary)
-                                        .child("Find exact, near-duplicate, and visually similar media, clean up clutter, and curate Smart Albums. Removed files move to the Recycle Bin."),
-                                ),
+                                .child(action_chip(
+                                    "org-refresh",
+                                    if shell.organize_ui.loading {
+                                        "Refreshing…"
+                                    } else {
+                                        "Refresh"
+                                    },
+                                    IconName::RefreshCw,
+                                    false,
+                                    p,
+                                    cx.listener(|this, _, _, cx| this.refresh_organize_snapshot(cx)),
+                                )),
                         )
-                        .child(action_chip(
-                            "org-refresh",
-                            if shell.organize_ui.loading {
-                                "Refreshing…"
-                            } else {
-                                "Refresh"
-                            },
-                            IconName::RefreshCw,
-                            false,
-                            p,
-                            cx.listener(|this, _, _, cx| this.refresh_organize_snapshot(cx)),
-                        )),
+                        .child(subnav),
                 )
-                .child(subnav),
-        )
-        .child(body);
+                .child(body),
+        );
 
     div()
         .relative()
@@ -879,8 +884,9 @@ fn render_exact_duplicates(
         }
     }
 
+    let has_overrides = !overrides.is_empty();
     let summary_card = h_flex()
-        .max_w(px(980.))
+        .w_full()
         .p(px(14.))
         .justify_between()
         .items_center()
@@ -915,31 +921,50 @@ fn render_exact_duplicates(
                     format_bytes(i64::try_from(total_reclaimable).unwrap_or(i64::MAX))
                 ))),
         )
-        .when(!all_non_kept.is_empty(), |d| {
-            let payload = all_non_kept.clone();
-            let count = payload.len();
-            d.child(org_action_btn(
-                "org-recycle-all-exact",
-                &format!("Recycle all non-best ({})", format_count(count)),
-                IconName::Trash,
-                true,
-                recycling,
-                p,
-                cx.listener(move |this, _, _, cx| {
-                    this.request_recycle_confirm(
-                        format!(
-                            "Move {} non-best duplicate file{} to Recycle Bin?",
-                            format_count(payload.len()),
-                            if payload.len() == 1 { "" } else { "s" }
-                        ),
-                        payload.clone(),
-                        cx,
-                    );
+        .child(
+            h_flex()
+                .gap(px(8.))
+                .flex_wrap()
+                .when(has_overrides && !groups.is_empty(), |d| {
+                    d.child(org_action_btn(
+                        "org-exact-auto-best",
+                        "Auto-select best",
+                        IconName::Sparkles,
+                        false,
+                        false,
+                        p,
+                        cx.listener(|this, _, _, cx| {
+                            this.organize_ui.exact_keep_overrides.clear();
+                            cx.notify();
+                        }),
+                    ))
+                })
+                .when(!all_non_kept.is_empty(), |d| {
+                    let payload = all_non_kept.clone();
+                    let count = payload.len();
+                    d.child(org_action_btn(
+                        "org-recycle-all-exact",
+                        &format!("Recycle all non-best ({})", format_count(count)),
+                        IconName::Trash,
+                        true,
+                        recycling,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.request_recycle_confirm(
+                                format!(
+                                    "Move {} non-best duplicate file{} to Recycle Bin?",
+                                    format_count(payload.len()),
+                                    if payload.len() == 1 { "" } else { "s" }
+                                ),
+                                payload.clone(),
+                                cx,
+                            );
+                        }),
+                    ))
                 }),
-            ))
-        });
+        );
 
-    let mut stack = v_flex().max_w(px(980.)).gap(px(12.)).child(summary_card);
+    let mut stack = v_flex().w_full().gap(px(12.)).child(summary_card);
 
     if groups.is_empty() {
         stack = stack.child(
@@ -1033,6 +1058,7 @@ fn render_exact_duplicates(
                     )),
             );
 
+        let mut copies_grid = h_flex().gap(px(8.)).flex_wrap().items_stretch();
         for (i_ix, item) in group.items.iter().enumerate() {
             let abs = duplicate_abs_path(item, &folder_roots);
             let media_stub = duplicate_to_media_item(item);
@@ -1053,20 +1079,16 @@ fn render_exact_duplicates(
                 .cloned()
                 .unwrap_or_else(|| "Library".to_string());
             let clean_rel = seiri_core::strip_verbatim_str(&item.rel_path);
-            let meta_line = format!(
-                "{} • {} • {} • {} tags • {}",
-                match (item.width, item.height) {
-                    (Some(w), Some(h)) => format!("{w}×{h}"),
-                    _ => "—".to_string(),
-                },
-                format_bytes(item.byte_size),
-                item.ext.to_ascii_uppercase(),
-                item.tag_count,
-                folder_label,
-            );
+            let res_str = match (item.width, item.height) {
+                (Some(w), Some(h)) => format!("{w}×{h}"),
+                _ => "—".to_string(),
+            };
+            let abs_open = abs.clone();
 
-            card = card.child(
+            copies_grid = copies_grid.child(
                 h_flex()
+                    .flex_1()
+                    .min_w(px(420.))
                     .p(px(8.))
                     .gap(px(10.))
                     .items_center()
@@ -1084,7 +1106,7 @@ fn render_exact_duplicates(
                     })
                     .child(
                         div()
-                            .size(px(52.))
+                            .size(px(64.))
                             .flex_shrink_0()
                             .rounded(radius::SMALL)
                             .overflow_hidden()
@@ -1107,7 +1129,7 @@ fn render_exact_duplicates(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap(px(2.))
+                            .gap(px(4.))
                             .child(
                                 h_flex()
                                     .gap(px(6.))
@@ -1137,11 +1159,26 @@ fn render_exact_duplicates(
                                     }),
                             )
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_secondary)
-                                    .truncate()
-                                    .child(meta_line),
+                                h_flex().gap(px(4.)).flex_wrap().items_center().children(
+                                    [
+                                        res_str,
+                                        format_bytes(item.byte_size),
+                                        item.ext.to_ascii_uppercase(),
+                                        format!("{} tags", item.tag_count),
+                                        folder_label,
+                                    ]
+                                    .into_iter()
+                                    .map(|pill| {
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(6.))
+                                            .bg(p.hover)
+                                            .text_xs()
+                                            .text_color(p.text_secondary)
+                                            .child(pill)
+                                    }),
+                                ),
                             )
                             .child(
                                 div()
@@ -1153,43 +1190,64 @@ fn render_exact_duplicates(
                     )
                     .child(
                         h_flex()
-                            .id(("org-exact-keep", g_ix * 1000 + i_ix))
-                            .role(Role::Button)
-                            .h(px(28.))
-                            .px(px(10.))
-                            .gap(px(5.))
+                            .gap(px(6.))
                             .items_center()
-                            .rounded(radius::SMALL)
-                            .bg(if is_kept {
-                                p.selection
-                            } else {
-                                p.danger.opacity(0.14)
+                            .when_some(abs_open, |d, path| {
+                                d.child(icon_action_btn(
+                                    ("org-exact-open", g_ix * 1000 + i_ix),
+                                    IconName::ExternalLink,
+                                    "Open file",
+                                    false,
+                                    false,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.run_open_path(path.clone(), cx);
+                                    }),
+                                ))
                             })
-                            .border(BORDER)
-                            .border_color(if is_kept {
-                                p.selection_border
-                            } else {
-                                p.danger.opacity(0.45)
-                            })
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(if is_kept { p.accent } else { p.danger })
-                            .cursor_pointer()
                             .child(
-                                Icon::new(if is_kept {
-                                    IconName::Check
-                                } else {
-                                    IconName::Trash
-                                })
-                                .size(icon::XS),
-                            )
-                            .child(if is_kept { "Keep" } else { "Recycle" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_exact_keep(&hash_key, best_id, mid, &ids_clone, cx);
-                            })),
+                                h_flex()
+                                    .id(("org-exact-keep", g_ix * 1000 + i_ix))
+                                    .role(Role::Button)
+                                    .h(px(28.))
+                                    .px(px(10.))
+                                    .gap(px(5.))
+                                    .items_center()
+                                    .rounded(radius::SMALL)
+                                    .bg(if is_kept {
+                                        p.selection
+                                    } else {
+                                        p.danger.opacity(0.14)
+                                    })
+                                    .border(BORDER)
+                                    .border_color(if is_kept {
+                                        p.selection_border
+                                    } else {
+                                        p.danger.opacity(0.45)
+                                    })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if is_kept { p.accent } else { p.danger })
+                                    .cursor_pointer()
+                                    .child(
+                                        Icon::new(if is_kept {
+                                            IconName::Check
+                                        } else {
+                                            IconName::Trash
+                                        })
+                                        .size(icon::XS),
+                                    )
+                                    .child(if is_kept { "Keep" } else { "Recycle" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_exact_keep(
+                                            &hash_key, best_id, mid, &ids_clone, cx,
+                                        );
+                                    })),
+                            ),
                     ),
             );
         }
+        card = card.child(copies_grid);
         stack = stack.child(card);
     }
 
@@ -1236,7 +1294,7 @@ fn render_near_duplicates_list(
     let frac = ((threshold.clamp(2, 12) - 2) as f32 / 10.0).clamp(0.0, 1.0);
 
     let mut controls_card = v_flex()
-        .max_w(px(980.))
+        .w_full()
         .p(px(14.))
         .gap(px(10.))
         .rounded(radius::MEDIUM)
@@ -1448,7 +1506,7 @@ fn render_near_duplicates_list(
             ),
     );
 
-    let mut stack = v_flex().max_w(px(980.)).gap(px(12.)).child(controls_card);
+    let mut stack = v_flex().w_full().gap(px(12.)).child(controls_card);
 
     if groups.is_empty() {
         let empty_msg = if hashed == 0 && total > 0 {
@@ -1492,9 +1550,10 @@ fn render_near_duplicates_list(
         return stack.into_any_element();
     }
 
+    let mut cards_grid = h_flex().gap(px(10.)).flex_wrap().items_stretch();
     for (g_ix, group) in groups.iter().take(100).enumerate() {
         let sim_pct = similarity_percent(group.max_distance);
-        stack = stack.child(render_similarity_group_card(
+        cards_grid = cards_grid.child(render_similarity_group_card(
             shell,
             DuplicateReviewKind::NearDuplicate,
             g_ix,
@@ -1507,6 +1566,7 @@ fn render_near_duplicates_list(
             cx,
         ));
     }
+    stack = stack.child(cards_grid);
 
     stack.into_any_element()
 }
@@ -1599,7 +1659,7 @@ fn render_similar_tab(
     };
 
     let mut controls_card = v_flex()
-        .max_w(px(980.))
+        .w_full()
         .p(px(14.))
         .gap(px(10.))
         .rounded(radius::MEDIUM)
@@ -1855,7 +1915,7 @@ fn render_similar_tab(
             ),
     );
 
-    let mut stack = v_flex().max_w(px(980.)).gap(px(12.)).child(controls_card);
+    let mut stack = v_flex().w_full().gap(px(12.)).child(controls_card);
 
     if groups.is_empty() {
         let msg = if indexed == 0 {
@@ -1887,9 +1947,10 @@ fn render_similar_tab(
         return stack.into_any_element();
     }
 
+    let mut cards_grid = h_flex().gap(px(10.)).flex_wrap().items_stretch();
     for (g_ix, group) in groups.iter().take(100).enumerate() {
         let sim_pct = (group.max_similarity * 100.0).round() as u32;
-        stack = stack.child(render_similarity_group_card(
+        cards_grid = cards_grid.child(render_similarity_group_card(
             shell,
             DuplicateReviewKind::SimilarImage,
             g_ix,
@@ -1902,6 +1963,7 @@ fn render_similar_tab(
             cx,
         ));
     }
+    stack = stack.child(cards_grid);
 
     stack.into_any_element()
 }
@@ -1992,7 +2054,13 @@ fn render_similarity_group_card(
         .collect::<Vec<_>>()
         .join("  •  ");
 
-    h_flex()
+    let best_item = items
+        .iter()
+        .find(|it| it.media_id == best_media_id)
+        .or_else(|| items.first());
+    let gallery_target = best_item.map(|it| (it.media_id, it.file_name.clone()));
+
+    v_flex()
         .id((
             if id_tag == "near" {
                 "org-near-card"
@@ -2001,10 +2069,11 @@ fn render_similarity_group_card(
             },
             g_ix,
         ))
+        .flex_1()
+        .min_w(px(440.))
         .p(px(12.))
-        .gap(px(12.))
+        .gap(px(10.))
         .justify_between()
-        .items_center()
         .rounded(radius::MEDIUM)
         .bg(p.card_bg)
         .border(BORDER)
@@ -2014,15 +2083,14 @@ fn render_similarity_group_card(
         .on_click(cx.listener(move |this, _, _, cx| {
             this.open_review(kind, g_ix, cx);
         }))
-        .child(thumbs_row)
         .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(4.))
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap(px(8.))
                 .child(
                     h_flex()
-                        .gap(px(8.))
+                        .gap(px(6.))
                         .items_center()
                         .child(
                             div()
@@ -2036,59 +2104,84 @@ fn render_similarity_group_card(
                                 .child(badge_text),
                         )
                         .child(div().text_xs().text_color(p.text_secondary).child(format!(
-                            "{} candidates • {} reclaimable",
+                            "{} candidates • {}",
                             items.len(),
                             format_bytes(i64::try_from(reclaimable_bytes).unwrap_or(i64::MAX))
                         ))),
                 )
                 .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_tertiary)
-                        .truncate()
-                        .child(summary_names),
+                    h_flex()
+                        .gap(px(4.))
+                        .items_center()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .when(kind == DuplicateReviewKind::SimilarImage, |d| {
+                            d.when_some(gallery_target.clone(), |d2, (mid, fname)| {
+                                d2.child(icon_action_btn(
+                                    ("org-sim-gallery", g_ix),
+                                    IconName::Search,
+                                    "Filter similar in Gallery",
+                                    false,
+                                    false,
+                                    p,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_similar_in_gallery(
+                                            mid,
+                                            fname.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                            })
+                        })
+                        .child(icon_action_btn(
+                            (
+                                if id_tag == "near" {
+                                    "org-near-ignore"
+                                } else {
+                                    "org-sim-ignore"
+                                },
+                                g_ix,
+                            ),
+                            IconName::EyeOff,
+                            "Ignore group",
+                            false,
+                            false,
+                            p,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.ignore_review_group(kind, g_ix, cx);
+                            }),
+                        ))
+                        .child(org_action_btn(
+                            (
+                                if id_tag == "near" {
+                                    "org-near-review"
+                                } else {
+                                    "org-sim-review"
+                                },
+                                g_ix,
+                            ),
+                            "Review",
+                            IconName::Columns2,
+                            true,
+                            false,
+                            p,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_review(kind, g_ix, cx);
+                            }),
+                        )),
                 ),
         )
+        .child(thumbs_row)
         .child(
-            h_flex()
-                .gap(px(6.))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(org_action_btn(
-                    (
-                        if id_tag == "near" {
-                            "org-near-ignore"
-                        } else {
-                            "org-sim-ignore"
-                        },
-                        g_ix,
-                    ),
-                    "Ignore",
-                    IconName::EyeOff,
-                    false,
-                    false,
-                    p,
-                    cx.listener(move |this, _, _, cx| {
-                        this.ignore_review_group(kind, g_ix, cx);
-                    }),
-                ))
-                .child(org_action_btn(
-                    (
-                        if id_tag == "near" {
-                            "org-near-review"
-                        } else {
-                            "org-sim-review"
-                        },
-                        g_ix,
-                    ),
-                    "Review",
-                    IconName::Columns2,
-                    true,
-                    false,
-                    p,
-                    cx.listener(move |this, _, _, cx| {
-                        this.open_review(kind, g_ix, cx);
-                    }),
-                )),
+            div()
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .truncate()
+                .child(summary_names),
         )
         .into_any_element()
 }
@@ -2700,50 +2793,59 @@ fn render_recycle_confirm_modal(
         .into_any_element()
 }
 
-fn subtab_pill(
+fn organize_tab_item(
     id: impl Into<gpui::ElementId>,
-    label: String,
+    label: &str,
+    count: Option<usize>,
     active: bool,
-    disabled: bool,
     p: &Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
-    h_flex()
+    let aria: gpui::SharedString = label.to_string().into();
+    v_flex()
         .id(id)
         .role(Role::Tab)
+        .aria_label(aria)
         .aria_selected(active)
-        .h(px(30.))
-        .px(px(12.))
-        .items_center()
-        .rounded(px(15.))
-        .bg(if active {
-            p.selection
-        } else if disabled {
-            gpui::transparent_black()
-        } else {
-            p.tile_bg
-        })
-        .border(BORDER)
-        .border_color(if active { p.selection_border } else { p.border })
-        .text_xs()
-        .when(active, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-        .text_color(if disabled {
-            p.text_tertiary
-        } else if active {
+        .cursor_pointer()
+        .hover(|s| s.bg(p.hover.opacity(0.6)))
+        .rounded_t(radius::SMALL)
+        .on_click(on_click)
+        .child(
+            h_flex()
+                .h(px(34.))
+                .px(px(12.))
+                .gap(px(6.))
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(if active {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::MEDIUM
+                        })
+                        .text_color(if active { p.text } else { p.text_secondary })
+                        .child(label.to_string()),
+                )
+                .when_some(count, |d, c| {
+                    d.child(
+                        div()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(8.))
+                            .bg(if active { p.selection } else { p.hover })
+                            .text_xs()
+                            .text_color(if active { p.accent } else { p.text_tertiary })
+                            .child(format_count(c)),
+                    )
+                }),
+        )
+        .child(div().w_full().h(px(2.5)).bg(if active {
             p.accent
         } else {
-            p.text
-        })
-        .when(disabled, |d| {
-            d.opacity(0.55)
-                .tooltip(|_, cx| seiri_ui::tooltip::label("Coming in Phase B2", cx))
-        })
-        .when(!disabled, |d| {
-            d.cursor_pointer()
-                .hover(|s| s.bg(if active { p.selection } else { p.hover }))
-                .on_click(on_click)
-        })
-        .child(label)
+            gpui::transparent_black()
+        }))
 }
 
 pub(crate) fn org_action_btn(
@@ -2755,9 +2857,11 @@ pub(crate) fn org_action_btn(
     p: &Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let aria: gpui::SharedString = label.to_string().into();
     h_flex()
         .id(id)
         .role(Role::Button)
+        .aria_label(aria)
         .h(px(28.))
         .px(px(10.))
         .gap(px(6.))

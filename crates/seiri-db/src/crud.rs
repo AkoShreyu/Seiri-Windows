@@ -957,7 +957,7 @@ impl LibraryDb {
     pub fn set_tag_error(&self, media_id: i64, error: Option<&str>) -> Result<(), DbError> {
         let work = |conn: &rusqlite::Connection| -> Result<(), DbError> {
             conn.execute(
-                "UPDATE media SET tag_error = ?1 WHERE id = ?2",
+                "UPDATE media SET tag_error = ?1, tag_ignored = 0 WHERE id = ?2",
                 params![error, media_id],
             )?;
             if let Some(reason) = error {
@@ -981,6 +981,39 @@ impl LibraryDb {
             work(&self.conn)?;
             sp.commit()
         }
+    }
+
+    /// Dismiss a failed item from Needs Attention and exclude it from automatic untagged queueing.
+    pub fn dismiss_tag_failure(&self, media_id: i64) -> Result<(), DbError> {
+        self.in_transaction(|db| {
+            db.conn.execute(
+                "UPDATE media SET tag_ignored = 1, tag_error = NULL WHERE id = ?1",
+                [media_id],
+            )?;
+            db.conn
+                .execute("DELETE FROM tag_failures WHERE media_id = ?1", [media_id])?;
+            Ok(())
+        })
+    }
+
+    /// Dismiss all active failed items and exclude them from automatic untagged queueing.
+    pub fn dismiss_all_tag_failures(&self) -> Result<usize, DbError> {
+        self.in_transaction(|db| {
+            let affected = db.conn.execute(
+                "UPDATE media SET tag_ignored = 1, tag_error = NULL
+                 WHERE id IN (SELECT media_id FROM tag_failures)",
+                [],
+            )?;
+            db.conn.execute("DELETE FROM tag_failures", [])?;
+            Ok(affected)
+        })
+    }
+
+    /// Re-enable a previously dismissed item for tagging so "Tag untagged" can pick it up again.
+    pub fn undismiss_tag_item(&self, media_id: i64) -> Result<(), DbError> {
+        self.conn
+            .execute("UPDATE media SET tag_ignored = 0 WHERE id = ?1", [media_id])?;
+        Ok(())
     }
 
     pub fn upsert_embedding(
@@ -1202,7 +1235,7 @@ fn replace_tags_conn(
     set_media_tag_count(conn, media_id, after.len())?;
     if source == TagSource::Model {
         conn.execute(
-            "UPDATE media SET tag_error = NULL WHERE id = ?1",
+            "UPDATE media SET tag_error = NULL, tag_ignored = 0 WHERE id = ?1",
             [media_id],
         )?;
         conn.execute("DELETE FROM tag_failures WHERE media_id = ?1", [media_id])?;

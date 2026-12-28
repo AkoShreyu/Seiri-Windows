@@ -12,6 +12,7 @@ use seiri_ui::tokens::{BORDER, icon, radius};
 use seiri_ui::{FluentBuilder as _, Icon, IconName, Palette, h_flex, v_flex};
 
 use crate::organize_view::org_action_btn;
+use crate::settings_view::icon_action_btn;
 use crate::shell::SeiriShell;
 use seiri_app::library::{CleanupCandidate, CleanupCategory, run_cleanup_scan};
 use seiri_app::state::{format_bytes, format_count};
@@ -284,7 +285,7 @@ pub(crate) fn render_cleanup_tab(
             )),
     );
 
-    let mut stack = v_flex().max_w(px(980.)).gap(px(12.)).child(header_card);
+    let mut stack = v_flex().w_full().gap(px(12.)).child(header_card);
 
     let Some(ref res) = result_opt else {
         stack = stack.child(
@@ -323,52 +324,88 @@ pub(crate) fn render_cleanup_tab(
         return stack.into_any_element();
     };
 
-    // Category filter pills with item counts + reclaimable size
-    let mut pills = h_flex().gap(px(6.)).flex_wrap().items_center();
+    // Summary category card grid with item counts + reclaimable size
+    let mut cat_grid = h_flex().gap(px(8.)).flex_wrap().items_stretch();
     for (ix, &cat) in CleanupCategory::ALL.iter().enumerate() {
         let (cnt, bytes) = res.counts_by_cat.get(&cat).copied().unwrap_or((0, 0));
         let active = cat == active_cat;
-        let label = if bytes > 0 {
-            format!(
-                "{} ({} • {})",
-                cat.label(),
-                format_count(cnt),
-                format_bytes(i64::try_from(bytes).unwrap_or(i64::MAX))
-            )
-        } else {
-            format!("{} ({})", cat.label(), format_count(cnt))
+        let cat_icon = match cat {
+            CleanupCategory::Tiny => IconName::Images,
+            CleanupCategory::Huge => IconName::Layers,
+            CleanupCategory::Corrupt => IconName::TriangleAlert,
+            CleanupCategory::Screenshot => IconName::FileImage,
+            CleanupCategory::OrphanedSidecar => IconName::FileText,
+            CleanupCategory::EmptyFolder => IconName::Folder,
         };
-        pills = pills.child(
-            h_flex()
+        cat_grid = cat_grid.child(
+            v_flex()
                 .id(("org-clean-cat", ix))
                 .role(Role::Tab)
                 .aria_selected(active)
-                .h(px(28.))
-                .px(px(10.))
-                .items_center()
-                .rounded(px(14.))
-                .bg(if active { p.selection } else { p.tile_bg })
+                .flex_1()
+                .min_w(px(156.))
+                .p(px(10.))
+                .gap(px(6.))
+                .rounded(radius::MEDIUM)
+                .bg(if active { p.selection } else { p.card_bg })
                 .border(BORDER)
                 .border_color(if active { p.selection_border } else { p.border })
-                .text_xs()
-                .when(active, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-                .text_color(if active {
-                    p.accent
-                } else if cnt == 0 {
-                    p.text_tertiary
-                } else {
-                    p.text
-                })
                 .cursor_pointer()
                 .hover(|s| s.bg(if active { p.selection } else { p.hover }))
-                .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.organize_ui.cleanup_category = cat;
                     cx.notify();
-                })),
+                }))
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(Icon::new(cat_icon).size(icon::XS).text_color(if active {
+                            p.accent
+                        } else {
+                            p.text_secondary
+                        }))
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(8.))
+                                .bg(if active { p.card_bg } else { p.hover })
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(if cnt == 0 {
+                                    p.text_tertiary
+                                } else if active {
+                                    p.accent
+                                } else {
+                                    p.text
+                                })
+                                .child(format_count(cnt)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(if active { p.text } else { p.text_secondary })
+                        .truncate()
+                        .child(cat.label()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child(if bytes > 0 {
+                            format_bytes(i64::try_from(bytes).unwrap_or(i64::MAX))
+                        } else if cnt > 0 {
+                            "Review list".to_string()
+                        } else {
+                            "Clean".to_string()
+                        }),
+                ),
         );
     }
-    stack = stack.child(pills);
+    stack = stack.child(cat_grid);
 
     let cat_items: Vec<&CleanupCandidate> = res
         .items
@@ -602,12 +639,12 @@ pub(crate) fn render_cleanup_tab(
                 )
                 .child(
                     h_flex()
-                        .gap(px(6.))
+                        .gap(px(4.))
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(org_action_btn(
+                        .child(icon_action_btn(
                             ("org-clean-reveal", ix),
-                            "Reveal",
                             IconName::FolderOpen,
+                            "Reveal in Explorer",
                             false,
                             false,
                             p,
@@ -617,10 +654,10 @@ pub(crate) fn render_cleanup_tab(
                             }),
                         ))
                         .when(!item.is_dir, |d| {
-                            d.child(org_action_btn(
+                            d.child(icon_action_btn(
                                 ("org-clean-open", ix),
-                                "Open",
                                 IconName::ExternalLink,
+                                "Open file",
                                 false,
                                 false,
                                 p,

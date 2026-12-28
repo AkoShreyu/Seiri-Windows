@@ -707,24 +707,10 @@ fn folder_root_map(db: &LibraryDb) -> Result<HashMap<i64, PathBuf>, String> {
 /// Collect all non-missing items with `tag_count == 0` ready for AI tagging (`M6-T04`).
 pub fn collect_untagged_work_items(db_path: &Path) -> Result<Vec<TagWorkItem>, String> {
     let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
-    let roots = folder_root_map(&db)?;
-    let items = db
-        .search(&QueryExpr::Untagged, 50_000, 0)
+    let ids = db
+        .untagged_media_ids(None, 200_000)
         .map_err(|err| err.to_string())?;
-    Ok(items
-        .into_iter()
-        .filter_map(|item| {
-            let abs = abs_path_for(&item, &roots)?;
-            let media_kind = TagMediaKind::from_ext_and_kind(&item.ext, item.kind);
-            Some(TagWorkItem {
-                media_id: item.id,
-                path: abs,
-                display_name: item.file_name,
-                priority: TagPriority::Normal,
-                media_kind,
-            })
-        })
-        .collect())
+    collect_work_items_from_db(&db, &ids, TagPriority::Normal)
 }
 
 /// Collect [`TagWorkItem`] entries for explicit media IDs (e.g. gallery selection, `M6-T04`).
@@ -805,10 +791,13 @@ pub struct TaggingDashboardSnapshot {
     pub total_items: usize,
     pub tagged_items: usize,
     pub untagged_items: usize,
+    pub ignored_items: usize,
     pub folder_coverage: Vec<FolderCoverage>,
+    pub folder_roots: HashMap<i64, PathBuf>,
     pub failures: Vec<TagFailureRecord>,
     pub failure_count: usize,
     pub older_model_count: usize,
+    pub rating_distribution: seiri_db::RatingDistribution,
     pub top_general_tags: Vec<TagHit>,
     pub top_character_tags: Vec<TagHit>,
     pub list_items: Vec<TaggingDashboardItem>,
@@ -819,33 +808,50 @@ pub fn load_tagging_dashboard(
     db_path: &Path,
     enabled_model_ids: &[String],
     list_filter: TaggingListFilter,
+    filter_folder_id: Option<i64>,
+    search_query: &str,
 ) -> Result<TaggingDashboardSnapshot, String> {
     let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
-    let counts = db.library_counts().map_err(|err| err.to_string())?;
+    let folder_roots = folder_root_map(&db)?;
     let folder_coverage = db.folder_coverage().map_err(|err| err.to_string())?;
+    let total_items = folder_coverage.iter().map(|f| f.total).sum();
+    let tagged_items = folder_coverage.iter().map(|f| f.tagged).sum();
+    let untagged_items = folder_coverage.iter().map(|f| f.untagged).sum();
+    let ignored_items = folder_coverage.iter().map(|f| f.ignored).sum();
     let failure_count = db.count_tag_failures().map_err(|err| err.to_string())?;
     let failures = db.list_tag_failures(50).map_err(|err| err.to_string())?;
     let older_model_count = db
         .count_older_model_media(enabled_model_ids)
         .map_err(|err| err.to_string())?;
+    let rating_distribution = db.rating_distribution().map_err(|err| err.to_string())?;
     let top_general_tags = db
         .top_tags_by_category(TagCategory::General, 15)
         .map_err(|err| err.to_string())?;
     let top_character_tags = db
         .top_tags_by_category(TagCategory::Character, 15)
         .map_err(|err| err.to_string())?;
+    let search_opt = (!search_query.trim().is_empty()).then_some(search_query.trim());
     let list_items = db
-        .list_tagging_items(list_filter, enabled_model_ids, 200)
+        .list_tagging_items_filtered(
+            list_filter,
+            enabled_model_ids,
+            filter_folder_id,
+            search_opt,
+            200,
+        )
         .map_err(|err| err.to_string())?;
 
     Ok(TaggingDashboardSnapshot {
-        total_items: counts.total,
-        tagged_items: counts.total.saturating_sub(counts.untagged),
-        untagged_items: counts.untagged,
+        total_items,
+        tagged_items,
+        untagged_items,
+        ignored_items,
         folder_coverage,
+        folder_roots,
         failures,
         failure_count,
         older_model_count,
+        rating_distribution,
         top_general_tags,
         top_character_tags,
         list_items,

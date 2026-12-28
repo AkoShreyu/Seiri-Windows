@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS media (
     tag_error     TEXT,
     color_bucket  TEXT,
     perceptual_hash INTEGER,
-    seiri_mtime   TEXT
+    seiri_mtime   TEXT,
+    tag_ignored   INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS tags (
     id        INTEGER PRIMARY KEY,
@@ -119,6 +120,7 @@ CREATE INDEX IF NOT EXISTS ix_media_phash ON media(perceptual_hash);
 CREATE INDEX IF NOT EXISTS ix_media_folder ON media(folder_id);
 CREATE INDEX IF NOT EXISTS ix_media_missing ON media(is_missing);
 CREATE INDEX IF NOT EXISTS ix_media_folder_missing_tags ON media(folder_id, is_missing, tag_count);
+CREATE INDEX IF NOT EXISTS ix_media_folder_missing_ignored_tags ON media(folder_id, is_missing, tag_ignored, tag_count);
 CREATE INDEX IF NOT EXISTS ix_media_folder_missing_rel ON media(folder_id, is_missing, rel_path);
 CREATE INDEX IF NOT EXISTS ix_mt_tag ON media_tags(tag_id);
 CREATE INDEX IF NOT EXISTS ix_mt_media ON media_tags(media_id);
@@ -263,6 +265,7 @@ fn migrate_v5_to_v6(conn: &Connection) -> Result<(), DbError> {
          CREATE INDEX IF NOT EXISTS ix_media_folder ON media(folder_id);
          CREATE INDEX IF NOT EXISTS ix_media_missing ON media(is_missing);
          CREATE INDEX IF NOT EXISTS ix_media_folder_missing_tags ON media(folder_id, is_missing, tag_count);
+CREATE INDEX IF NOT EXISTS ix_media_folder_missing_ignored_tags ON media(folder_id, is_missing, tag_ignored, tag_count);
          CREATE INDEX IF NOT EXISTS ix_mt_tag ON media_tags(tag_id);
          CREATE INDEX IF NOT EXISTS ix_mt_media ON media_tags(media_id);
          CREATE INDEX IF NOT EXISTS ix_mt_source_model_media ON media_tags(source, model_id, media_id);
@@ -313,6 +316,7 @@ fn ensure_media_columns(conn: &Connection) -> Result<(), DbError> {
         ("color_bucket", "TEXT"),
         ("perceptual_hash", "INTEGER"),
         ("seiri_mtime", "TEXT"),
+        ("tag_ignored", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         if !have.iter().any(|column| column.eq_ignore_ascii_case(name)) {
             conn.execute(&format!("ALTER TABLE media ADD COLUMN {name} {ddl}"), [])?;

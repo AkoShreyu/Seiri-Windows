@@ -19,6 +19,7 @@ use seiri_ui::{FluentBuilder as _, Icon, IconName, Palette, h_flex, v_flex};
 
 use crate::organize_view::org_action_btn;
 use crate::preview_pane::chip_tint;
+use crate::settings_view::{dashed_border_overlay, icon_action_btn};
 use crate::shell::SeiriShell;
 use seiri_app::library::{
     abs_path_for, count_smart_album_preview, load_smart_albums_bundle, suggest_query_tags,
@@ -401,7 +402,7 @@ pub(crate) fn render_smart_albums_tab(
     let folder_roots = shell.organize_ui.snapshot.folder_roots.clone();
 
     let header = h_flex()
-        .max_w(px(980.))
+        .w_full()
         .p(px(14.))
         .justify_between()
         .items_center()
@@ -438,41 +439,30 @@ pub(crate) fn render_smart_albums_tab(
                         .child("Dynamic collections backed by tag chips and rating/type filters. Saved Smart Albums also appear in the sidebar."),
                 ),
         )
-        .when(!saved.is_empty(), |d| {
+        .when(builder_open && !saved.is_empty(), |d| {
             d.child(org_action_btn(
                 "org-sa-toggle-builder",
-                if shell.organize_ui.sa_builder_open {
-                    "Close builder"
-                } else {
-                    "New Smart Album"
-                },
-                if shell.organize_ui.sa_builder_open {
-                    IconName::X
-                } else {
-                    IconName::Plus
-                },
-                !shell.organize_ui.sa_builder_open,
+                "Close builder",
+                IconName::X,
+                false,
                 false,
                 p,
                 cx.listener(|this, _, _, cx| {
-                    this.organize_ui.sa_builder_open = !this.organize_ui.sa_builder_open;
-                    if this.organize_ui.sa_builder_open {
-                        this.refresh_smart_album_draft_count(cx);
-                    }
+                    this.organize_ui.sa_builder_open = false;
                     cx.notify();
                 }),
             ))
         });
 
-    let mut stack = v_flex().max_w(px(980.)).gap(px(14.)).child(header);
+    let mut stack = v_flex().w_full().gap(px(14.)).child(header);
 
     if builder_open {
         stack = stack.child(render_builder_card(shell, p, cx));
     }
 
-    // Saved Smart Albums grid/list
+    // Saved Smart Albums visual card grid + dashed-outline New Smart Album card
     if !saved.is_empty() {
-        let mut list = v_flex().gap(px(8.));
+        let mut grid = h_flex().gap(px(10.)).flex_wrap().items_stretch();
         for (ix, summary) in saved.iter().enumerate() {
             let album = &summary.album;
             let renaming = shell.organize_ui.sa_renaming_id == Some(album.id);
@@ -551,9 +541,12 @@ pub(crate) fn render_smart_albums_tab(
             let name_for_ren = album.name.clone();
             let id_for_del = album.id;
 
-            list = list.child(
+            grid = grid.child(
                 h_flex()
                     .id(("org-sa-card", ix))
+                    .flex_1()
+                    .min_w(px(320.))
+                    .max_w(px(510.))
                     .p(px(12.))
                     .gap(px(12.))
                     .items_center()
@@ -602,14 +595,14 @@ pub(crate) fn render_smart_albums_tab(
                                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
-                                    .child(div().w(px(240.)).child(Input::new(
+                                    .child(div().w(px(180.)).child(Input::new(
                                         &shell.organize_ui.sa_rename_input,
                                         sa_input_menu,
                                     )))
-                                    .child(org_action_btn(
+                                    .child(icon_action_btn(
                                         ("org-sa-ren-save", ix),
-                                        "Save",
                                         IconName::Check,
+                                        "Save name",
                                         true,
                                         false,
                                         p,
@@ -617,10 +610,10 @@ pub(crate) fn render_smart_albums_tab(
                                             this.commit_rename_smart_album(window, cx);
                                         }),
                                     ))
-                                    .child(org_action_btn(
+                                    .child(icon_action_btn(
                                         ("org-sa-ren-cancel", ix),
-                                        "Cancel",
                                         IconName::X,
+                                        "Cancel rename",
                                         false,
                                         false,
                                         p,
@@ -662,33 +655,35 @@ pub(crate) fn render_smart_albums_tab(
                     )
                     .child(
                         h_flex()
-                            .gap(px(6.))
+                            .gap(px(4.))
                             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation()
                             })
-                            .child(org_action_btn(
-                                ("org-sa-rename", ix),
-                                "Rename",
-                                IconName::Pencil,
-                                false,
-                                renaming,
-                                p,
-                                cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.begin_rename_smart_album(
-                                        id_for_ren,
-                                        &name_for_ren,
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            ))
-                            .child(org_action_btn(
+                            .when(!renaming, |d| {
+                                d.child(icon_action_btn(
+                                    ("org-sa-rename", ix),
+                                    IconName::Pencil,
+                                    "Rename Smart Album",
+                                    false,
+                                    false,
+                                    p,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.begin_rename_smart_album(
+                                            id_for_ren,
+                                            &name_for_ren,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                            })
+                            .child(icon_action_btn(
                                 ("org-sa-delete", ix),
-                                "Delete",
                                 IconName::Trash,
+                                "Delete Smart Album",
                                 false,
-                                false,
+                                true,
                                 p,
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
@@ -698,7 +693,46 @@ pub(crate) fn render_smart_albums_tab(
                     ),
             );
         }
-        stack = stack.child(list);
+
+        if !builder_open {
+            grid = grid.child(
+                h_flex()
+                    .id("org-sa-new-card")
+                    .relative()
+                    .flex_1()
+                    .min_w(px(320.))
+                    .max_w(px(510.))
+                    .min_h(px(80.))
+                    .p(px(12.))
+                    .gap(px(10.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(radius::MEDIUM)
+                    .bg(p.tile_bg.opacity(0.45))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover.opacity(0.6)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.organize_ui.sa_builder_open = true;
+                        this.refresh_smart_album_draft_count(cx);
+                        cx.notify();
+                    }))
+                    .child(dashed_border_overlay(p.border))
+                    .child(
+                        Icon::new(IconName::Plus)
+                            .size(icon::SM)
+                            .text_color(p.accent),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child("New Smart Album"),
+                    ),
+            );
+        }
+
+        stack = stack.child(grid);
     }
 
     // Suggested Smart Albums from top Characters / Artists

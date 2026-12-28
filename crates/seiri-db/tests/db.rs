@@ -917,6 +917,80 @@ fn dashboard_queries_cover_folders_failures_older_models_and_top_tags() {
 }
 
 #[test]
+fn dismissed_tag_failures_stay_excluded_until_undismissed_or_retried() {
+    use seiri_db::{TaggingItemStatus, TaggingListFilter};
+
+    let db = LibraryDb::open_in_memory().unwrap();
+    let f_id = db.upsert_folder("D:/Broken", Some("Broken")).unwrap();
+
+    let mut bad1 = sample("broken/corrupt1.jpg", MediaKind::Image);
+    bad1.folder_id = Some(f_id);
+    let mut bad2 = sample("broken/corrupt2.jpg", MediaKind::Image);
+    bad2.folder_id = Some(f_id);
+    let mut ok = sample("broken/good.png", MediaKind::Image);
+    ok.folder_id = Some(f_id);
+
+    let id_bad1 = db.upsert_media(&bad1).unwrap();
+    let id_bad2 = db.upsert_media(&bad2).unwrap();
+    let id_ok = db.upsert_media(&ok).unwrap();
+    db.set_rating(id_ok, Some("sensitive")).unwrap();
+
+    db.replace_tags(
+        id_ok,
+        TagSource::Model,
+        Some("joytag"),
+        &[ScoredTag {
+            name: "solo".to_string(),
+            category: TagCategory::General,
+            confidence: Some(0.9),
+            model_id: Some("joytag".to_string()),
+        }],
+    )
+    .unwrap();
+    db.set_tag_error(id_bad1, Some("corrupt jpeg")).unwrap();
+    db.set_tag_error(id_bad2, Some("empty file")).unwrap();
+
+    // Dismissing bad1 removes it from active failures AND untagged queueing
+    db.dismiss_tag_failure(id_bad1).unwrap();
+    assert_eq!(db.count_tag_failures().unwrap(), 1);
+    let active_fails = db.list_tag_failures(10).unwrap();
+    assert_eq!(active_fails.len(), 1);
+    assert_eq!(active_fails[0].media_id, id_bad2);
+
+    assert_eq!(db.untagged_media_ids(None, 100).unwrap(), vec![id_bad2]);
+    assert_eq!(
+        db.untagged_media_ids(Some(f_id), 100).unwrap(),
+        vec![id_bad2]
+    );
+
+    let ignored_rows = db
+        .list_tagging_items_filtered(TaggingListFilter::Ignored, &[], None, None, 50)
+        .unwrap();
+    assert_eq!(ignored_rows.len(), 1);
+    assert_eq!(ignored_rows[0].media_id, id_bad1);
+    assert_eq!(ignored_rows[0].status, TaggingItemStatus::Ignored);
+
+    let queued_rows = db
+        .list_tagging_items_filtered(TaggingListFilter::Queued, &[], None, None, 50)
+        .unwrap();
+    assert!(queued_rows.is_empty());
+
+    // Dismiss all clears bad2 too
+    assert_eq!(db.dismiss_all_tag_failures().unwrap(), 1);
+    assert_eq!(db.count_tag_failures().unwrap(), 0);
+    assert!(db.untagged_media_ids(None, 100).unwrap().is_empty());
+
+    // Un-dismissing bad1 makes it eligible for Tag untagged again
+    db.undismiss_tag_item(id_bad1).unwrap();
+    assert_eq!(db.untagged_media_ids(None, 100).unwrap(), vec![id_bad1]);
+
+    // Rating distribution accurately counts sensitive & unrated
+    let dist = db.rating_distribution().unwrap();
+    assert_eq!(dist.sensitive, 1);
+    assert_eq!(dist.unrated, 2);
+}
+
+#[test]
 fn exact_duplicates_best_pick_ranking_and_near_duplicate_clustering() {
     use seiri_db::{DuplicateItem, compare_best_pick, phash_distance, similarity_percent};
 

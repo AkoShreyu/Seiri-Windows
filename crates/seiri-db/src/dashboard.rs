@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, params_from_iter, types::Value};
-use seiri_core::TagCategory;
+use seiri_core::{MediaKind, TagCategory};
 
 use crate::{DbError, LibraryDb, TagHit};
 
@@ -17,12 +17,31 @@ pub struct FolderCoverage {
     pub total: usize,
     pub tagged: usize,
     pub untagged: usize,
+    pub ignored: usize,
+}
+
+/// Library-wide rating breakdown across non-missing media.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RatingDistribution {
+    pub general: usize,
+    pub sensitive: usize,
+    pub questionable: usize,
+    pub explicit: usize,
+    pub unrated: usize,
+}
+
+impl RatingDistribution {
+    #[must_use]
+    pub const fn total(&self) -> usize {
+        self.general + self.sensitive + self.questionable + self.explicit + self.unrated
+    }
 }
 
 /// Persisted tagging failure record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagFailureRecord {
     pub media_id: i64,
+    pub folder_id: Option<i64>,
     pub file_name: String,
     pub rel_path: String,
     pub reason: String,
@@ -43,6 +62,10 @@ pub struct OlderModelItem {
 pub enum TaggingListFilter {
     #[default]
     All,
+    Queued,
+    Tagged,
+    Failed,
+    Ignored,
     Untagged,
     NeedsAttention,
     OlderModel,
@@ -56,12 +79,22 @@ impl TaggingListFilter {
         Self::OlderModel,
     ];
 
+    pub const SEGMENTED: &[Self] = &[
+        Self::All,
+        Self::Queued,
+        Self::Tagged,
+        Self::Failed,
+        Self::Ignored,
+    ];
+
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::All => "All items",
-            Self::Untagged => "Untagged",
-            Self::NeedsAttention => "Needs attention",
+            Self::All => "All",
+            Self::Queued | Self::Untagged => "Queued",
+            Self::Tagged => "Tagged",
+            Self::Failed | Self::NeedsAttention => "Failed",
+            Self::Ignored => "Ignored",
             Self::OlderModel => "Older model",
         }
     }
@@ -73,6 +106,7 @@ pub enum TaggingItemStatus {
     Tagged,
     Untagged,
     Failed,
+    Ignored,
     OlderModel,
 }
 
@@ -80,9 +114,16 @@ pub enum TaggingItemStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaggingDashboardItem {
     pub media_id: i64,
+    pub folder_id: Option<i64>,
+    pub folder_name: Option<String>,
     pub file_name: String,
     pub rel_path: String,
+    pub ext: String,
+    pub kind: MediaKind,
+    pub byte_size: i64,
     pub tag_count: i32,
+    pub model_id: Option<String>,
+    pub tag_ignored: bool,
     pub status: TaggingItemStatus,
     pub detail: Option<String>,
 }
@@ -97,7 +138,8 @@ impl LibraryDb {
         let mut stmt = self.conn.prepare(
             "SELECT f.id, f.root_path, f.label,
                     COUNT(m.id) AS total_count,
-                    COALESCE(SUM(CASE WHEN m.tag_count > 0 THEN 1 ELSE 0 END), 0) AS tagged_count
+                    COALESCE(SUM(CASE WHEN m.tag_count > 0 THEN 1 ELSE 0 END), 0) AS tagged_count,
+                    COALESCE(SUM(CASE WHEN m.tag_count = 0 AND m.tag_ignored != 0 THEN 1 ELSE 0 END), 0) AS ignored_count
              FROM folders f
              LEFT JOIN media m ON m.folder_id = f.id AND m.is_missing = 0
              GROUP BY f.id
@@ -106,19 +148,51 @@ impl LibraryDb {
         let rows = stmt.query_map([], |row| {
             let total = usize::try_from(row.get::<_, i64>(3)?.max(0)).unwrap_or(0);
             let tagged = usize::try_from(row.get::<_, i64>(4)?.max(0)).unwrap_or(0);
+            let ignored = usize::try_from(row.get::<_, i64>(5)?.max(0)).unwrap_or(0);
             Ok(FolderCoverage {
                 folder_id: row.get(0)?,
                 root_path: row.get(1)?,
                 label: row.get(2)?,
                 total,
                 tagged,
-                untagged: total.saturating_sub(tagged),
+                untagged: total.saturating_sub(tagged).saturating_sub(ignored),
+                ignored,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
     }
 
-    /// Count present media items with a recorded tagging failure.
+    /// Count non-missing media items grouped by Danbooru rating.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite error if the query fails.
+    pub fn rating_distribution(&self) -> Result<RatingDistribution, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT LOWER(COALESCE(rating, '')), COUNT(*)
+             FROM media
+             WHERE is_missing = 0
+             GROUP BY LOWER(COALESCE(rating, ''))",
+        )?;
+        let mut dist = RatingDistribution::default();
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (rating, count) = row?;
+            let n = usize::try_from(count.max(0)).unwrap_or(0);
+            match rating.as_str() {
+                "general" | "g" => dist.general += n,
+                "sensitive" | "s" => dist.sensitive += n,
+                "questionable" | "q" => dist.questionable += n,
+                "explicit" | "e" => dist.explicit += n,
+                _ => dist.unrated += n,
+            }
+        }
+        Ok(dist)
+    }
+
+    /// Count present media items with a recorded tagging failure (excluding dismissed items).
     ///
     /// # Errors
     ///
@@ -128,7 +202,7 @@ impl LibraryDb {
             "SELECT COUNT(*)
              FROM tag_failures tf
              JOIN media m ON m.id = tf.media_id
-             WHERE m.is_missing = 0",
+             WHERE m.is_missing = 0 AND m.tag_ignored = 0",
             [],
             |row| row.get(0),
         )?;
@@ -142,20 +216,21 @@ impl LibraryDb {
     /// Returns a SQLite error if the query fails.
     pub fn list_tag_failures(&self, limit: usize) -> Result<Vec<TagFailureRecord>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT tf.media_id, m.file_name, m.rel_path, tf.reason, tf.failed_at
+            "SELECT tf.media_id, m.folder_id, m.file_name, m.rel_path, tf.reason, tf.failed_at
              FROM tag_failures tf
              JOIN media m ON m.id = tf.media_id
-             WHERE m.is_missing = 0
+             WHERE m.is_missing = 0 AND m.tag_ignored = 0
              ORDER BY tf.failed_at DESC, tf.media_id DESC
              LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit as i64], |row| {
             Ok(TagFailureRecord {
                 media_id: row.get(0)?,
-                file_name: row.get(1)?,
-                rel_path: row.get(2)?,
-                reason: row.get(3)?,
-                failed_at: row.get(4)?,
+                folder_id: row.get(1)?,
+                file_name: row.get(2)?,
+                rel_path: row.get(3)?,
+                reason: row.get(4)?,
+                failed_at: row.get(5)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
@@ -287,6 +362,7 @@ impl LibraryDb {
             "SELECT id FROM media
              WHERE is_missing = 0
                AND tag_count = 0
+               AND tag_ignored = 0
                AND (?1 IS NULL OR folder_id = ?1)
              ORDER BY id ASC
              LIMIT ?2",
@@ -336,121 +412,230 @@ impl LibraryDb {
         enabled_model_ids: &[String],
         limit: usize,
     ) -> Result<Vec<TaggingDashboardItem>, DbError> {
+        self.list_tagging_items_filtered(filter, enabled_model_ids, None, None, limit)
+    }
+
+    /// Filter the unified Tagging Dashboard item list by status, optional folder, and search query.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite error if the query fails.
+    pub fn list_tagging_items_filtered(
+        &self,
+        filter: TaggingListFilter,
+        enabled_model_ids: &[String],
+        folder_id: Option<i64>,
+        search: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<TaggingDashboardItem>, DbError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
+
+        let mut clauses = vec!["m.is_missing = 0".to_string()];
+        let mut params: Vec<Value> = Vec::new();
+
+        if let Some(fid) = folder_id {
+            clauses.push("m.folder_id = ?".to_string());
+            params.push(Value::Integer(fid));
+        }
+
+        if let Some(q) = search.map(str::trim).filter(|s| !s.is_empty()) {
+            let escaped = q
+                .to_ascii_lowercase()
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pat = format!("%{escaped}%");
+            clauses.push(
+                "(LOWER(m.file_name) LIKE ? ESCAPE '\\' OR LOWER(m.rel_path) LIKE ? ESCAPE '\\')"
+                    .to_string(),
+            );
+            params.push(Value::Text(pat.clone()));
+            params.push(Value::Text(pat));
+        }
+
         match filter {
-            TaggingListFilter::NeedsAttention => {
-                let items = self.list_tag_failures(limit)?;
-                Ok(items
-                    .into_iter()
-                    .map(|f| TaggingDashboardItem {
-                        media_id: f.media_id,
-                        file_name: f.file_name,
-                        rel_path: f.rel_path,
-                        tag_count: 0,
-                        status: TaggingItemStatus::Failed,
-                        detail: Some(f.reason),
-                    })
-                    .collect())
-            }
-            TaggingListFilter::OlderModel => {
-                let items = self.list_older_model_media(enabled_model_ids, limit)?;
-                Ok(items
-                    .into_iter()
-                    .map(|o| TaggingDashboardItem {
-                        media_id: o.media_id,
-                        file_name: o.file_name,
-                        rel_path: o.rel_path,
-                        tag_count: 0,
-                        status: TaggingItemStatus::OlderModel,
-                        detail: Some(o.model_ids.join(", ")),
-                    })
-                    .collect())
+            TaggingListFilter::All => {}
+            TaggingListFilter::Queued => {
+                clauses.push("m.tag_count = 0".to_string());
+                clauses.push("m.tag_ignored = 0".to_string());
+                clauses.push("tf.media_id IS NULL".to_string());
             }
             TaggingListFilter::Untagged => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT m.id, m.file_name, m.rel_path, m.tag_count, tf.reason
-                     FROM media m
-                     LEFT JOIN tag_failures tf ON tf.media_id = m.id
-                     WHERE m.is_missing = 0 AND m.tag_count = 0
-                     ORDER BY m.id DESC
-                     LIMIT ?1",
-                )?;
-                let rows = stmt.query_map([limit as i64], |row| {
-                    let reason: Option<String> = row.get(4)?;
-                    let status = if reason.is_some() {
-                        TaggingItemStatus::Failed
-                    } else {
-                        TaggingItemStatus::Untagged
-                    };
-                    Ok(TaggingDashboardItem {
-                        media_id: row.get(0)?,
-                        file_name: row.get(1)?,
-                        rel_path: row.get(2)?,
-                        tag_count: row.get(3)?,
-                        status,
-                        detail: reason,
-                    })
-                })?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+                clauses.push("m.tag_count = 0".to_string());
+                clauses.push("m.tag_ignored = 0".to_string());
             }
-            TaggingListFilter::All => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT m.id, m.file_name, m.rel_path, m.tag_count, tf.reason
-                     FROM media m
-                     LEFT JOIN tag_failures tf ON tf.media_id = m.id
-                     WHERE m.is_missing = 0
-                     ORDER BY
-                         CASE WHEN tf.media_id IS NOT NULL THEN 0
-                              WHEN m.tag_count = 0 THEN 1
-                              ELSE 2 END,
-                         m.id DESC
-                     LIMIT ?1",
-                )?;
-                let rows = stmt.query_map([limit as i64], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i32>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                    ))
-                })?;
-                let mut raw = Vec::new();
-                for row in rows {
-                    raw.push(row?);
+            TaggingListFilter::Tagged => {
+                clauses.push("m.tag_count > 0".to_string());
+                clauses.push("tf.media_id IS NULL".to_string());
+            }
+            TaggingListFilter::Failed | TaggingListFilter::NeedsAttention => {
+                clauses.push("tf.media_id IS NOT NULL".to_string());
+                clauses.push("m.tag_ignored = 0".to_string());
+            }
+            TaggingListFilter::Ignored => {
+                clauses.push("m.tag_ignored != 0".to_string());
+            }
+            TaggingListFilter::OlderModel => {
+                let active = normalized_model_ids(enabled_model_ids);
+                if active.is_empty() {
+                    return Ok(Vec::new());
                 }
-
-                let older_map = self.older_models_for_ids(
-                    &raw.iter().map(|r| r.0).collect::<Vec<_>>(),
-                    enabled_model_ids,
-                )?;
-
-                Ok(raw
-                    .into_iter()
-                    .map(|(media_id, file_name, rel_path, tag_count, reason)| {
-                        let (status, detail) = if let Some(err) = reason {
-                            (TaggingItemStatus::Failed, Some(err))
-                        } else if let Some(models) = older_map.get(&media_id) {
-                            (TaggingItemStatus::OlderModel, Some(models.join(", ")))
-                        } else if tag_count == 0 {
-                            (TaggingItemStatus::Untagged, None)
-                        } else {
-                            (TaggingItemStatus::Tagged, None)
-                        };
-                        TaggingDashboardItem {
-                            media_id,
-                            file_name,
-                            rel_path,
-                            tag_count,
-                            status,
-                            detail,
-                        }
-                    })
-                    .collect())
+                let ph = vec!["?"; active.len()].join(", ");
+                clauses.push(format!(
+                    "EXISTS (
+                        SELECT 1 FROM media_tags mt
+                        WHERE mt.media_id = m.id
+                          AND mt.source = 'model'
+                          AND COALESCE(LOWER(mt.model_id), '') NOT IN ({ph})
+                    )"
+                ));
+                for m in active {
+                    params.push(Value::Text(m));
+                }
             }
         }
+
+        let order_clause = match filter {
+            TaggingListFilter::All => {
+                "CASE WHEN tf.media_id IS NOT NULL AND m.tag_ignored = 0 THEN 0
+                      WHEN m.tag_ignored != 0 THEN 3
+                      WHEN m.tag_count = 0 THEN 1
+                      ELSE 2 END,
+                 m.id DESC"
+            }
+            TaggingListFilter::Failed | TaggingListFilter::NeedsAttention => {
+                "tf.failed_at DESC, m.id DESC"
+            }
+            _ => "m.id DESC",
+        };
+
+        let sql = format!(
+            "SELECT m.id, m.folder_id, f.label, f.root_path, m.file_name, m.rel_path,
+                    m.ext, m.kind, m.byte_size, m.tag_count, m.tag_ignored, tf.reason
+             FROM media m
+             LEFT JOIN folders f ON f.id = m.folder_id
+             LEFT JOIN tag_failures tf ON tf.media_id = m.id
+             WHERE {}
+             ORDER BY {order_clause}
+             LIMIT ?",
+            clauses.join(" AND ")
+        );
+        params.push(Value::Integer(limit as i64));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+            let kind_str: String = row.get(7)?;
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                kind_str,
+                row.get::<_, i64>(8)?,
+                row.get::<_, i32>(9)?,
+                row.get::<_, i64>(10)? != 0,
+                row.get::<_, Option<String>>(11)?,
+            ))
+        })?;
+        let mut raw = Vec::new();
+        for row in rows {
+            raw.push(row?);
+        }
+
+        let ids: Vec<i64> = raw.iter().map(|r| r.0).collect();
+        let older_map = self.older_models_for_ids(&ids, enabled_model_ids)?;
+        let model_map = self.primary_models_for_ids(&ids)?;
+
+        raw.into_iter()
+            .map(
+                |(
+                    media_id,
+                    folder_id,
+                    folder_label,
+                    folder_root,
+                    file_name,
+                    rel_path,
+                    ext,
+                    kind_str,
+                    byte_size,
+                    tag_count,
+                    tag_ignored,
+                    reason,
+                )| {
+                    let kind = MediaKind::parse(&kind_str).unwrap_or(MediaKind::Image);
+                    let folder_name = folder_label.filter(|l| !l.trim().is_empty()).or_else(|| {
+                        folder_root.and_then(|rp| {
+                            std::path::Path::new(&rp)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                        })
+                    });
+                    let model_id = model_map.get(&media_id).cloned();
+                    let (status, detail) = if tag_ignored {
+                        (TaggingItemStatus::Ignored, reason)
+                    } else if let Some(err) = reason {
+                        (TaggingItemStatus::Failed, Some(err))
+                    } else if let Some(models) = older_map.get(&media_id) {
+                        (TaggingItemStatus::OlderModel, Some(models.join(", ")))
+                    } else if tag_count == 0 {
+                        (TaggingItemStatus::Untagged, None)
+                    } else {
+                        (TaggingItemStatus::Tagged, None)
+                    };
+                    Ok(TaggingDashboardItem {
+                        media_id,
+                        folder_id,
+                        folder_name,
+                        file_name,
+                        rel_path,
+                        ext,
+                        kind,
+                        byte_size,
+                        tag_count,
+                        model_id,
+                        tag_ignored,
+                        status,
+                        detail,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    fn primary_models_for_ids(&self, media_ids: &[i64]) -> Result<HashMap<i64, String>, DbError> {
+        if media_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut out: HashMap<i64, String> = HashMap::new();
+        for chunk in media_ids.chunks(500) {
+            let id_ph = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT mt.media_id, GROUP_CONCAT(DISTINCT mt.model_id)
+                 FROM media_tags mt
+                 WHERE mt.media_id IN ({id_ph})
+                   AND mt.source = 'model'
+                   AND mt.model_id IS NOT NULL
+                   AND length(trim(mt.model_id)) > 0
+                 GROUP BY mt.media_id"
+            );
+            let params: Vec<Value> = chunk.iter().copied().map(Value::Integer).collect();
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, raw) = row?;
+                if !raw.is_empty() {
+                    out.insert(id, raw);
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn older_models_for_ids(

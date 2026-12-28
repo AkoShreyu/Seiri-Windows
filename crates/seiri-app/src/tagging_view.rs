@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
@@ -10,10 +10,12 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, AppContext as _, Bounds, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Role, ScrollHandle, StatefulInteractiveElement, Styled, Window, canvas,
-    div, px,
+    ObjectFit, ParentElement, Pixels, Role, ScrollHandle, StatefulInteractiveElement, Styled,
+    StyledImage as _, Window, canvas, div, hsla, img, px,
 };
+use seiri_core::{MediaItem, MediaKind};
 use seiri_db::{CaptionKind, LibraryDb, MediaCaptionRecord, TaggingItemStatus, TaggingListFilter};
+use seiri_media::resolve_media_path;
 use seiri_tagger::catalog::{
     ModelCatalogEntry, ModelRole, PreprocessKind, TagMediaKind, build_custom_hf_entry,
     delete_model_files, install_local_custom_model, is_model_installed, merged_catalog,
@@ -45,14 +47,14 @@ use seiri_tagger::whisper_runtime::{
     WhisperInstallProgress, WhisperInstallStatus, install_whisper_runtime, remove_whisper_runtime,
     whisper_runtime_status,
 };
-use seiri_ui::input::InputState;
+use seiri_ui::input::{Input, InputState};
 use seiri_ui::scrollbar::{Scrollbar, ScrollbarMode};
 use seiri_ui::tokens::{BORDER, icon, radius, space, typography};
 use seiri_ui::{FluentBuilder as _, Icon, IconName, Palette, h_flex, v_flex};
 
 use crate::menu::{MenuItem, OpenMenu};
 use crate::preview_pane::chip_tint;
-use crate::settings_view::{SettingsSection, action_chip};
+use crate::settings_view::{SettingsSection, action_chip, fluent_switch, icon_action_btn};
 use crate::shell::SeiriShell;
 use crate::win_dialogs::pick_file;
 use seiri_app::library::{
@@ -61,7 +63,7 @@ use seiri_app::library::{
     collect_untagged_work_items_for_folder, collect_work_items_by_ids, load_danbooru_counts,
     load_tagging_dashboard, save_item_caption_or_transcript,
 };
-use seiri_app::state::format_count;
+use seiri_app::state::{RatingFilter, format_count};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActiveTaggerJob {
@@ -112,7 +114,11 @@ pub(crate) struct TaggerUiState {
     pub preprocess_dropdown_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub dashboard: TaggingDashboardSnapshot,
     pub list_filter: TaggingListFilter,
-    pub filter_dropdown_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub filter_folder_id: Option<i64>,
+    pub filter_folder_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub queue_search_input: Entity<InputState>,
+    pub queue_search_text: String,
+    pub bridge_menu_open: bool,
     pub scroll: ScrollHandle,
 }
 
@@ -120,6 +126,8 @@ impl TaggerUiState {
     pub fn new(window: &mut Window, cx: &mut Context<SeiriShell>) -> Self {
         let custom_repo_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo or HuggingFace URL…"));
+        let queue_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search filename or path…"));
         let data_dir = seiri_app::data_directory();
         let ffmpeg_status = ffmpeg_install_status(&data_dir);
         let ffmpeg_available = ffmpeg_status.installed;
@@ -160,7 +168,11 @@ impl TaggerUiState {
             preprocess_dropdown_bounds: Rc::new(Cell::new(Bounds::default())),
             dashboard: TaggingDashboardSnapshot::default(),
             list_filter: TaggingListFilter::All,
-            filter_dropdown_bounds: Rc::new(Cell::new(Bounds::default())),
+            filter_folder_id: None,
+            filter_folder_bounds: Rc::new(Cell::new(Bounds::default())),
+            queue_search_input,
+            queue_search_text: String::new(),
+            bridge_menu_open: false,
             scroll: ScrollHandle::new(),
         }
     }
@@ -183,17 +195,99 @@ impl SeiriShell {
             }
         }
         let filter = self.tagger_ui.list_filter;
+        let filter_folder = self.tagger_ui.filter_folder_id;
+        let search_q = self.tagger_ui.queue_search_text.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
-                .background_spawn(
-                    async move { load_tagging_dashboard(&db_path, &enabled_ids, filter) },
-                )
+                .background_spawn(async move {
+                    load_tagging_dashboard(&db_path, &enabled_ids, filter, filter_folder, &search_q)
+                })
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 if let Ok(snap) = res {
                     shell.tagger_ui.dashboard = snap;
                     cx.notify();
                 }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn dismiss_tag_failure(&mut self, media_id: i64, cx: &mut Context<Self>) {
+        let db_path = self.db_path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let db = LibraryDb::open(&db_path).map_err(|e| e.to_string())?;
+                    db.dismiss_tag_failure(media_id).map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(()) => {
+                        shell.status_notice =
+                            Some("Dismissed item from untagged tagging queue".to_string());
+                        shell.refresh_tagging_dashboard(cx);
+                    }
+                    Err(err) => {
+                        shell.status_notice = Some(format!("Dismiss failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn dismiss_all_tag_failures(&mut self, cx: &mut Context<Self>) {
+        let db_path = self.db_path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let db = LibraryDb::open(&db_path).map_err(|e| e.to_string())?;
+                    db.dismiss_all_tag_failures().map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(n) => {
+                        shell.status_notice = Some(format!(
+                            "Dismissed {} item{} from untagged queue",
+                            format_count(n),
+                            if n == 1 { "" } else { "s" }
+                        ));
+                        shell.refresh_tagging_dashboard(cx);
+                    }
+                    Err(err) => {
+                        shell.status_notice = Some(format!("Dismiss all failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn undismiss_tag_item(&mut self, media_id: i64, cx: &mut Context<Self>) {
+        let db_path = self.db_path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let db = LibraryDb::open(&db_path).map_err(|e| e.to_string())?;
+                    db.undismiss_tag_item(media_id).map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(()) => {
+                        shell.status_notice = Some("Restored item to tagging queue".to_string());
+                        shell.refresh_tagging_dashboard(cx);
+                    }
+                    Err(err) => {
+                        shell.status_notice = Some(format!("Restore failed: {err}"));
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -1704,50 +1798,47 @@ pub(crate) fn render_tagging_view(
             .join(", ")
     };
 
-    let mut content = v_flex()
-        .id("tagging-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .track_scroll(&st.scroll)
-        .p(px(22.))
-        .gap(space::LG)
-        .child(
-            h_flex()
-                .max_w(px(940.))
-                .justify_between()
-                .items_center()
-                .flex_wrap()
-                .gap(space::MD)
-                .child(
-                    v_flex()
-                        .gap(px(2.))
-                        .child(
-                            typography::TITLE
-                                .apply(div())
-                                .text_color(p.text)
-                                .child("Tagging"),
-                        )
-                        .child(div().text_xs().text_color(p.text_secondary).child(format!(
-                            "{} of {} tagged • Active: {}",
-                            format_count(dash.tagged_items),
-                            format_count(dash.total_items),
-                            active_model_names
-                        ))),
-                )
-                .child(action_chip(
-                    "tg-open-settings",
-                    "Models & Settings",
-                    IconName::SlidersHorizontal,
-                    false,
-                    p,
-                    cx.listener(|this, _, window, cx| {
-                        this.open_settings_section(SettingsSection::Tagging, window, cx);
-                    }),
-                )),
-        );
+    let mut content = v_flex().w_full().max_w(px(1140.)).gap(space::LG).child(
+        h_flex()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .flex_wrap()
+            .gap(space::MD)
+            .child(
+                v_flex()
+                    .gap(px(2.))
+                    .child(
+                        typography::TITLE
+                            .apply(div())
+                            .text_color(p.text)
+                            .child("Tagging"),
+                    )
+                    .child(div().text_xs().text_color(p.text_secondary).child(format!(
+                        "{} of {} tagged • Active: {}{}",
+                        format_count(dash.tagged_items),
+                        format_count(dash.total_items),
+                        active_model_names,
+                        if dash.ignored_items > 0 {
+                            format!(" • {} ignored", format_count(dash.ignored_items))
+                        } else {
+                            String::new()
+                        }
+                    ))),
+            )
+            .child(action_chip(
+                "tg-open-settings",
+                "Models & Settings",
+                IconName::SlidersHorizontal,
+                false,
+                p,
+                cx.listener(|this, _, window, cx| {
+                    this.open_settings_section(SettingsSection::Tagging, window, cx);
+                }),
+            )),
+    );
 
-    // 1. Current Job Card (Live progress + ETA + speed when active, compact quick-action row when idle)
+    // 1. Top Summary Grid: compact Current Job + Per-Folder Coverage side-by-side
     let job_card = if is_busy && let Some(ref prog) = st.progress {
         let pct = if prog.total > 0 {
             ((prog.done as f32 / prog.total as f32) * 100.0).clamp(0.0, 100.0)
@@ -1761,7 +1852,7 @@ pub(crate) fn render_tagging_view(
         let phase_label = match prog.phase {
             QueuePhase::Loading => "Loading model",
             QueuePhase::Tagging => "Tagging",
-            QueuePhase::Embedding => "Computing CLIP embeddings",
+            QueuePhase::Embedding => "Computing CLIP",
             QueuePhase::Paused => "Paused",
             QueuePhase::Done => "Completed",
             QueuePhase::Cancelled => "Cancelled",
@@ -1771,8 +1862,9 @@ pub(crate) fn render_tagging_view(
         let eta = format_eta(remaining, prog.items_per_sec, paused);
 
         v_flex()
-            .max_w(px(940.))
-            .p(px(16.))
+            .flex_1()
+            .min_w(px(340.))
+            .p(px(14.))
             .gap(px(10.))
             .rounded(radius::MEDIUM)
             .bg(p.card_bg)
@@ -1785,9 +1877,8 @@ pub(crate) fn render_tagging_view(
                     .flex_wrap()
                     .gap(px(8.))
                     .child(
-                        h_flex()
-                            .gap(px(10.))
-                            .items_baseline()
+                        v_flex()
+                            .gap(px(2.))
                             .child(
                                 div()
                                     .text_sm()
@@ -1868,7 +1959,7 @@ pub(crate) fn render_tagging_view(
             .child(
                 h_flex()
                     .justify_between()
-                    .gap(px(12.))
+                    .gap(px(10.))
                     .child(
                         div()
                             .flex_1()
@@ -1888,6 +1979,7 @@ pub(crate) fn render_tagging_view(
                             div()
                                 .text_xs()
                                 .text_color(p.accent)
+                                .truncate()
                                 .child(labels.join(" • ")),
                         )
                     }),
@@ -1897,9 +1989,11 @@ pub(crate) fn render_tagging_view(
         let sel_count = selected_ids.len();
         let sel_ids = selected_ids.clone();
         v_flex()
-            .max_w(px(940.))
-            .p(px(16.))
+            .flex_1()
+            .min_w(px(340.))
+            .p(px(14.))
             .gap(px(10.))
+            .justify_between()
             .rounded(radius::MEDIUM)
             .bg(p.card_bg)
             .border(BORDER)
@@ -1908,102 +2002,91 @@ pub(crate) fn render_tagging_view(
                 h_flex()
                     .justify_between()
                     .items_center()
-                    .flex_wrap()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .child(
-                        v_flex()
-                            .gap(px(2.))
-                            .child(
-                                h_flex()
-                                    .gap(px(8.))
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(p.text)
-                                            .child("Current job"),
-                                    )
-                                    .when_some(st.last_active_provider.as_ref(), |d, prov| {
-                                        d.child(
-                                            div()
-                                                .px(px(7.))
-                                                .py(px(1.))
-                                                .rounded(px(8.))
-                                                .bg(p.selection)
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(p.accent)
-                                                .child(format!("Active: {prov}")),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div().text_xs().text_color(p.text_secondary).child(
-                                    st.last_summary
-                                        .clone()
-                                        .unwrap_or_else(|| "Idle • Ready to tag".to_string()),
-                                ),
-                            ),
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("Current job"),
                     )
-                    .child(
-                        h_flex()
-                            .gap(px(8.))
-                            .flex_wrap()
-                            .child(tag_action_btn(
-                                "tg-tag-untagged",
-                                &if untagged > 0 {
-                                    format!("Tag untagged ({})", format_count(untagged))
-                                } else {
-                                    "Tag untagged".to_string()
-                                },
-                                IconName::Sparkles,
-                                true,
-                                untagged == 0,
-                                p,
-                                cx.listener(|this, _, _, cx| this.start_tag_untagged(cx)),
-                            ))
-                            .child(tag_action_btn(
-                                "tg-tag-selection",
-                                &if sel_count > 0 {
-                                    format!("Tag selection ({})", format_count(sel_count))
-                                } else {
-                                    "Tag selection".to_string()
-                                },
-                                IconName::Tag,
-                                false,
-                                sel_count == 0,
-                                p,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.start_tag_selection(sel_ids.clone(), cx);
-                                }),
-                            ))
-                            .when(clip_installed, |d| {
-                                d.child(tag_action_btn(
-                                    "tg-compute-clip",
-                                    "Compute CLIP",
-                                    IconName::Images,
-                                    false,
-                                    false,
-                                    p,
-                                    cx.listener(|this, _, _, cx| this.start_clip_embeddings(cx)),
-                                ))
-                            }),
-                    ),
+                    .when_some(st.last_active_provider.as_ref(), |d, prov| {
+                        d.child(
+                            div()
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(8.))
+                                .bg(p.selection)
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(p.accent)
+                                .child(format!("Active: {prov}")),
+                        )
+                    }),
+            )
+            .child(
+                div().text_xs().text_color(p.text_secondary).child(
+                    st.last_summary
+                        .clone()
+                        .unwrap_or_else(|| "Idle • Ready to tag new or selected media".to_string()),
+                ),
+            )
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .flex_wrap()
+                    .child(tag_action_btn(
+                        "tg-tag-untagged",
+                        &if untagged > 0 {
+                            format!("Tag untagged ({})", format_count(untagged))
+                        } else {
+                            "Tag untagged".to_string()
+                        },
+                        IconName::Sparkles,
+                        true,
+                        untagged == 0,
+                        p,
+                        cx.listener(|this, _, _, cx| this.start_tag_untagged(cx)),
+                    ))
+                    .child(tag_action_btn(
+                        "tg-tag-selection",
+                        &if sel_count > 0 {
+                            format!("Selection ({})", format_count(sel_count))
+                        } else {
+                            "Selection".to_string()
+                        },
+                        IconName::Tag,
+                        false,
+                        sel_count == 0,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.start_tag_selection(sel_ids.clone(), cx);
+                        }),
+                    ))
+                    .when(clip_installed, |d| {
+                        d.child(tag_action_btn(
+                            "tg-compute-clip",
+                            "CLIP",
+                            IconName::Images,
+                            false,
+                            false,
+                            p,
+                            cx.listener(|this, _, _, cx| this.start_clip_embeddings(cx)),
+                        ))
+                    }),
             )
     };
-    content = content.child(job_card);
 
-    // 2. Coverage Card (Overall + per-folder progress bars + one-click Tag untagged)
     let overall_pct = if dash.total_items > 0 {
         ((dash.tagged_items as f32 / dash.total_items as f32) * 100.0).clamp(0.0, 100.0)
     } else {
         0.0
     };
     let mut coverage_card = v_flex()
-        .max_w(px(940.))
-        .p(px(16.))
-        .gap(px(10.))
+        .flex_1()
+        .min_w(px(340.))
+        .p(px(14.))
+        .gap(px(8.))
         .rounded(radius::MEDIUM)
         .bg(p.card_bg)
         .border(BORDER)
@@ -2014,32 +2097,17 @@ pub(crate) fn render_tagging_view(
                 .items_center()
                 .gap(px(8.))
                 .child(
-                    v_flex()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(p.text)
-                                .child("Coverage"),
-                        )
-                        .child(div().text_xs().text_color(p.text_secondary).child(format!(
-                            "{} of {} tagged ({overall_pct:.0}%)",
-                            format_count(dash.tagged_items),
-                            format_count(dash.total_items),
-                        ))),
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .child("Coverage"),
                 )
-                .when(dash.untagged_items > 0, |d| {
-                    d.child(tag_action_btn(
-                        "tg-cov-tag-all",
-                        "Tag untagged",
-                        IconName::Sparkles,
-                        false,
-                        is_busy,
-                        p,
-                        cx.listener(|this, _, _, cx| this.start_tag_untagged(cx)),
-                    ))
-                }),
+                .child(div().text_xs().text_color(p.text_secondary).child(format!(
+                    "{} / {} tagged ({overall_pct:.0}%)",
+                    format_count(dash.tagged_items),
+                    format_count(dash.total_items),
+                ))),
         )
         .child(
             div()
@@ -2065,6 +2133,7 @@ pub(crate) fn render_tagging_view(
                 .child("No library folders configured."),
         );
     } else {
+        let mut folders_col = v_flex().gap(px(6.));
         for (ix, folder) in dash.folder_coverage.iter().enumerate() {
             let f_pct = if folder.total > 0 {
                 ((folder.tagged as f32 / folder.total as f32) * 100.0).clamp(0.0, 100.0)
@@ -2073,10 +2142,11 @@ pub(crate) fn render_tagging_view(
             };
             let name = folder_label(&folder.root_path, folder.label.as_deref());
             let fid = folder.folder_id;
-            coverage_card = coverage_card.child(
+            folders_col = folders_col.child(
                 v_flex()
-                    .p(px(10.))
-                    .gap(px(6.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .gap(px(4.))
                     .rounded(radius::SMALL)
                     .bg(p.tile_bg)
                     .border(BORDER)
@@ -2088,7 +2158,7 @@ pub(crate) fn render_tagging_view(
                             .gap(px(8.))
                             .child(
                                 h_flex()
-                                    .gap(px(8.))
+                                    .gap(px(6.))
                                     .items_center()
                                     .min_w_0()
                                     .child(
@@ -2107,27 +2177,46 @@ pub(crate) fn render_tagging_view(
                             )
                             .child(
                                 h_flex()
-                                    .gap(px(10.))
+                                    .gap(px(6.))
                                     .items_center()
                                     .child(div().text_xs().text_color(p.text_secondary).child(
                                         format!(
-                                            "{} of {} tagged",
+                                            "{}/{}",
                                             format_count(folder.tagged),
                                             format_count(folder.total),
                                         ),
                                     ))
                                     .when(folder.untagged > 0, |d| {
-                                        d.child(tag_action_btn(
-                                            ("tg-cov-folder", ix),
-                                            "Tag untagged",
-                                            IconName::Sparkles,
-                                            false,
-                                            is_busy,
-                                            p,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.start_tag_untagged_for_folder(fid, cx);
-                                            }),
-                                        ))
+                                        d.child(
+                                            h_flex()
+                                                .id(("tg-cov-folder", ix))
+                                                .role(Role::Button)
+                                                .h(px(20.))
+                                                .px(px(7.))
+                                                .gap(px(4.))
+                                                .items_center()
+                                                .rounded(px(10.))
+                                                .bg(p.selection)
+                                                .border(BORDER)
+                                                .border_color(p.selection_border)
+                                                .text_xs()
+                                                .text_color(p.accent)
+                                                .when(!is_busy, |b| {
+                                                    b.cursor_pointer()
+                                                        .hover(|s| s.bg(p.hover))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.start_tag_untagged_for_folder(
+                                                                    fid, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                })
+                                                .child(format!(
+                                                    "Tag {}",
+                                                    format_count(folder.untagged)
+                                                )),
+                                        )
                                     }),
                             ),
                     )
@@ -2148,17 +2237,27 @@ pub(crate) fn render_tagging_view(
                     ),
             );
         }
+        coverage_card = coverage_card.child(folders_col);
     }
-    content = content.child(coverage_card);
 
-    // 3. Older Model Card (hidden when count is 0 or no active tagger)
+    content = content.child(
+        h_flex()
+            .w_full()
+            .gap(space::MD)
+            .flex_wrap()
+            .items_stretch()
+            .child(job_card)
+            .child(coverage_card),
+    );
+
+    // 2. Older Model Banner (hidden when count is 0 or no active tagger)
     if dash.older_model_count > 0 && !active_taggers.is_empty() {
         let count = dash.older_model_count;
         let noun = if count == 1 { "item" } else { "items" };
         content = content.child(
             h_flex()
-                .max_w(px(940.))
-                .p(px(14.))
+                .w_full()
+                .p(px(12.))
                 .justify_between()
                 .items_center()
                 .flex_wrap()
@@ -2178,25 +2277,25 @@ pub(crate) fn render_tagging_view(
                         )
                         .child(
                             v_flex()
-                                .gap(px(2.))
+                                .gap(px(1.))
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_xs()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(p.text)
-                                        .child("Older model tags detected"),
+                                        .child(format!(
+                                            "{} {noun} tagged with an older model",
+                                            format_count(count)
+                                        )),
                                 )
                                 .child(div().text_xs().text_color(p.text_secondary).child(
-                                    format!(
-                                        "Tagged with an older model: re-tag {} {noun} with {active_model_names}?",
-                                        format_count(count)
-                                    ),
+                                    format!("Re-tag with active model(s): {active_model_names}"),
                                 )),
                         ),
                 )
                 .child(tag_action_btn(
                     "tg-retag-older",
-                    "Re-tag",
+                    "Re-tag all",
                     IconName::Sparkles,
                     true,
                     is_busy,
@@ -2206,12 +2305,12 @@ pub(crate) fn render_tagging_view(
         );
     }
 
-    // 4. Needs Attention Card (compact when 0 failures; Retry per item + Retry all when > 0)
+    // 3. Needs Attention Card (Open, Reveal, Retry, Dismiss + header Retry all / Dismiss all)
     let needs_attention_card = if dash.failure_count == 0 {
         h_flex()
-            .max_w(px(940.))
-            .px(px(16.))
-            .py(px(11.))
+            .w_full()
+            .px(px(14.))
+            .py(px(10.))
             .justify_between()
             .items_center()
             .rounded(radius::MEDIUM)
@@ -2232,15 +2331,22 @@ pub(crate) fn render_tagging_view(
                             .text_xs()
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(p.text_secondary)
-                            .child("Needs attention • No failed items"),
+                            .child(if dash.ignored_items > 0 {
+                                format!(
+                                    "Needs attention • No failed items ({} dismissed in Ignored)",
+                                    format_count(dash.ignored_items)
+                                )
+                            } else {
+                                "Needs attention • No failed items".to_string()
+                            }),
                     ),
             )
             .into_any_element()
     } else {
         let mut card = v_flex()
-            .max_w(px(940.))
-            .p(px(16.))
-            .gap(px(10.))
+            .w_full()
+            .p(px(14.))
+            .gap(px(8.))
             .rounded(radius::MEDIUM)
             .bg(p.card_bg)
             .border(BORDER)
@@ -2249,6 +2355,7 @@ pub(crate) fn render_tagging_view(
                 h_flex()
                     .justify_between()
                     .items_center()
+                    .flex_wrap()
                     .gap(px(8.))
                     .child(
                         h_flex()
@@ -2270,411 +2377,38 @@ pub(crate) fn render_tagging_view(
                                     )),
                             ),
                     )
-                    .child(tag_action_btn(
-                        "tg-retry-all",
-                        "Retry all",
-                        IconName::RefreshCw,
-                        false,
-                        is_busy,
-                        p,
-                        cx.listener(|this, _, _, cx| this.retry_failed_items(Vec::new(), cx)),
-                    )),
-            );
-
-        for (ix, fail) in dash.failures.iter().take(20).enumerate() {
-            let mid = fail.media_id;
-            card = card.child(
-                h_flex()
-                    .p(px(8.))
-                    .gap(px(10.))
-                    .justify_between()
-                    .items_center()
-                    .rounded(radius::SMALL)
-                    .bg(p.tile_bg)
-                    .border(BORDER)
-                    .border_color(p.border)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(p.text)
-                                    .truncate()
-                                    .child(fail.file_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_tertiary)
-                                    .truncate()
-                                    .child(format!(
-                                        "{} • {}",
-                                        fail.reason,
-                                        format_short_timestamp(&fail.failed_at)
-                                    )),
-                            ),
-                    )
-                    .child(tag_action_btn(
-                        ("tg-retry-one", ix),
-                        "Retry",
-                        IconName::RefreshCw,
-                        false,
-                        is_busy,
-                        p,
-                        cx.listener(move |this, _, _, cx| {
-                            this.retry_failed_items(vec![mid], cx);
-                        }),
-                    )),
-            );
-        }
-        card.into_any_element()
-    };
-    content = content.child(needs_attention_card);
-
-    // 5. Phone Bridge Card
-    let active_bridge_jobs: Vec<_> = shell
-        .bridge_ui
-        .jobs
-        .iter()
-        .filter(|j| !seiri_bridge::job_states::is_terminal(&j.state))
-        .collect();
-    let paired_count = shell
-        .bridge_ui
-        .devices
-        .iter()
-        .filter(|d| d.revoked_at.is_none())
-        .count();
-    let bridge_running = shell.bridge_ui.running;
-    let bridge_summary = if bridge_running {
-        let port = if shell.bridge_ui.actual_port > 0 {
-            shell.bridge_ui.actual_port
-        } else {
-            shell.settings.bridge.port
-        };
-        let ip = shell.bridge_ui.lan_ip.as_deref().unwrap_or("127.0.0.1");
-        format!(
-            "Active on https://{ip}:{port} • {paired_count} paired device{}",
-            if paired_count == 1 { "" } else { "s" }
-        )
-    } else {
-        "Stopped • Enable Companion Bridge in Settings to tag from Seiri Android".to_string()
-    };
-
-    let mut bridge_card = v_flex()
-        .max_w(px(940.))
-        .p(px(16.))
-        .gap(px(10.))
-        .rounded(radius::MEDIUM)
-        .bg(p.card_bg)
-        .border(BORDER)
-        .border_color(p.border)
-        .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    h_flex()
-                        .gap(px(8.))
-                        .items_center()
-                        .child(Icon::new(IconName::Wifi).size(icon::SM).text_color(
-                            if bridge_running {
-                                p.accent
-                            } else {
-                                p.text_tertiary
-                            },
-                        ))
-                        .child(
-                            v_flex()
-                                .gap(px(1.))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(p.text)
-                                        .child("Phone Bridge"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.text_secondary)
-                                        .child(bridge_summary),
-                                ),
-                        ),
-                )
-                .child(action_chip(
-                    "tg-open-bridge-settings",
-                    "Bridge Settings",
-                    IconName::Wifi,
-                    false,
-                    p,
-                    cx.listener(|this, _, window, cx| {
-                        this.open_settings_section(SettingsSection::Bridge, window, cx);
-                    }),
-                )),
-        );
-
-    if active_bridge_jobs.is_empty() {
-        if bridge_running {
-            bridge_card = bridge_card.child(
-                div()
-                    .text_xs()
-                    .text_color(p.text_tertiary)
-                    .child("No active phone tagging jobs."),
-            );
-        }
-    } else {
-        for (ix, job) in active_bridge_jobs.iter().enumerate() {
-            let pct = if job.total > 0 {
-                ((job.tagged as f32 / job.total as f32) * 100.0).clamp(0.0, 100.0)
-            } else {
-                0.0
-            };
-            let is_await = job.state == seiri_bridge::job_states::AWAITING_APPROVAL;
-            let jid_app = job.job_id.clone();
-            let jid_can = job.job_id.clone();
-            bridge_card = bridge_card.child(
-                v_flex()
-                    .p(px(10.))
-                    .gap(px(6.))
-                    .rounded(radius::SMALL)
-                    .bg(p.tile_bg)
-                    .border(BORDER)
-                    .border_color(p.border)
                     .child(
                         h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(div().text_xs().text_color(p.text).child(format!(
-                                "{} • {} • {} ({}/{})",
-                                job.device_name,
-                                if job.album_name.is_empty() {
-                                    "Batch"
-                                } else {
-                                    &job.album_name
-                                },
-                                job.state,
-                                job.tagged,
-                                job.total
-                            )))
-                            .child(
-                                h_flex()
-                                    .gap(px(6.))
-                                    .when(is_await, |d| {
-                                        d.child(tag_action_btn(
-                                            ("tg-br-app", ix),
-                                            "Approve",
-                                            IconName::Check,
-                                            true,
-                                            false,
-                                            p,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.approve_bridge_job(jid_app.clone(), cx);
-                                            }),
-                                        ))
-                                    })
-                                    .child(tag_action_btn(
-                                        ("tg-br-can", ix),
-                                        "Cancel",
-                                        IconName::X,
-                                        false,
-                                        false,
-                                        p,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.cancel_bridge_job(jid_can.clone(), cx);
-                                        }),
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(4.))
-                            .rounded_full()
-                            .bg(p.hover)
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .rounded_full()
-                                    .w(gpui::relative(pct / 100.0))
-                                    .bg(p.accent),
-                            ),
+                            .gap(px(6.))
+                            .child(tag_action_btn(
+                                "tg-retry-all",
+                                "Retry all",
+                                IconName::RefreshCw,
+                                false,
+                                is_busy,
+                                p,
+                                cx.listener(|this, _, _, cx| {
+                                    this.retry_failed_items(Vec::new(), cx);
+                                }),
+                            ))
+                            .child(tag_action_btn(
+                                "tg-dismiss-all",
+                                "Dismiss all",
+                                IconName::EyeOff,
+                                false,
+                                false,
+                                p,
+                                cx.listener(|this, _, _, cx| this.dismiss_all_tag_failures(cx)),
+                            )),
                     ),
             );
-        }
-    }
-    content = content.child(bridge_card);
 
-    // 6. Tag Stats Card (Top Tags & Top Characters using dotless category-tinted chips)
-    let mut tag_stats_card = v_flex()
-        .max_w(px(940.))
-        .p(px(16.))
-        .gap(px(12.))
-        .rounded(radius::MEDIUM)
-        .bg(p.card_bg)
-        .border(BORDER)
-        .border_color(p.border)
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(p.text)
-                .child("Tag stats"),
-        );
-
-    if dash.top_general_tags.is_empty() && dash.top_character_tags.is_empty() {
-        tag_stats_card = tag_stats_card.child(
-            div()
-                .text_xs()
-                .text_color(p.text_tertiary)
-                .child("No tags indexed yet."),
-        );
-    } else {
-        if !dash.top_general_tags.is_empty() {
-            tag_stats_card = tag_stats_card.child(render_top_tag_group(
-                "Top Tags",
-                "tg-top-gen",
-                &dash.top_general_tags,
-                p,
-                cx,
-            ));
-        }
-        if !dash.top_character_tags.is_empty() {
-            tag_stats_card = tag_stats_card.child(render_top_tag_group(
-                "Top Characters",
-                "tg-top-chr",
-                &dash.top_character_tags,
-                p,
-                cx,
-            ));
-        }
-    }
-    content = content.child(tag_stats_card);
-
-    // 7. Unified Filterable List (single list + filter dropdown)
-    let filter_bounds = st.filter_dropdown_bounds.clone();
-    let filter_paint = filter_bounds.clone();
-    let current_filter = st.list_filter;
-
-    let mut list_card = v_flex()
-        .max_w(px(940.))
-        .p(px(16.))
-        .gap(px(10.))
-        .rounded(radius::MEDIUM)
-        .bg(p.card_bg)
-        .border(BORDER)
-        .border_color(p.border)
-        .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(p.text)
-                        .child("Queue & status"),
-                )
-                .child(
-                    h_flex()
-                        .id("tg-list-filter-btn")
-                        .role(Role::Button)
-                        .relative()
-                        .h(px(28.))
-                        .px(px(10.))
-                        .gap(px(6.))
-                        .items_center()
-                        .rounded(radius::SMALL)
-                        .bg(p.tile_bg)
-                        .border(BORDER)
-                        .border_color(p.border)
-                        .text_xs()
-                        .text_color(p.text)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(p.hover))
-                        .child(current_filter.label())
-                        .child(
-                            Icon::new(IconName::ChevronDown)
-                                .size(icon::XS)
-                                .text_color(p.text_secondary),
-                        )
-                        .child(
-                            canvas(move |b, _, _| filter_paint.set(b), |_, _, _, _| {})
-                                .absolute()
-                                .inset_0(),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let b = filter_bounds.get();
-                            let pos = gpui::point(b.left(), b.bottom() + px(4.));
-                            let entity = cx.entity().downgrade();
-                            let active_f = this.tagger_ui.list_filter;
-                            let items = TaggingListFilter::ALL
-                                .iter()
-                                .copied()
-                                .map(|f| {
-                                    let ent = entity.clone();
-                                    let mut item =
-                                        MenuItem::action(f.label(), None, move |_, cx| {
-                                            let _ = ent.update(cx, |shell, cx| {
-                                                shell.tagger_ui.list_filter = f;
-                                                shell.refresh_tagging_dashboard(cx);
-                                                cx.notify();
-                                            });
-                                        });
-                                    if let MenuItem::Action { checked, .. } = &mut item {
-                                        *checked = f == active_f;
-                                    }
-                                    item
-                                })
-                                .collect();
-                            this.open_popover = None;
-                            this.open_menu = Some(OpenMenu::new(pos, items).with_width(px(170.)));
-                            cx.notify();
-                        })),
-                ),
-        );
-
-    if dash.list_items.is_empty() {
-        list_card = list_card.child(
-            div()
-                .py(px(10.))
-                .text_xs()
-                .text_color(p.text_tertiary)
-                .child(match current_filter {
-                    TaggingListFilter::All => "No items in library.",
-                    TaggingListFilter::Untagged => "No untagged items.",
-                    TaggingListFilter::NeedsAttention => "No failed items.",
-                    TaggingListFilter::OlderModel => "No items tagged with an older model.",
-                }),
-        );
-    } else {
-        for (ix, item) in dash.list_items.iter().take(60).enumerate() {
-            let (badge_label, badge_fg, badge_bg) = match item.status {
-                TaggingItemStatus::Tagged => (
-                    format!("{} tags", item.tag_count),
-                    p.text_secondary,
-                    p.hover,
-                ),
-                TaggingItemStatus::Untagged => ("Untagged".to_string(), p.accent, p.selection),
-                TaggingItemStatus::Failed => (
-                    "Needs attention".to_string(),
-                    p.danger,
-                    p.danger.opacity(0.14),
-                ),
-                TaggingItemStatus::OlderModel => ("Older model".to_string(), p.accent, p.selection),
-            };
-            let mid = item.media_id;
-            let show_action = !matches!(item.status, TaggingItemStatus::Tagged);
-            let is_failed = matches!(item.status, TaggingItemStatus::Failed);
-
-            list_card = list_card.child(
+        for (ix, fail) in dash.failures.iter().take(25).enumerate() {
+            let mid = fail.media_id;
+            let abs = resolve_dashboard_path(fail.folder_id, &fail.rel_path, &dash.folder_roots);
+            let abs_open = abs.clone();
+            let abs_reveal = abs.clone();
+            card = card.child(
                 h_flex()
                     .px(px(10.))
                     .py(px(7.))
@@ -2696,13 +2430,786 @@ pub(crate) fn render_tagging_view(
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(p.text)
                                     .truncate()
-                                    .child(item.file_name.clone()),
+                                    .child(fail.file_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .truncate()
+                                    .child(format!(
+                                        "{} • {}",
+                                        fail.reason,
+                                        format_short_timestamp(&fail.failed_at)
+                                    )),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(4.))
+                            .items_center()
+                            .when_some(abs_open, |d, path| {
+                                d.child(icon_action_btn(
+                                    ("tg-fail-open", ix),
+                                    IconName::ExternalLink,
+                                    "Open file",
+                                    false,
+                                    false,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.run_open_path(path.clone(), cx);
+                                    }),
+                                ))
+                            })
+                            .when_some(abs_reveal, |d, path| {
+                                d.child(icon_action_btn(
+                                    ("tg-fail-reveal", ix),
+                                    IconName::FolderOpen,
+                                    "Reveal in Explorer",
+                                    false,
+                                    false,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.run_reveal_path(path.clone(), cx);
+                                    }),
+                                ))
+                            })
+                            .child(icon_action_btn(
+                                ("tg-retry-one", ix),
+                                IconName::RefreshCw,
+                                "Retry tagging",
+                                false,
+                                false,
+                                p,
+                                cx.listener(move |this, _, _, cx| {
+                                    if !is_busy {
+                                        this.retry_failed_items(vec![mid], cx);
+                                    }
+                                }),
+                            ))
+                            .child(icon_action_btn(
+                                ("tg-dismiss-one", ix),
+                                IconName::EyeOff,
+                                "Dismiss & exclude from untagged queue",
+                                false,
+                                false,
+                                p,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.dismiss_tag_failure(mid, cx);
+                                }),
+                            )),
+                    ),
+            );
+        }
+        card.into_any_element()
+    };
+    content = content.child(needs_attention_card);
+
+    // 4. Compact Phone Bridge Header & Expandable Menu
+    let active_bridge_jobs: Vec<_> = shell
+        .bridge_ui
+        .jobs
+        .iter()
+        .filter(|j| !seiri_bridge::job_states::is_terminal(&j.state))
+        .collect();
+    let recent_bridge_jobs: Vec<_> = shell.bridge_ui.jobs.iter().take(5).collect();
+    let active_devices: Vec<_> = shell
+        .bridge_ui
+        .devices
+        .iter()
+        .filter(|d| d.revoked_at.is_none())
+        .collect();
+    let bridge_running = shell.bridge_ui.running;
+    let bridge_enabled = shell.settings.bridge.enabled;
+    let has_awaiting = active_bridge_jobs
+        .iter()
+        .any(|j| j.state == seiri_bridge::job_states::AWAITING_APPROVAL);
+    let menu_expanded = st.bridge_menu_open || has_awaiting;
+    let bridge_status_text = if bridge_running {
+        let port = if shell.bridge_ui.actual_port > 0 {
+            shell.bridge_ui.actual_port
+        } else {
+            shell.settings.bridge.port
+        };
+        let ip = shell.bridge_ui.lan_ip.as_deref().unwrap_or("127.0.0.1");
+        format!(
+            "Active • https://{ip}:{port} • {} device{}",
+            active_devices.len(),
+            if active_devices.len() == 1 { "" } else { "s" }
+        )
+    } else if bridge_enabled {
+        "Starting…".to_string()
+    } else {
+        format!(
+            "Stopped • {} paired device{}",
+            active_devices.len(),
+            if active_devices.len() == 1 { "" } else { "s" }
+        )
+    };
+
+    let mut bridge_card = v_flex()
+        .w_full()
+        .px(px(14.))
+        .py(px(10.))
+        .gap(px(10.))
+        .rounded(radius::MEDIUM)
+        .bg(p.card_bg)
+        .border(BORDER)
+        .border_color(if has_awaiting {
+            p.selection_border
+        } else {
+            p.border
+        })
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(Icon::new(IconName::Wifi).size(icon::SM).text_color(
+                            if bridge_running {
+                                p.accent
+                            } else {
+                                p.text_tertiary
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child("Phone Bridge"),
+                        )
+                        .child(
+                            div()
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded(px(10.))
+                                .bg(if bridge_running { p.selection } else { p.hover })
+                                .text_xs()
+                                .text_color(if bridge_running {
+                                    p.accent
+                                } else {
+                                    p.text_secondary
+                                })
+                                .child(bridge_status_text),
+                        )
+                        .when(!active_bridge_jobs.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .px(px(8.))
+                                    .py(px(2.))
+                                    .rounded(px(10.))
+                                    .bg(p.selection)
+                                    .text_xs()
+                                    .text_color(p.accent)
+                                    .child(format!(
+                                        "{} active job{}",
+                                        active_bridge_jobs.len(),
+                                        if active_bridge_jobs.len() == 1 {
+                                            ""
+                                        } else {
+                                            "s"
+                                        }
+                                    )),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(tag_action_btn(
+                            "tg-bridge-menu-toggle",
+                            if menu_expanded {
+                                "Hide Bridge"
+                            } else {
+                                "Bridge Menu"
+                            },
+                            if menu_expanded {
+                                IconName::ChevronUp
+                            } else {
+                                IconName::ChevronDown
+                            },
+                            false,
+                            false,
+                            p,
+                            cx.listener(|this, _, _, cx| {
+                                this.tagger_ui.bridge_menu_open = !this.tagger_ui.bridge_menu_open;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(icon_action_btn(
+                            "tg-open-bridge-settings",
+                            IconName::SlidersHorizontal,
+                            "Companion Bridge settings",
+                            false,
+                            false,
+                            p,
+                            cx.listener(|this, _, window, cx| {
+                                this.open_settings_section(SettingsSection::Bridge, window, cx);
+                            }),
+                        )),
+                ),
+        );
+
+    if menu_expanded {
+        let mut menu_body = v_flex()
+            .pt(px(8.))
+            .gap(px(10.))
+            .border_t(BORDER)
+            .border_color(p.border)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .child(
+                        h_flex()
+                            .gap(px(10.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(p.text_secondary)
+                                    .child("Bridge Server"),
+                            )
+                            .child(fluent_switch(
+                                "tg-br-toggle",
+                                bridge_enabled,
+                                p,
+                                cx.listener(|this, _, _, cx| this.toggle_bridge_enabled(cx)),
+                            )),
+                    )
+                    .child(tag_action_btn(
+                        "tg-br-pair",
+                        "Pair / Manage Devices",
+                        IconName::ExternalLink,
+                        false,
+                        false,
+                        p,
+                        cx.listener(|this, _, window, cx| {
+                            this.open_settings_section(SettingsSection::Bridge, window, cx);
+                        }),
+                    )),
+            );
+
+        if !active_devices.is_empty() {
+            let mut devs = h_flex().gap(px(6.)).flex_wrap().items_center();
+            for dev in active_devices {
+                let conn = bridge_running && dev.last_seen_at.is_some();
+                devs = devs.child(
+                    h_flex()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .gap(px(6.))
+                        .items_center()
+                        .rounded(px(10.))
+                        .bg(p.tile_bg)
+                        .border(BORDER)
+                        .border_color(if conn { p.selection_border } else { p.border })
+                        .child(div().size(px(6.)).rounded_full().bg(if conn {
+                            p.accent
+                        } else {
+                            p.text_tertiary
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text)
+                                .child(format!("{} ({})", dev.name, dev.platform)),
+                        ),
+                );
+            }
+            menu_body = menu_body.child(devs);
+        }
+
+        if recent_bridge_jobs.is_empty() {
+            menu_body = menu_body.child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_tertiary)
+                    .child("No phone tagging jobs recorded yet."),
+            );
+        } else {
+            for (ix, job) in recent_bridge_jobs.iter().enumerate() {
+                let is_terminal = seiri_bridge::job_states::is_terminal(&job.state);
+                let is_await = job.state == seiri_bridge::job_states::AWAITING_APPROVAL;
+                let pct = if job.total > 0 {
+                    ((job.tagged as f32 / job.total as f32) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                let jid_app = job.job_id.clone();
+                let jid_can = job.job_id.clone();
+                menu_body = menu_body.child(
+                    v_flex()
+                        .p(px(8.))
+                        .gap(px(6.))
+                        .rounded(radius::SMALL)
+                        .bg(p.tile_bg)
+                        .border(BORDER)
+                        .border_color(p.border)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(div().text_xs().text_color(p.text).child(format!(
+                                    "{} • {} • {} ({}/{})",
+                                    job.device_name,
+                                    if job.album_name.is_empty() {
+                                        "Batch"
+                                    } else {
+                                        &job.album_name
+                                    },
+                                    job.state,
+                                    job.tagged,
+                                    job.total
+                                )))
+                                .when(!is_terminal, |d| {
+                                    d.child(
+                                        h_flex()
+                                            .gap(px(6.))
+                                            .when(is_await, |d2| {
+                                                d2.child(tag_action_btn(
+                                                    ("tg-br-app", ix),
+                                                    "Approve",
+                                                    IconName::Check,
+                                                    true,
+                                                    false,
+                                                    p,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.approve_bridge_job(
+                                                            jid_app.clone(),
+                                                            cx,
+                                                        );
+                                                    }),
+                                                ))
+                                            })
+                                            .child(tag_action_btn(
+                                                ("tg-br-can", ix),
+                                                "Cancel",
+                                                IconName::X,
+                                                false,
+                                                false,
+                                                p,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.cancel_bridge_job(jid_can.clone(), cx);
+                                                }),
+                                            )),
+                                    )
+                                }),
+                        )
+                        .when(!is_terminal, |d| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .h(px(4.))
+                                    .rounded_full()
+                                    .bg(p.hover)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .rounded_full()
+                                            .w(gpui::relative(pct / 100.0))
+                                            .bg(p.accent),
+                                    ),
+                            )
+                        }),
+                );
+            }
+        }
+        bridge_card = bridge_card.child(menu_body);
+    }
+    content = content.child(bridge_card);
+
+    // 5. Tag Stats Visualization (Rating Distribution Bar + Top Tags & Top Characters Bar Charts)
+    let mut tag_stats_card = v_flex()
+        .w_full()
+        .p(px(16.))
+        .gap(px(14.))
+        .rounded(radius::MEDIUM)
+        .bg(p.card_bg)
+        .border(BORDER)
+        .border_color(p.border)
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .child("Tag stats"),
+        );
+
+    let rdist = &dash.rating_distribution;
+    if rdist.total() > 0 {
+        tag_stats_card = tag_stats_card.child(render_rating_distribution(rdist, p, cx));
+    }
+
+    if dash.top_general_tags.is_empty() && dash.top_character_tags.is_empty() {
+        tag_stats_card = tag_stats_card.child(
+            div()
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .child("No tags indexed yet."),
+        );
+    } else {
+        let mut charts_row = h_flex().gap(space::LG).flex_wrap().items_start();
+        if !dash.top_general_tags.is_empty() {
+            charts_row = charts_row.child(render_top_tag_chart(
+                "Top Tags",
+                "tg-top-gen",
+                &dash.top_general_tags,
+                p,
+                cx,
+            ));
+        }
+        if !dash.top_character_tags.is_empty() {
+            charts_row = charts_row.child(render_top_tag_chart(
+                "Top Characters",
+                "tg-top-chr",
+                &dash.top_character_tags,
+                p,
+                cx,
+            ));
+        }
+        tag_stats_card = tag_stats_card.child(charts_row);
+    }
+    content = content.child(tag_stats_card);
+
+    // 6. Intuitive Queue & Status Card (Segmented Filter + Folder Filter + Search + Thumbnail Rows)
+    let folder_bounds = st.filter_folder_bounds.clone();
+    let folder_paint = folder_bounds.clone();
+    let current_filter = st.list_filter;
+    let active_folder_id = st.filter_folder_id;
+    let active_folder_label = active_folder_id
+        .and_then(|fid| dash.folder_coverage.iter().find(|f| f.folder_id == fid))
+        .map(|f| folder_label(&f.root_path, f.label.as_deref()))
+        .unwrap_or_else(|| "All folders".to_string());
+    let folder_choices: Vec<(Option<i64>, String)> = std::iter::once((None, "All folders".into()))
+        .chain(dash.folder_coverage.iter().map(|f| {
+            (
+                Some(f.folder_id),
+                folder_label(&f.root_path, f.label.as_deref()),
+            )
+        }))
+        .collect();
+    let thumb_edge = shell.settings.gallery.thumbnail_px;
+
+    let mut list_card = v_flex()
+        .w_full()
+        .p(px(16.))
+        .gap(px(12.))
+        .rounded(radius::MEDIUM)
+        .bg(p.card_bg)
+        .border(BORDER)
+        .border_color(p.border)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child("Queue & status"),
+                        )
+                        .child(
+                            div()
+                                .px(px(7.))
+                                .py(px(1.))
+                                .rounded(px(8.))
+                                .bg(p.hover)
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .child(format!("{} shown", format_count(dash.list_items.len()))),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            h_flex()
+                                .id("tg-folder-filter-btn")
+                                .role(Role::Button)
+                                .relative()
+                                .h(px(28.))
+                                .px(px(10.))
+                                .gap(px(6.))
+                                .items_center()
+                                .rounded(radius::SMALL)
+                                .bg(p.tile_bg)
+                                .border(BORDER)
+                                .border_color(if active_folder_id.is_some() {
+                                    p.selection_border
+                                } else {
+                                    p.border
+                                })
+                                .text_xs()
+                                .text_color(p.text)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.hover))
+                                .child(
+                                    Icon::new(IconName::Folder)
+                                        .size(icon::XS)
+                                        .text_color(p.accent),
+                                )
+                                .child(active_folder_label)
+                                .child(
+                                    Icon::new(IconName::ChevronDown)
+                                        .size(icon::XS)
+                                        .text_color(p.text_secondary),
+                                )
+                                .child(
+                                    canvas(move |b, _, _| folder_paint.set(b), |_, _, _, _| {})
+                                        .absolute()
+                                        .inset_0(),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let b = folder_bounds.get();
+                                    let pos = gpui::point(b.left(), b.bottom() + px(4.));
+                                    let entity = cx.entity().downgrade();
+                                    let cur = this.tagger_ui.filter_folder_id;
+                                    let items = folder_choices
+                                        .iter()
+                                        .map(|(fid, label)| {
+                                            let ent = entity.clone();
+                                            let f_val = *fid;
+                                            let mut item = MenuItem::action(
+                                                label.clone(),
+                                                None,
+                                                move |_, cx| {
+                                                    let _ = ent.update(cx, |shell, cx| {
+                                                        shell.tagger_ui.filter_folder_id = f_val;
+                                                        shell.refresh_tagging_dashboard(cx);
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            );
+                                            if let MenuItem::Action { checked, .. } = &mut item {
+                                                *checked = f_val == cur;
+                                            }
+                                            item
+                                        })
+                                        .collect();
+                                    this.open_popover = None;
+                                    this.open_menu =
+                                        Some(OpenMenu::new(pos, items).with_width(px(190.)));
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .w(px(210.))
+                                .child(Input::new(&st.queue_search_input, queue_input_menu)),
+                        ),
+                ),
+        )
+        .child(
+            h_flex()
+                .p(px(3.))
+                .gap(px(2.))
+                .rounded(radius::SMALL)
+                .bg(p.tile_bg)
+                .border(BORDER)
+                .border_color(p.border)
+                .children(
+                    TaggingListFilter::SEGMENTED
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(ix, filt)| {
+                            let active = current_filter == filt
+                                || (current_filter == TaggingListFilter::Untagged
+                                    && filt == TaggingListFilter::Queued)
+                                || (current_filter == TaggingListFilter::NeedsAttention
+                                    && filt == TaggingListFilter::Failed);
+                            let label_aria: gpui::SharedString = filt.label().into();
+                            h_flex()
+                                .id(("tg-seg-filter", ix))
+                                .role(Role::Button)
+                                .aria_label(label_aria)
+                                .flex_1()
+                                .h(px(26.))
+                                .px(px(8.))
+                                .justify_center()
+                                .items_center()
+                                .rounded(px(4.))
+                                .bg(if active {
+                                    p.selection
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .border(BORDER)
+                                .border_color(if active {
+                                    p.selection_border
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .text_xs()
+                                .font_weight(if active {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::MEDIUM
+                                })
+                                .text_color(if active { p.accent } else { p.text_secondary })
+                                .cursor_pointer()
+                                .when(!active, |d| d.hover(|s| s.bg(p.hover).text_color(p.text)))
+                                .child(filt.label())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.tagger_ui.list_filter = filt;
+                                    this.refresh_tagging_dashboard(cx);
+                                    cx.notify();
+                                }))
+                        }),
+                ),
+        );
+
+    if dash.list_items.is_empty() {
+        list_card = list_card.child(
+            div()
+                .py(px(12.))
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .child(match current_filter {
+                    TaggingListFilter::All => "No items match the current filter.",
+                    TaggingListFilter::Queued | TaggingListFilter::Untagged => {
+                        "No queued/untagged items."
+                    }
+                    TaggingListFilter::Tagged => "No tagged items yet.",
+                    TaggingListFilter::Failed | TaggingListFilter::NeedsAttention => {
+                        "No failed items."
+                    }
+                    TaggingListFilter::Ignored => "No ignored/dismissed items.",
+                    TaggingListFilter::OlderModel => "No items tagged with an older model.",
+                }),
+        );
+    } else {
+        for (ix, item) in dash.list_items.iter().take(80).enumerate() {
+            let (badge_label, badge_fg, badge_bg) = match item.status {
+                TaggingItemStatus::Tagged => (
+                    format!("{} tags", item.tag_count),
+                    p.text_secondary,
+                    p.hover,
+                ),
+                TaggingItemStatus::Untagged => ("Queued".to_string(), p.accent, p.selection),
+                TaggingItemStatus::Failed => {
+                    ("Failed".to_string(), p.danger, p.danger.opacity(0.14))
+                }
+                TaggingItemStatus::Ignored => ("Ignored".to_string(), p.text_tertiary, p.hover),
+                TaggingItemStatus::OlderModel => ("Older model".to_string(), p.accent, p.selection),
+            };
+            let mid = item.media_id;
+            let abs = resolve_dashboard_path(item.folder_id, &item.rel_path, &dash.folder_roots);
+            let media_stub = dashboard_item_media_stub(item);
+            let thumb = shell.thumb_cache.as_ref().and_then(|cache| {
+                cache.update(cx, |c, cx| {
+                    c.get_or_request(&media_stub, abs.as_deref(), thumb_edge, cx)
+                })
+            });
+            let is_failed = matches!(item.status, TaggingItemStatus::Failed);
+            let is_ignored = matches!(item.status, TaggingItemStatus::Ignored);
+            let can_dismiss = matches!(
+                item.status,
+                TaggingItemStatus::Failed | TaggingItemStatus::Untagged
+            );
+            let model_display = item
+                .model_id
+                .as_deref()
+                .map(|raw| format_model_display(raw, &catalog));
+            let is_video = item.kind == MediaKind::Video;
+            let abs_open = abs.clone();
+
+            list_card = list_card.child(
+                h_flex()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .gap(px(10.))
+                    .items_center()
+                    .rounded(radius::SMALL)
+                    .bg(p.tile_bg)
+                    .border(BORDER)
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .size(px(36.))
+                            .flex_shrink_0()
+                            .rounded(radius::SMALL)
+                            .overflow_hidden()
+                            .bg(p.hover)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(match thumb {
+                                Some(im) => img(im)
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover)
+                                    .into_any_element(),
+                                None => Icon::new(if is_video {
+                                    IconName::Video
+                                } else {
+                                    IconName::FileImage
+                                })
+                                .size(icon::SM)
+                                .text_color(p.text_tertiary)
+                                .into_any_element(),
+                            }),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(p.text)
+                                            .truncate()
+                                            .child(item.file_name.clone()),
+                                    )
+                                    .when_some(item.folder_name.as_ref(), |d, fname| {
+                                        d.child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(6.))
+                                                .bg(p.hover)
+                                                .text_xs()
+                                                .text_color(p.text_secondary)
+                                                .child(fname.clone()),
+                                        )
+                                    }),
                             )
                             .when_some(item.detail.clone(), |d, detail| {
                                 d.child(
                                     div()
                                         .text_xs()
-                                        .text_color(p.text_tertiary)
+                                        .text_color(if is_failed {
+                                            p.danger
+                                        } else {
+                                            p.text_tertiary
+                                        })
                                         .truncate()
                                         .child(detail),
                                 )
@@ -2710,8 +3217,20 @@ pub(crate) fn render_tagging_view(
                     )
                     .child(
                         h_flex()
-                            .gap(px(8.))
+                            .gap(px(6.))
                             .items_center()
+                            .when_some(model_display, |d, mname| {
+                                d.child(
+                                    div()
+                                        .px(px(7.))
+                                        .py(px(2.))
+                                        .rounded(px(8.))
+                                        .bg(p.hover)
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .child(mname),
+                                )
+                            })
                             .child(
                                 div()
                                     .px(px(8.))
@@ -2722,24 +3241,63 @@ pub(crate) fn render_tagging_view(
                                     .text_color(badge_fg)
                                     .child(badge_label),
                             )
-                            .when(show_action, |d| {
-                                d.child(tag_action_btn(
-                                    ("tg-list-act", ix),
-                                    if is_failed { "Retry" } else { "Tag" },
-                                    if is_failed {
-                                        IconName::RefreshCw
-                                    } else {
-                                        IconName::Sparkles
-                                    },
+                            .when_some(abs_open, |d, path| {
+                                d.child(icon_action_btn(
+                                    ("tg-list-open", ix),
+                                    IconName::ExternalLink,
+                                    "Open file",
                                     false,
-                                    is_busy,
+                                    false,
                                     p,
                                     cx.listener(move |this, _, _, cx| {
+                                        this.run_open_path(path.clone(), cx);
+                                    }),
+                                ))
+                            })
+                            .child(icon_action_btn(
+                                ("tg-list-retag", ix),
+                                if is_failed {
+                                    IconName::RefreshCw
+                                } else {
+                                    IconName::Sparkles
+                                },
+                                if is_failed { "Retry" } else { "Retag" },
+                                false,
+                                false,
+                                p,
+                                cx.listener(move |this, _, _, cx| {
+                                    if !is_busy {
                                         if is_failed {
                                             this.retry_failed_items(vec![mid], cx);
                                         } else {
                                             this.start_tag_selection(vec![mid], cx);
                                         }
+                                    }
+                                }),
+                            ))
+                            .when(can_dismiss, |d| {
+                                d.child(icon_action_btn(
+                                    ("tg-list-dismiss", ix),
+                                    IconName::EyeOff,
+                                    "Dismiss from tagging queue",
+                                    false,
+                                    false,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.dismiss_tag_failure(mid, cx);
+                                    }),
+                                ))
+                            })
+                            .when(is_ignored, |d| {
+                                d.child(icon_action_btn(
+                                    ("tg-list-restore", ix),
+                                    IconName::RotateCcw,
+                                    "Restore to tagging queue",
+                                    false,
+                                    false,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.undismiss_tag_item(mid, cx);
                                     }),
                                 ))
                             }),
@@ -2753,7 +3311,7 @@ pub(crate) fn render_tagging_view(
     if !st.logs.is_empty() || is_busy {
         let logs_expanded = st.logs_open || is_busy;
         let mut log_card = v_flex()
-            .max_w(px(940.))
+            .w_full()
             .p(px(12.))
             .gap(px(6.))
             .rounded(radius::MEDIUM)
@@ -2829,13 +3387,23 @@ pub(crate) fn render_tagging_view(
         content = content.child(log_card);
     }
 
+    let scroll_view = v_flex()
+        .id("tagging-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(&st.scroll)
+        .p(px(22.))
+        .items_center()
+        .child(content);
+
     div()
         .relative()
         .flex_1()
         .min_h_0()
         .flex()
         .flex_col()
-        .child(content)
+        .child(scroll_view)
         .child(Scrollbar::vertical(
             "tagging-bar",
             &st.scroll,
@@ -2844,36 +3412,229 @@ pub(crate) fn render_tagging_view(
         .into_any_element()
 }
 
-fn render_top_tag_group(
+fn queue_input_menu(
+    _: &Entity<InputState>,
+    _: gpui::Point<Pixels>,
+    _: &mut Window,
+    _: &mut gpui::App,
+) {
+}
+
+fn resolve_dashboard_path(
+    folder_id: Option<i64>,
+    rel_path: &str,
+    roots: &HashMap<i64, PathBuf>,
+) -> Option<PathBuf> {
+    let fid = folder_id?;
+    let root = roots.get(&fid)?;
+    Some(resolve_media_path(root, rel_path))
+}
+
+fn dashboard_item_media_stub(item: &seiri_db::TaggingDashboardItem) -> MediaItem {
+    MediaItem {
+        id: item.media_id,
+        folder_id: item.folder_id,
+        rel_path: item.rel_path.clone(),
+        file_name: item.file_name.clone(),
+        ext: item.ext.clone(),
+        kind: item.kind,
+        byte_size: item.byte_size,
+        width: None,
+        height: None,
+        duration_ms: None,
+        content_hash: None,
+        mtime_utc: String::new(),
+        taken_at: None,
+        added_at: String::new(),
+        is_favorite: false,
+        is_missing: false,
+        sidecar_rel: None,
+        sidecar_mtime: None,
+        tag_count: item.tag_count,
+        tagged_at: None,
+        thumb_rel: None,
+        rating: None,
+        tag_error: None,
+        color_bucket: None,
+    }
+}
+
+fn format_model_display(raw: &str, catalog: &[ModelCatalogEntry]) -> String {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|id| {
+            catalog
+                .iter()
+                .find(|m| m.id.eq_ignore_ascii_case(id))
+                .map(|m| m.display_name.as_str())
+                .unwrap_or(id)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn render_rating_distribution(
+    dist: &seiri_db::RatingDistribution,
+    p: &Palette,
+    cx: &mut Context<SeiriShell>,
+) -> impl IntoElement {
+    let total = dist.total().max(1);
+    let buckets = [
+        (
+            "General",
+            dist.general,
+            hsla(0.38, 0.62, 0.45, 1.0),
+            Some(RatingFilter::General),
+        ),
+        (
+            "Sensitive",
+            dist.sensitive,
+            hsla(0.58, 0.72, 0.54, 1.0),
+            Some(RatingFilter::Sensitive),
+        ),
+        (
+            "Questionable",
+            dist.questionable,
+            hsla(0.12, 0.78, 0.52, 1.0),
+            Some(RatingFilter::Questionable),
+        ),
+        (
+            "Explicit",
+            dist.explicit,
+            hsla(0.0, 0.72, 0.54, 1.0),
+            Some(RatingFilter::Explicit),
+        ),
+        ("Unrated", dist.unrated, p.text_tertiary.opacity(0.45), None),
+    ];
+
+    let mut bar = h_flex()
+        .w_full()
+        .h(px(12.))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(p.hover);
+    for &(_, count, color, _) in &buckets {
+        if count > 0 {
+            let ratio = (count as f32 / total as f32).clamp(0.0, 1.0);
+            bar = bar.child(div().h_full().w(gpui::relative(ratio)).bg(color));
+        }
+    }
+
+    let mut legend = h_flex().gap(px(10.)).flex_wrap().items_center();
+    for (ix, &(label, count, color, rf)) in buckets.iter().enumerate() {
+        if count == 0 && rf.is_none() {
+            continue;
+        }
+        let pct = (count as f32 / total as f32) * 100.0;
+        let text = format!("{label} {} ({pct:.0}%)", format_count(count));
+        legend = legend.child(
+            h_flex()
+                .id(("tg-rating-leg", ix))
+                .gap(px(6.))
+                .px(px(7.))
+                .py(px(3.))
+                .items_center()
+                .rounded(radius::SMALL)
+                .when_some(rf, |d, filter_val| {
+                    d.role(Role::Button)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_rating_in_gallery(filter_val, window, cx);
+                        }))
+                })
+                .child(div().size(px(8.)).rounded_full().bg(color))
+                .child(div().text_xs().text_color(p.text_secondary).child(text)),
+        );
+    }
+
+    v_flex()
+        .gap(px(6.))
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(p.text_secondary)
+                        .child("Rating distribution"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child(format!("{} items", format_count(dist.total()))),
+                ),
+        )
+        .child(bar)
+        .child(legend)
+}
+
+fn render_top_tag_chart(
     heading: &'static str,
     id_prefix: &'static str,
     tags: &[seiri_db::TagHit],
     p: &Palette,
     cx: &mut Context<SeiriShell>,
 ) -> impl IntoElement {
-    let mut chips = h_flex().gap(px(6.)).flex_wrap();
-    for (ix, hit) in tags.iter().enumerate() {
+    let max_count = tags.first().map(|t| t.use_count.max(1)).unwrap_or(1) as f32;
+    let mut bars = v_flex().gap(px(4.));
+    for (ix, hit) in tags.iter().take(12).enumerate() {
         let (tint_bg, tint_border, tint_fg) = chip_tint(hit.category, p);
         let name = hit.name.clone();
         let cat = hit.category;
-        let count_str = format_count(hit.use_count.max(0) as usize);
-        chips = chips.child(
+        let count = hit.use_count.max(0);
+        let ratio = (count as f32 / max_count).clamp(0.04, 1.0);
+        let count_str = format_count(count as usize);
+
+        bars = bars.child(
             h_flex()
                 .id((id_prefix, ix as u64))
                 .role(Role::Button)
+                .relative()
                 .h(px(26.))
                 .px(px(10.))
-                .gap(px(6.))
+                .justify_between()
                 .items_center()
-                .rounded(px(13.))
-                .bg(tint_bg)
+                .rounded(radius::SMALL)
+                .overflow_hidden()
+                .bg(p.tile_bg)
                 .border(BORDER)
-                .border_color(tint_border)
+                .border_color(p.border)
                 .cursor_pointer()
-                .hover(|s| s.bg(p.selection).border_color(p.selection_border))
+                .hover(|s| s.border_color(tint_border))
                 .tooltip(|_, cx| seiri_ui::tooltip::label("Open tag in Gallery", cx))
-                .child(div().text_xs().text_color(tint_fg).child(hit.name.clone()))
-                .child(div().text_xs().text_color(p.text_tertiary).child(count_str))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(gpui::relative(ratio))
+                        .bg(tint_bg),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(tint_fg)
+                        .child(hit.name.clone()),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .pl(px(8.))
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child(count_str),
+                )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_tag_in_gallery(name.clone(), cat, window, cx);
                 })),
@@ -2881,6 +3642,8 @@ fn render_top_tag_group(
     }
 
     v_flex()
+        .flex_1()
+        .min_w(px(300.))
         .gap(px(6.))
         .child(
             div()
@@ -2889,7 +3652,7 @@ fn render_top_tag_group(
                 .text_color(p.text_secondary)
                 .child(heading),
         )
-        .child(chips)
+        .child(bars)
 }
 
 fn tag_action_btn(
@@ -2901,9 +3664,11 @@ fn tag_action_btn(
     p: &Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let aria: gpui::SharedString = label.to_string().into();
     h_flex()
         .id(id)
         .role(Role::Button)
+        .aria_label(aria)
         .h(px(28.))
         .px(px(10.))
         .gap(px(6.))

@@ -15,8 +15,8 @@ pub use crud::{
     ScoredTag, TagLink,
 };
 pub use dashboard::{
-    FolderCoverage, OlderModelItem, TagFailureRecord, TaggingDashboardItem, TaggingItemStatus,
-    TaggingListFilter,
+    FolderCoverage, OlderModelItem, RatingDistribution, TagFailureRecord, TaggingDashboardItem,
+    TaggingItemStatus, TaggingListFilter,
 };
 pub use dir_tree::{DirTreeNode, FolderDirectoryTree};
 pub use duplicates::{
