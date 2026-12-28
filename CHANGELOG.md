@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0-beta.3] - 2026-12-28
+
 ### Fixed
 - **Animated GIF / WebP Playback (`seiri-app`):** Added item-keyed GPUI element IDs (`("preview-anim", item_id)` in [preview_pane.rs](crates/seiri-app/src/preview_pane.rs) and `("lb-anim", item_id)` in [lightbox.rs](crates/seiri-app/src/lightbox.rs)) so GPUI persists multi-frame `RenderImage` animation state smoothly across frames and restarts cleanly when switching items.
 - **Glitch-Free Video Overlay Clipping & Ownership (`seiri-app`):**
