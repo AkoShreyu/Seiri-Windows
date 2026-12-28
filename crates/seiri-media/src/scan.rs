@@ -12,7 +12,9 @@ use crate::error::MediaError;
 use crate::probe::probe_file;
 use crate::sidecar::{read_sidecar, sidecar_path_for, sidecar_rel_for};
 use crate::timefmt::format_system_time;
-use crate::walk::{WalkedFile, normalize_lexical, relative_unix, walk_under};
+use crate::walk::{
+    WalkedFile, normalize_lexical, relative_unix, walk_under, walk_under_with_progress,
+};
 
 /// One library root to scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +89,24 @@ pub fn is_unchanged(stamp: &MediaStamp, file: &WalkedFile) -> bool {
     }
 }
 
+/// Stage reported by [`scan_roots_with_progress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanPhase {
+    Discovering,
+    Indexing,
+    Finalizing,
+}
+
+/// Live progress emitted while discovering and indexing library folders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanProgress {
+    pub phase: ScanPhase,
+    pub root_label: String,
+    pub discovered: usize,
+    pub processed: usize,
+    pub total: usize,
+}
+
 /// Scan each root into `db`. Unchanged files are not hashed or decoded again.
 ///
 /// # Errors
@@ -94,9 +114,22 @@ pub fn is_unchanged(stamp: &MediaStamp, file: &WalkedFile) -> bool {
 /// Returns an error when a root cannot be opened or the database write fails.
 /// A single unreadable file is recorded on [`ScanReport::errors`] and the scan continues.
 pub fn scan_roots(db: &LibraryDb, roots: &[ScanRoot]) -> Result<ScanReport, MediaError> {
+    scan_roots_with_progress(db, roots, &mut |_| {})
+}
+
+/// Scan each root into `db`, reporting phase, discovered count, and processed items.
+///
+/// # Errors
+///
+/// Returns an error when a root cannot be opened or the database write fails.
+pub fn scan_roots_with_progress(
+    db: &LibraryDb,
+    roots: &[ScanRoot],
+    on_progress: &mut dyn FnMut(&ScanProgress),
+) -> Result<ScanReport, MediaError> {
     let mut report = ScanReport::default();
     for root in roots {
-        scan_one(db, root, &mut report)?;
+        scan_one(db, root, &mut report, on_progress)?;
     }
     Ok(report)
 }
@@ -104,15 +137,53 @@ pub fn scan_roots(db: &LibraryDb, roots: &[ScanRoot]) -> Result<ScanReport, Medi
 /// Number of walked files committed per SQLite write transaction during `scan_roots`.
 const SCAN_CHUNK_SIZE: usize = 250;
 
-fn scan_one(db: &LibraryDb, root: &ScanRoot, report: &mut ScanReport) -> Result<(), MediaError> {
+fn scan_one(
+    db: &LibraryDb,
+    root: &ScanRoot,
+    report: &mut ScanReport,
+    on_progress: &mut dyn FnMut(&ScanProgress),
+) -> Result<(), MediaError> {
     let canonical = root
         .path
         .canonicalize()
         .map_err(|err| MediaError::message(format!("{}: {err}", root.path.display())))?;
+    let root_label = root
+        .label
+        .clone()
+        .or_else(|| {
+            canonical
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| seiri_core::strip_verbatim_str(&canonical.to_string_lossy()));
     let folder_id = db.upsert_folder(&canonical.display().to_string(), root.label.as_deref())?;
-    let walked = walk_under(&canonical, &canonical)?;
+    on_progress(&ScanProgress {
+        phase: ScanPhase::Discovering,
+        root_label: root_label.clone(),
+        discovered: 0,
+        processed: 0,
+        total: 0,
+    });
+    let walked = walk_under_with_progress(&canonical, &canonical, &mut |discovered| {
+        on_progress(&ScanProgress {
+            phase: ScanPhase::Discovering,
+            root_label: root_label.clone(),
+            discovered,
+            processed: 0,
+            total: 0,
+        });
+    })?;
     report.errors.extend(walked.errors);
-    apply_walk(db, folder_id, &canonical, &walked.files, report)?;
+    apply_walk(
+        db,
+        folder_id,
+        &canonical,
+        &root_label,
+        &walked.files,
+        report,
+        on_progress,
+    )?;
     report.folders.push(ScannedFolder {
         folder_id,
         root: canonical,
@@ -156,9 +227,19 @@ fn apply_walk(
     db: &LibraryDb,
     folder_id: i64,
     root: &Path,
+    root_label: &str,
     files: &[WalkedFile],
     report: &mut ScanReport,
+    on_progress: &mut dyn FnMut(&ScanProgress),
 ) -> Result<(), MediaError> {
+    let total = files.len();
+    on_progress(&ScanProgress {
+        phase: ScanPhase::Indexing,
+        root_label: root_label.to_string(),
+        discovered: total,
+        processed: 0,
+        total,
+    });
     let stamps = db.media_stamps(folder_id)?;
     let by_path: HashMap<&str, &MediaStamp> = stamps
         .iter()
@@ -177,6 +258,7 @@ fn apply_walk(
         }
     }
     let mut present = Vec::with_capacity(files.len());
+    let mut processed = 0usize;
     for chunk in files.chunks(SCAN_CHUNK_SIZE) {
         let mut ops = Vec::new();
         for file in chunk {
@@ -218,32 +300,46 @@ fn apply_walk(
                 Err(err) => report.errors.push(format!("{}: {err}", file.relative_unix)),
             }
         }
-        if ops.is_empty() {
-            continue;
-        }
-        db.in_transaction(|db| {
-            for op in ops {
-                match op {
-                    PreparedWalkOp::Sidecar { raw_rel, op } => match apply_sidecar_op(db, op) {
-                        Ok(()) => report.updated += 1,
-                        Err(err) => {
-                            report.skipped += 1;
-                            report.errors.push(format!("{raw_rel}: {err}"));
-                        }
-                    },
-                    PreparedWalkOp::Ingest(op) => {
-                        let raw_rel = &op.file.relative_unix;
-                        match apply_ingest_op(db, folder_id, op, &mut missing_by_hash) {
-                            Ok(Ingest::Added) => report.added += 1,
-                            Ok(Ingest::Updated) => report.updated += 1,
-                            Err(err) => report.errors.push(format!("{raw_rel}: {err}")),
+        if !ops.is_empty() {
+            db.in_transaction(|db| {
+                for op in ops {
+                    match op {
+                        PreparedWalkOp::Sidecar { raw_rel, op } => match apply_sidecar_op(db, op) {
+                            Ok(()) => report.updated += 1,
+                            Err(err) => {
+                                report.skipped += 1;
+                                report.errors.push(format!("{raw_rel}: {err}"));
+                            }
+                        },
+                        PreparedWalkOp::Ingest(op) => {
+                            let raw_rel = &op.file.relative_unix;
+                            match apply_ingest_op(db, folder_id, op, &mut missing_by_hash) {
+                                Ok(Ingest::Added) => report.added += 1,
+                                Ok(Ingest::Updated) => report.updated += 1,
+                                Err(err) => report.errors.push(format!("{raw_rel}: {err}")),
+                            }
                         }
                     }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
+        }
+        processed = processed.saturating_add(chunk.len());
+        on_progress(&ScanProgress {
+            phase: ScanPhase::Indexing,
+            root_label: root_label.to_string(),
+            discovered: total,
+            processed,
+            total,
+        });
     }
+    on_progress(&ScanProgress {
+        phase: ScanPhase::Finalizing,
+        root_label: root_label.to_string(),
+        discovered: total,
+        processed: total,
+        total,
+    });
     db.in_transaction(|db| {
         report.missing += db.reconcile_present(folder_id, &present)?;
         Ok(())
@@ -1267,6 +1363,34 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .is_missing
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scan_roots_with_progress_emits_discovering_indexing_finalizing() {
+        let root = temp_dir("progress");
+        write_png(&root.join("a.png"), [10, 20, 30], 4, 4);
+        write_png(&root.join("sub/b.png"), [40, 50, 60], 4, 4);
+
+        let db = LibraryDb::open_in_memory().unwrap();
+        let mut events = Vec::new();
+        let report = scan_roots_with_progress(&db, &[ScanRoot::new(&root)], &mut |p| {
+            events.push(p.clone());
+        })
+        .unwrap();
+        assert_eq!(report.added, 2);
+        assert!(events.iter().any(|e| e.phase == ScanPhase::Discovering));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.phase == ScanPhase::Indexing && e.processed == 2 && e.total == 2)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.phase == ScanPhase::Finalizing && e.total == 2)
         );
 
         let _ = std::fs::remove_dir_all(root);

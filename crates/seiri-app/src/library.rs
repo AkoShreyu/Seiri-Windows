@@ -11,16 +11,18 @@ use seiri_core::{
     ExecutionProvider, Group, MediaItem, MediaKind, QueryExpr, Settings, TagCategory, TagSource,
 };
 use seiri_db::{
-    DuplicateItem, ExactDuplicateGroup, FolderCoverage, FolderRecord, LibraryCounts, LibraryDb,
-    NearDuplicateGroup, SimilarImageGroup, SmartAlbumQuery, SmartAlbumSummary, TagExplorerRow,
-    TagFailureRecord, TagHit, TagLink, TagSuggestion, TaggingDashboardItem, TaggingListFilter,
+    DuplicateItem, ExactDuplicateGroup, FolderCoverage, FolderDirectoryTree, FolderRecord,
+    LibraryCounts, LibraryDb, NearDuplicateGroup, SimilarImageGroup, SmartAlbumQuery,
+    SmartAlbumSummary, TagExplorerRow, TagFailureRecord, TagHit, TagLink, TagSuggestion,
+    TaggingDashboardItem, TaggingListFilter,
 };
 use seiri_media::{
     ConfirmedPermanent, DEFAULT_DEBOUNCE, DeleteMode, DeleteReport, LibraryChange, LibraryWatcher,
-    ScanReport, ScanRoot, SidecarTag, TrashLayout, compute_dhash_for_media, delete_paths,
-    is_file_corrupt_or_unreadable, is_screenshot_candidate, open_path, read_exif_summary,
-    read_sidecar, recycle_empty_directories, recycle_media_with_sidecars, resolve_media_path,
-    reveal_path, scan_filesystem_cleanup, scan_roots, sidecar_path_for, write_sidecar,
+    ScanProgress, ScanReport, ScanRoot, SidecarTag, TrashLayout, compute_dhash_for_media,
+    delete_paths, is_file_corrupt_or_unreadable, is_screenshot_candidate, open_path,
+    read_exif_summary, read_sidecar, recycle_empty_directories, recycle_media_with_sidecars,
+    resolve_media_path, reveal_path, scan_filesystem_cleanup, scan_roots_with_progress,
+    sidecar_path_for, write_sidecar,
 };
 use seiri_tagger::catalog::PreprocessKind;
 use seiri_tagger::labels::TagThresholdConfig;
@@ -120,13 +122,64 @@ impl WatcherPool {
 ///
 /// Returns an error if opening the database or scanning fails.
 pub fn rescan_roots(db_path: &Path, roots: &[String]) -> Result<ScanReport, String> {
+    rescan_roots_with_progress(db_path, roots, &mut |_| {})
+}
+
+/// Run `scan_roots_with_progress` on the configured roots, emitting live discovery/indexing updates.
+///
+/// # Errors
+///
+/// Returns an error if opening the database or scanning fails.
+pub fn rescan_roots_with_progress(
+    db_path: &Path,
+    roots: &[String],
+    on_progress: &mut dyn FnMut(&ScanProgress),
+) -> Result<ScanReport, String> {
     let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
-    let scan_list: Vec<ScanRoot> = roots
-        .iter()
-        .filter(|path| Path::new(path).is_dir())
-        .map(ScanRoot::new)
-        .collect();
-    scan_roots(&db, &scan_list).map_err(|err| err.to_string())
+    let mut scan_list: Vec<ScanRoot> = Vec::new();
+    let mut seen_keys = std::collections::HashSet::new();
+    for path in roots {
+        if Path::new(path).is_dir() && seen_keys.insert(normalize_root_key(path)) {
+            scan_list.push(ScanRoot::new(path));
+        }
+    }
+    scan_roots_with_progress(&db, &scan_list, on_progress).map_err(|err| err.to_string())
+}
+
+/// Ensure every folder row tracked in SQLite is present in `settings.library.roots`
+/// using normalized paths (`\\?\` stripped) so Settings and `Rescan All` stay in sync.
+pub fn reconcile_roots_with_folders(roots: &mut Vec<String>, folders: &[FolderRecord]) -> bool {
+    let mut known: std::collections::HashSet<String> =
+        roots.iter().map(|r| normalize_root_key(r)).collect();
+    let mut changed = false;
+    for folder in folders {
+        let key = normalize_root_key(&folder.root_path);
+        if known.insert(key) {
+            roots.push(seiri_core::strip_verbatim_str(&folder.root_path));
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Build cached directory trees off the UI thread for each library folder.
+///
+/// # Errors
+///
+/// Returns a database error string if querying SQLite fails.
+pub fn load_folder_trees(
+    db_path: &Path,
+    folders: &[FolderRecord],
+) -> Result<HashMap<i64, FolderDirectoryTree>, String> {
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    let mut out = HashMap::with_capacity(folders.len());
+    for folder in folders {
+        let tree = db
+            .folder_directory_tree(folder.id, &folder.root_path)
+            .map_err(|err| err.to_string())?;
+        out.insert(folder.id, tree);
+    }
+    Ok(out)
 }
 
 /// Ensure configured roots exist as `folders` rows, then query and sort/group
@@ -194,6 +247,31 @@ pub fn query_snapshot(
                 .find(|f| normalize_root_key(&f.root_path) == norm_target)
                 .map(|f| f.id);
             raw.retain(|item| item.folder_id == target_id && target_id.is_some());
+        } else if let NavSection::Subfolder {
+            ref root,
+            ref rel_dir,
+        } = tab.section
+        {
+            let norm_target = normalize_root_key(root);
+            if let Some(folder) = folders
+                .iter()
+                .find(|f| normalize_root_key(&f.root_path) == norm_target)
+            {
+                let tree = db
+                    .folder_directory_tree(folder.id, &folder.root_path)
+                    .map_err(|err| err.to_string())?;
+                let prefixes = tree
+                    .nodes
+                    .get(rel_dir)
+                    .map(|n| n.db_prefixes.clone())
+                    .unwrap_or_else(|| vec![rel_dir.clone()]);
+                let allowed_ids = db
+                    .media_ids_in_subtree(folder.id, &prefixes)
+                    .map_err(|err| err.to_string())?;
+                raw.retain(|item| allowed_ids.contains(&item.id));
+            } else {
+                raw.clear();
+            }
         }
         let mut sim_ranked = false;
         if let Some((seed_id, _)) = tab.similar_to.as_ref()
@@ -248,10 +326,11 @@ pub fn query_snapshot(
     })
 }
 
-fn normalize_root_key(path: &str) -> String {
+#[must_use]
+pub fn normalize_root_key(path: &str) -> String {
     let p = Path::new(path);
     let canonical = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    canonical.display().to_string().to_ascii_lowercase()
+    seiri_core::strip_verbatim_str(&canonical.to_string_lossy()).to_ascii_lowercase()
 }
 
 /// Query live Danbooru tag autocomplete suggestions off the UI thread.
@@ -1829,6 +1908,59 @@ mod tests {
         assert!(!empty_dir.exists());
         assert!(!tiny_shot.exists());
         assert!(!tiny_txt.exists());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reconcile_roots_and_subfolder_query_filter_accurately() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("seiri-polish-sub-{nanos}"));
+        let root = dir.join("Art Dump");
+        std::fs::create_dir_all(root.join("2025/summer")).unwrap();
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(root.join("top.png"), PNG_1X1).unwrap();
+        std::fs::write(root.join("2025/a.png"), PNG_1X1).unwrap();
+        std::fs::write(root.join("2025/summer/b.png"), PNG_1X1).unwrap();
+
+        let db_path = dir.join("library.db");
+        let root_str = root.display().to_string();
+        rescan_roots(&db_path, std::slice::from_ref(&root_str)).unwrap();
+
+        let mut settings = Settings::default();
+        let tab = TabState::new(
+            1,
+            NavSection::Subfolder {
+                root: root_str.clone(),
+                rel_dir: "2025".to_string(),
+            },
+            seiri_core::GalleryLayoutMode::Grid,
+        );
+        let snap = query_snapshot(&db_path, &settings, &tab).unwrap();
+        assert_eq!(snap.total_matching, 2);
+
+        let trees = load_folder_trees(&db_path, &snap.folders).unwrap();
+        let fid = snap.folders[0].id;
+        assert_eq!(trees[&fid].children_of(None)[0].recursive_count, 2);
+
+        assert!(reconcile_roots_with_folders(
+            &mut settings.library.roots,
+            &snap.folders
+        ));
+        assert_eq!(settings.library.roots.len(), 1);
+        assert!(!reconcile_roots_with_folders(
+            &mut settings.library.roots,
+            &snap.folders
+        ));
 
         let _ = std::fs::remove_dir_all(dir);
     }

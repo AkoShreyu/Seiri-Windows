@@ -56,9 +56,14 @@ pub fn lower_thread_priority() {
     }
 }
 
-pub fn walk_tree(library_root: &Path, start: &Path) -> Result<Walked, MediaError> {
+pub fn walk_tree_with_progress(
+    library_root: &Path,
+    start: &Path,
+    on_discovered: &mut dyn FnMut(usize),
+) -> Result<Walked, MediaError> {
     let mut walked = Walked::default();
-    walk_dir(library_root, start, &mut walked, true)?;
+    walk_dir(library_root, start, &mut walked, true, on_discovered)?;
+    on_discovered(walked.files.len());
     Ok(walked)
 }
 
@@ -67,6 +72,7 @@ fn walk_dir(
     dir: &Path,
     walked: &mut Walked,
     is_root: bool,
+    on_discovered: &mut dyn FnMut(usize),
 ) -> Result<(), MediaError> {
     let pattern = wide_pattern(dir);
     let mut data = WIN32_FIND_DATAW::default();
@@ -111,6 +117,9 @@ fn walk_dir(
                     filetime_to_system(data.ftLastWriteTime),
                 ) {
                     walked.files.push(file);
+                    if walked.files.len().is_multiple_of(64) {
+                        on_discovered(walked.files.len());
+                    }
                 }
             }
         }
@@ -124,7 +133,7 @@ fn walk_dir(
         let _ = FindClose(handle);
     }
     for sub in subdirs {
-        walk_dir(library_root, &sub, walked, false)?;
+        walk_dir(library_root, &sub, walked, false, on_discovered)?;
     }
     Ok(())
 }

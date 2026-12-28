@@ -47,8 +47,8 @@ pub use ops::{
 pub use phash::{compute_dhash_for_media, dhash_rgba};
 pub use probe::{Probe, probe_file, read_exif_summary};
 pub use scan::{
-    LibraryChange, ScanReport, ScanRoot, ScannedFolder, is_unchanged, resolve_media_path,
-    scan_roots, sync_paths,
+    LibraryChange, ScanPhase, ScanProgress, ScanReport, ScanRoot, ScannedFolder, is_unchanged,
+    resolve_media_path, scan_roots, scan_roots_with_progress, sync_paths,
 };
 pub use sidecar::{
     SidecarTag, format_sidecar, parse_sidecar, read_sidecar, sidecar_path_for, sidecar_rel_for,
@@ -61,7 +61,7 @@ pub use thumb::{
     decode_thumbnail_checked, extract_video_keyframes, find_ffmpeg_path, is_legacy_poster,
     parse_ffmpeg_duration_secs, record_thumb,
 };
-pub use walk::{Walked, WalkedFile, walk_backend, walk_under};
+pub use walk::{Walked, WalkedFile, walk_backend, walk_under, walk_under_with_progress};
 pub use watch::{DEFAULT_DEBOUNCE, LibraryWatcher};
 
 #[cfg(windows)]

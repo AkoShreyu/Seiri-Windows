@@ -54,6 +54,20 @@ pub fn should_descend(name: &str, is_symlink: bool) -> bool {
 /// Returns an error when `start` itself cannot be read. Failures inside child
 /// directories are collected on [`Walked::errors`].
 pub fn walk_under(library_root: &Path, start: &Path) -> Result<Walked, MediaError> {
+    walk_under_with_progress(library_root, start, &mut |_| {})
+}
+
+/// List media under `start`, reporting cumulative discovered file counts during traversal.
+///
+/// # Errors
+///
+/// Returns an error when `start` itself cannot be read. Failures inside child
+/// directories are collected on [`Walked::errors`].
+pub fn walk_under_with_progress(
+    library_root: &Path,
+    start: &Path,
+    on_discovered: &mut dyn FnMut(usize),
+) -> Result<Walked, MediaError> {
     if !start.is_dir() {
         return Err(MediaError::message(format!(
             "{} is not a directory",
@@ -62,16 +76,20 @@ pub fn walk_under(library_root: &Path, start: &Path) -> Result<Walked, MediaErro
     }
     #[cfg(windows)]
     {
-        crate::win::walk_tree(library_root, start)
+        crate::win::walk_tree_with_progress(library_root, start, on_discovered)
     }
     #[cfg(not(windows))]
     {
-        walk_with_walkdir(library_root, start)
+        walk_with_walkdir(library_root, start, on_discovered)
     }
 }
 
 #[cfg(not(windows))]
-fn walk_with_walkdir(library_root: &Path, start: &Path) -> Result<Walked, MediaError> {
+fn walk_with_walkdir(
+    library_root: &Path,
+    start: &Path,
+    on_discovered: &mut dyn FnMut(usize),
+) -> Result<Walked, MediaError> {
     let mut walked = Walked::default();
     let walker = walkdir::WalkDir::new(start).follow_links(false).into_iter();
     let walker = walker.filter_entry(|entry| {
@@ -110,8 +128,12 @@ fn walk_with_walkdir(library_root: &Path, start: &Path) -> Result<Walked, MediaE
             meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
         ) {
             walked.files.push(file);
+            if walked.files.len().is_multiple_of(64) {
+                on_discovered(walked.files.len());
+            }
         }
     }
+    on_discovered(walked.files.len());
     Ok(walked)
 }
 

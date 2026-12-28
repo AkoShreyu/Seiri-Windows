@@ -3,6 +3,7 @@
 
 mod crud;
 mod dashboard;
+mod dir_tree;
 mod duplicates;
 mod schema;
 mod search;
@@ -14,6 +15,7 @@ pub use dashboard::{
     FolderCoverage, OlderModelItem, TagFailureRecord, TaggingDashboardItem, TaggingItemStatus,
     TaggingListFilter,
 };
+pub use dir_tree::{DirTreeNode, FolderDirectoryTree};
 pub use duplicates::{
     DuplicateItem, ExactDuplicateGroup, NearDuplicateGroup, PendingPhashItem,
     cluster_near_duplicates, compare_best_pick, phash_distance, similarity_percent, sort_best_pick,

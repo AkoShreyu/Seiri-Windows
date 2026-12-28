@@ -17,6 +17,10 @@ pub enum NavSection {
     AllMedia,
     Favorites,
     Folder(String),
+    Subfolder {
+        root: String,
+        rel_dir: String,
+    },
     Tags,
     Tagging,
     Organize,
@@ -34,6 +38,12 @@ impl NavSection {
                 .map(|n| n.to_string_lossy().into_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| seiri_core::strip_verbatim_str(root)),
+            Self::Subfolder { root, rel_dir } => rel_dir
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| Self::Folder(root.clone()).title()),
             Self::Tags => "Tags".to_string(),
             Self::Tagging => "Tagging".to_string(),
             Self::Organize => "Organize".to_string(),
@@ -43,7 +53,10 @@ impl NavSection {
 
     #[must_use]
     pub const fn is_gallery(&self) -> bool {
-        matches!(self, Self::AllMedia | Self::Favorites | Self::Folder(_))
+        matches!(
+            self,
+            Self::AllMedia | Self::Favorites | Self::Folder(_) | Self::Subfolder { .. }
+        )
     }
 }
 

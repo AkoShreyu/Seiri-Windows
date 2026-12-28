@@ -1103,7 +1103,10 @@ impl SeiriShell {
     }
 }
 
-fn futures_poll_ready<T: Unpin + 'static>(task: &mut gpui::Task<T>, out: &mut Option<T>) -> bool {
+pub(crate) fn futures_poll_ready<T: Unpin + 'static>(
+    task: &mut gpui::Task<T>,
+    out: &mut Option<T>,
+) -> bool {
     use std::future::Future;
     use std::pin::Pin;
     use std::task::{Context as StdContext, Poll, Waker};

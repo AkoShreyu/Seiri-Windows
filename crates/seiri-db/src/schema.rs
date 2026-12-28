@@ -107,6 +107,7 @@ CREATE INDEX IF NOT EXISTS ix_media_phash ON media(perceptual_hash);
 CREATE INDEX IF NOT EXISTS ix_media_folder ON media(folder_id);
 CREATE INDEX IF NOT EXISTS ix_media_missing ON media(is_missing);
 CREATE INDEX IF NOT EXISTS ix_media_folder_missing_tags ON media(folder_id, is_missing, tag_count);
+CREATE INDEX IF NOT EXISTS ix_media_folder_missing_rel ON media(folder_id, is_missing, rel_path);
 CREATE INDEX IF NOT EXISTS ix_mt_tag ON media_tags(tag_id);
 CREATE INDEX IF NOT EXISTS ix_mt_media ON media_tags(media_id);
 CREATE INDEX IF NOT EXISTS ix_mt_source_model_media ON media_tags(source, model_id, media_id);

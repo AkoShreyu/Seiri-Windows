@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Live Indexing Progress & Unified Bottom Activity Bar (`seiri-media`, `seiri-app`):**
+  - Added `ScanPhase` / `ScanProgress` (`Discovering`, `Indexing`, `Finalizing`) callbacks to `walk_under_with_progress` and `scan_roots_with_progress`, throttled cleanly (~10 Hz) through `rescan_roots_with_progress` and `trigger_rescan`.
+  - Replaced the conditional status bar with a unified bottom bar shown across all views (`All Media`, `Favorites`, `Tags`, `Tagging`, `Organize`, `Settings`), displaying item/selection counts on the left and active background jobs (folder indexing, tagging/CLIP embeddings, model downloads, CUDA Runtime & `ffmpeg` installs, Organize scans) with a 3 px progress bar and `+N` multi-job indicator (or dismissible transient notices) on the right.
+- **Expandable Sidebar Folder Trees (`seiri-db`, `seiri-app`):**
+  - Added `ix_media_folder_missing_rel` covering index, `LibraryDb::folder_directory_tree` (stripping `allocate_rel` collision prefixes cleanly with recursive counts), and `LibraryDb::media_ids_in_subtree` (escaped `LIKE` wildcard matching).
+  - Added expandable/collapsible child directories inside the sidebar `FOLDERS` section and `NavSection::Subfolder` gallery filtering with per-folder cached trees rebuilt after scans.
+
+### Fixed
+- **Settings Folders Reconciliation & Counts (`seiri-app`):** Reconciled `settings.library.roots` with `db.list_folders()` using `strip_verbatim_str`-normalized paths so **Settings → Library & Cache** displays all watched folders with accurate item counts instead of `0 items` and backfills missing DB roots into settings for `Rescan All`.
+- **Collapsed Sidebar Titlebar Alignment (`seiri-app`):** Adjusted collapsed titlebar tabs left padding (`16px`) so the active tab pill left edge aligns vertically (`60px`) with the collapsed main content pane.
+
 ## [0.3.0-beta.1] - 2026-12-28
 
 ### Fixed

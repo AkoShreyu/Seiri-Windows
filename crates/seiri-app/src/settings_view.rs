@@ -317,7 +317,31 @@ fn render_library_section(
     cx: &mut Context<SeiriShell>,
 ) -> AnyElement {
     let mut folders_card = section_card("Folders", None, p);
-    if shell.snapshot.folders.is_empty() && shell.settings.library.roots.is_empty() {
+    let mut merged_roots: Vec<(String, String, usize)> = Vec::new();
+    let mut seen_keys = std::collections::HashSet::new();
+    for root in &shell.settings.library.roots {
+        let key = seiri_app::library::normalize_root_key(root);
+        if !seen_keys.insert(key.clone()) {
+            continue;
+        }
+        let matching_folder = shell
+            .snapshot
+            .folders
+            .iter()
+            .find(|f| seiri_app::library::normalize_root_key(&f.root_path) == key);
+        let count = matching_folder.map(|f| f.item_count).unwrap_or(0);
+        let display = seiri_core::strip_verbatim_str(root);
+        merged_roots.push((root.clone(), display, count));
+    }
+    for folder in &shell.snapshot.folders {
+        let key = seiri_app::library::normalize_root_key(&folder.root_path);
+        if seen_keys.insert(key) {
+            let clean = seiri_core::strip_verbatim_str(&folder.root_path);
+            merged_roots.push((folder.root_path.clone(), clean, folder.item_count));
+        }
+    }
+
+    if merged_roots.is_empty() {
         folders_card = folders_card.child(
             div()
                 .text_xs()
@@ -325,16 +349,9 @@ fn render_library_section(
                 .child("No library folders added yet."),
         );
     } else {
-        for root in &shell.settings.library.roots {
+        for (root, clean_display, count) in merged_roots {
             let root_rescan = root.clone();
             let root_remove = root.clone();
-            let count = shell
-                .snapshot
-                .folders
-                .iter()
-                .find(|f| f.root_path.eq_ignore_ascii_case(root))
-                .map(|f| f.item_count)
-                .unwrap_or(0);
             folders_card = folders_card.child(
                 h_flex()
                     .p(px(10.))
@@ -357,7 +374,7 @@ fn render_library_section(
                                     .text_sm()
                                     .text_color(p.text)
                                     .truncate()
-                                    .child(seiri_core::strip_verbatim_str(root)),
+                                    .child(clean_display),
                             )
                             .child(
                                 div()
@@ -367,7 +384,7 @@ fn render_library_section(
                             ),
                     )
                     .child(action_chip(
-                        ("rescan-root", seahash_str(root)),
+                        ("rescan-root", seahash_str(&root)),
                         "Rescan",
                         IconName::RefreshCw,
                         false,
@@ -377,7 +394,7 @@ fn render_library_section(
                         }),
                     ))
                     .child(action_chip(
-                        ("remove-root", seahash_str(root)),
+                        ("remove-root", seahash_str(&root)),
                         "Remove",
                         IconName::Trash,
                         true,

@@ -1,7 +1,7 @@
 //! Main Fluent GPUI shell (`M3-T03`), accent-tinted command bar + context menus (`M3-T04`),
 //! and host for Settings (`M3-T05`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,8 +16,12 @@ use gpui::{
 use seiri_core::{
     GalleryLayoutMode, MediaItem, MediaKind, QuickAction, Settings, TagCategory, TagSource,
 };
-use seiri_db::{FolderRecord, LibraryCounts, TagExplorerRow, TagLink, TagSuggestion};
-use seiri_media::{ConfirmedPermanent, DeleteMode, SidecarTag, decode_preview_frames};
+use seiri_db::{
+    FolderDirectoryTree, FolderRecord, LibraryCounts, TagExplorerRow, TagLink, TagSuggestion,
+};
+use seiri_media::{
+    ConfirmedPermanent, DeleteMode, ScanPhase, ScanProgress, SidecarTag, decode_preview_frames,
+};
 use seiri_ui::input::{Input, InputEvent, InputState};
 use seiri_ui::scrollbar::{Scrollbar, ScrollbarMode};
 use seiri_ui::tokens::{BORDER, icon, radius, space, typography};
@@ -42,8 +46,9 @@ use seiri_app::library::{
     InspectorData, LibrarySnapshot, WatcherPool, abs_path_for, add_manual_tags,
     batch_remove_all_tags, batch_remove_manual_tags, check_media_embedding, copy_media_paths,
     copy_paths_as_text, delete_media_items, ensure_clip_embedding_for_item, export_media_sidecar,
-    load_common_tags, load_item_inspector, open_media_file, query_snapshot, read_media_sidecar,
-    remove_folder_from_db, remove_item_tag, rescan_roots, reveal_media_file, set_items_rating,
+    load_common_tags, load_folder_trees, load_item_inspector, normalize_root_key, open_media_file,
+    query_snapshot, read_media_sidecar, reconcile_roots_with_folders, remove_folder_from_db,
+    remove_item_tag, rescan_roots_with_progress, reveal_media_file, set_items_rating,
     set_media_favorite, suggest_query_tags,
 };
 use seiri_app::query_ux::{
@@ -200,6 +205,10 @@ pub struct SeiriShell {
     pub(crate) visible_items: Vec<MediaItem>,
     pub(crate) thumb_cache: Option<Entity<GpuThumbCache>>,
     pub(crate) scanning: bool,
+    pub(crate) scan_progress: Option<ScanProgress>,
+    pub(crate) folder_trees: HashMap<i64, FolderDirectoryTree>,
+    pub(crate) folder_trees_dirty: bool,
+    pub(crate) expanded_dirs: HashSet<(i64, String)>,
     pub(crate) status_notice: Option<String>,
     pub(crate) watchers: WatcherPool,
 
@@ -452,6 +461,10 @@ impl SeiriShell {
             visible_items: Vec::new(),
             thumb_cache,
             scanning: false,
+            scan_progress: None,
+            folder_trees: HashMap::new(),
+            folder_trees_dirty: true,
+            expanded_dirs: HashSet::new(),
             status_notice: thumb_error.map(|e| format!("Thumbnail cache unavailable: {e}")),
             watchers: WatcherPool::new(),
             search_input,
@@ -564,6 +577,7 @@ impl SeiriShell {
                 };
                 if should_reload {
                     let _ = this.update(cx, |shell, cx| {
+                        shell.folder_trees_dirty = true;
                         shell.tag_directory.clear();
                         shell.reload_active_tab(cx);
                     });
@@ -584,6 +598,17 @@ impl SeiriShell {
             let _ = this.update(cx, |shell, cx| {
                 match result {
                     Ok(snap) => {
+                        if reconcile_roots_with_folders(
+                            &mut shell.settings.library.roots,
+                            &snap.folders,
+                        ) {
+                            shell.persist_settings();
+                        }
+                        let need_trees = shell.folder_trees_dirty
+                            || snap
+                                .folders
+                                .iter()
+                                .any(|f| !shell.folder_trees.contains_key(&f.id));
                         let visible: Vec<MediaItem> = snap
                             .groups
                             .iter()
@@ -592,6 +617,25 @@ impl SeiriShell {
                         let watcher_errs = shell.watchers.sync_roots(&shell.db_path, &snap.folders);
                         if let Some(first_err) = watcher_errs.first() {
                             shell.status_notice = Some(format!("Watcher error: {first_err}"));
+                        }
+                        if need_trees {
+                            shell.folder_trees_dirty = false;
+                            let folders_for_tree = snap.folders.clone();
+                            let db_for_tree = shell.db_path.clone();
+                            cx.spawn(async move |this, cx| {
+                                let trees = cx
+                                    .background_spawn(async move {
+                                        load_folder_trees(&db_for_tree, &folders_for_tree)
+                                    })
+                                    .await;
+                                if let Ok(trees) = trees {
+                                    let _ = this.update(cx, |shell, cx| {
+                                        shell.folder_trees = trees;
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .detach();
                         }
                         shell.visible_items = visible;
                         shell.snapshot = snap;
@@ -619,29 +663,76 @@ impl SeiriShell {
     }
 
     pub(crate) fn trigger_rescan(&mut self, single_root: Option<String>, cx: &mut Context<Self>) {
+        if self.scanning {
+            return;
+        }
         let roots = match single_root {
             Some(root) => vec![root],
-            None => self.settings.library.roots.clone(),
+            None => {
+                let mut combined = self.settings.library.roots.clone();
+                let mut seen: HashSet<String> =
+                    combined.iter().map(|r| normalize_root_key(r)).collect();
+                for f in &self.snapshot.folders {
+                    let key = normalize_root_key(&f.root_path);
+                    if seen.insert(key) {
+                        combined.push(seiri_core::strip_verbatim_str(&f.root_path));
+                    }
+                }
+                combined
+            }
         };
         if roots.is_empty() {
             return;
         }
         self.scanning = true;
+        self.scan_progress = None;
         cx.notify();
 
+        let (tx, rx) = std::sync::mpsc::channel::<ScanProgress>();
         let db_path = self.db_path.clone();
+        let bg_task = cx.background_spawn(async move {
+            rescan_roots_with_progress(&db_path, &roots, &mut |p| {
+                let _ = tx.send(p.clone());
+            })
+        });
+
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { rescan_roots(&db_path, &roots) })
-                .await;
-            let _ = this.update(cx, |shell, cx| {
-                shell.scanning = false;
-                if let Err(err) = result {
-                    shell.status_notice = Some(format!("Scan failed: {err}"));
+            let mut task = Some(bg_task);
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let mut latest = None;
+                while let Ok(p) = rx.try_recv() {
+                    latest = Some(p);
                 }
-                shell.tag_directory.clear();
-                shell.reload_active_tab(cx);
-            });
+                let mut done_res: Option<Result<seiri_media::ScanReport, String>> = None;
+                if let Some(t) = task.as_mut()
+                    && tagging_view::futures_poll_ready(t, &mut done_res)
+                {
+                    task = None;
+                }
+                let _ = this.update(cx, |shell, cx| {
+                    if let Some(prog) = latest {
+                        shell.scan_progress = Some(prog);
+                    }
+                    if let Some(result) = done_res.take() {
+                        shell.scanning = false;
+                        shell.scan_progress = None;
+                        shell.folder_trees_dirty = true;
+                        if let Err(err) = result {
+                            shell.status_notice = Some(format!("Scan failed: {err}"));
+                        }
+                        shell.tag_directory.clear();
+                        shell.reload_active_tab(cx);
+                        return;
+                    }
+                    cx.notify();
+                });
+                if task.is_none() {
+                    break;
+                }
+            }
         })
         .detach();
     }
@@ -673,16 +764,24 @@ impl SeiriShell {
     }
 
     pub(crate) fn remove_library_folder(&mut self, root: &str, cx: &mut Context<Self>) {
+        let target_key = normalize_root_key(root);
         self.settings
             .library
             .roots
-            .retain(|r| !r.eq_ignore_ascii_case(root));
+            .retain(|r| normalize_root_key(r) != target_key);
         self.persist_settings();
         for tab in &mut self.tabs {
-            if matches!(&tab.section, NavSection::Folder(f) if f.eq_ignore_ascii_case(root)) {
+            let matches_tab = match &tab.section {
+                NavSection::Folder(f) | NavSection::Subfolder { root: f, .. } => {
+                    normalize_root_key(f) == target_key
+                }
+                _ => false,
+            };
+            if matches_tab {
                 tab.section = NavSection::AllMedia;
             }
         }
+        self.folder_trees_dirty = true;
         let db_path = self.db_path.clone();
         let root_owned = root.to_string();
         cx.spawn(async move |this, cx| {
@@ -2964,7 +3063,7 @@ impl SeiriShell {
             .h_full()
             .items_center()
             .gap(px(4.))
-            .pl(px(6.))
+            .pl(if collapsed { px(16.) } else { px(6.) })
             .min_w_0()
             .flex_shrink(1.)
             .occlude()
@@ -2974,7 +3073,7 @@ impl SeiriShell {
                 let tab_icon = match &tab.section {
                     NavSection::AllMedia => IconName::Images,
                     NavSection::Favorites => IconName::Heart,
-                    NavSection::Folder(_) => IconName::Folder,
+                    NavSection::Folder(_) | NavSection::Subfolder { .. } => IconName::Folder,
                     NavSection::Tags => IconName::Tag,
                     NavSection::Tagging => IconName::Sparkles,
                     NavSection::Organize => IconName::Layers,
@@ -3251,14 +3350,115 @@ impl SeiriShell {
                 for folder in &self.snapshot.folders {
                     let root = folder.root_path.clone();
                     let title = folder_display_name(folder);
-                    list = list.child(self.sidebar_nav_row(
-                        ("nav-folder", folder.id as u64),
-                        IconName::Folder,
-                        title,
-                        Some(folder.item_count),
-                        NavSection::Folder(root),
-                        cx,
-                    ));
+                    let tree = self.folder_trees.get(&folder.id);
+                    let has_subdirs = tree.is_some_and(|t| !t.is_empty());
+                    let root_expanded =
+                        !collapsed && self.expanded_dirs.contains(&(folder.id, String::new()));
+
+                    if collapsed || !has_subdirs {
+                        list = list.child(self.sidebar_nav_row(
+                            ("nav-folder", folder.id as u64),
+                            IconName::Folder,
+                            title,
+                            Some(folder.item_count),
+                            NavSection::Folder(root),
+                            cx,
+                        ));
+                    } else {
+                        let active = self.current_tab().section == NavSection::Folder(root.clone());
+                        let folder_id = folder.id;
+                        let target_root = root.clone();
+                        let label_s: SharedString = title.into();
+                        let hover_bg = p.hover;
+                        let pressed_bg = p.pressed;
+                        list = list.child(
+                            h_flex()
+                                .id(("nav-folder", folder_id as u64))
+                                .role(Role::Button)
+                                .aria_label(label_s.clone())
+                                .relative()
+                                .h(px(34.))
+                                .pl(px(4.))
+                                .pr(px(10.))
+                                .gap(px(4.))
+                                .rounded(radius::SMALL)
+                                .cursor_pointer()
+                                .text_sm()
+                                .text_color(if active { p.text } else { p.text_secondary })
+                                .when(active, |d| d.bg(p.selection))
+                                .hover(move |s| s.bg(if active { p.selection } else { hover_bg }))
+                                .active(move |s| s.bg(pressed_bg))
+                                .when(active, |d| d.child(p.selection_pill()))
+                                .child(
+                                    h_flex()
+                                        .id(("nav-folder-tog", folder_id as u64))
+                                        .size(px(20.))
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(radius::SMALL)
+                                        .text_color(p.text_tertiary)
+                                        .hover(|s| s.bg(p.pressed).text_color(p.text))
+                                        .child(
+                                            Icon::new(if root_expanded {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            })
+                                            .size(icon::XS),
+                                        )
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let key = (folder_id, String::new());
+                                            if !this.expanded_dirs.remove(&key) {
+                                                this.expanded_dirs.insert(key);
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(8.))
+                                        .items_center()
+                                        .child(
+                                            Icon::new(IconName::Folder).size(icon::MD).text_color(
+                                                if active { p.accent } else { p.text_secondary },
+                                            ),
+                                        )
+                                        .child(div().flex_1().min_w_0().truncate().child(label_s))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_tertiary)
+                                                .child(folder.item_count.to_string()),
+                                        ),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.navigate_section(
+                                        NavSection::Folder(target_root.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        );
+
+                        if root_expanded && let Some(tree) = tree {
+                            let mut child_rows = Vec::new();
+                            let tree_ctx = DirTreeCtx {
+                                folder_id,
+                                root: &root,
+                                root_key: normalize_root_key(&root),
+                                tree,
+                                p,
+                            };
+                            self.collect_dir_tree_rows(&tree_ctx, None, 1, cx, &mut child_rows);
+                            list = list.children(child_rows);
+                        }
+                    }
                 }
             }
         }
@@ -4464,26 +4664,346 @@ impl SeiriShell {
         }
     }
 
-    fn render_statusbar(&self, p: &Palette) -> impl IntoElement {
-        let total = self.snapshot.total_matching;
-        let selected_count = self.current_tab().selected_ids.len();
-        let count_text = if selected_count > 0 {
-            format!(
-                "{} of {} selected",
-                format_count(selected_count),
-                format_count(total)
-            )
-        } else if total == 1 {
-            "1 item".to_string()
+    fn collect_dir_tree_rows(
+        &self,
+        tctx: &DirTreeCtx<'_>,
+        parent: Option<&str>,
+        depth: usize,
+        cx: &mut Context<Self>,
+        out: &mut Vec<AnyElement>,
+    ) {
+        let folder_id = tctx.folder_id;
+        let p = tctx.p;
+        let children = tctx.tree.children_of(parent);
+        for node in children {
+            let rel_dir = node.rel_dir.clone();
+            let expanded = self.expanded_dirs.contains(&(folder_id, rel_dir.clone()));
+            let active = matches!(
+                &self.current_tab().section,
+                NavSection::Subfolder { root: r, rel_dir: d }
+                    if normalize_root_key(r) == tctx.root_key && d == &rel_dir
+            );
+            let row_hash = dir_row_id(folder_id, &rel_dir);
+            let indent = px(14. * (depth as f32).min(6.0));
+            let label_s: SharedString = node.name.clone().into();
+            let hover_bg = p.hover;
+            let pressed_bg = p.pressed;
+            let target_root = tctx.root.to_string();
+            let target_rel = rel_dir.clone();
+            let tog_rel = rel_dir.clone();
+            let has_children = node.has_children;
+
+            out.push(
+                h_flex()
+                    .id(("nav-dir", row_hash))
+                    .role(Role::Button)
+                    .aria_label(label_s.clone())
+                    .relative()
+                    .h(px(28.))
+                    .pl(px(4.) + indent)
+                    .pr(px(10.))
+                    .gap(px(4.))
+                    .items_center()
+                    .rounded(radius::SMALL)
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(if active { p.text } else { p.text_secondary })
+                    .when(active, |d| d.bg(p.selection))
+                    .hover(move |s| s.bg(if active { p.selection } else { hover_bg }))
+                    .active(move |s| s.bg(pressed_bg))
+                    .when(active, |d| d.child(p.selection_pill()))
+                    .child(if has_children {
+                        h_flex()
+                            .id(("nav-dir-tog", row_hash))
+                            .size(px(18.))
+                            .items_center()
+                            .justify_center()
+                            .rounded(radius::SMALL)
+                            .text_color(p.text_tertiary)
+                            .hover(|s| s.bg(p.pressed).text_color(p.text))
+                            .child(
+                                Icon::new(if expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(icon::XS),
+                            )
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                let key = (folder_id, tog_rel.clone());
+                                if !this.expanded_dirs.remove(&key) {
+                                    this.expanded_dirs.insert(key);
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    } else {
+                        div().w(px(18.)).flex_shrink_0().into_any_element()
+                    })
+                    .child(
+                        Icon::new(IconName::Folder)
+                            .size(icon::SM)
+                            .text_color(if active { p.accent } else { p.text_secondary }),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(label_s))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child(node.recursive_count.to_string()),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.navigate_section(
+                            NavSection::Subfolder {
+                                root: target_root.clone(),
+                                rel_dir: target_rel.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    }))
+                    .into_any_element(),
+            );
+
+            if expanded && has_children {
+                self.collect_dir_tree_rows(tctx, Some(&rel_dir), depth + 1, cx, out);
+            }
+        }
+    }
+
+    fn collect_active_activities(&self) -> Vec<(String, Option<f32>)> {
+        let mut activities = Vec::new();
+        if self.scanning {
+            if let Some(ref prog) = self.scan_progress {
+                match prog.phase {
+                    ScanPhase::Discovering => {
+                        let label = if prog.discovered > 0 {
+                            format!(
+                                "Discovering {} · {} found",
+                                prog.root_label,
+                                format_count(prog.discovered)
+                            )
+                        } else {
+                            format!("Discovering {}…", prog.root_label)
+                        };
+                        activities.push((label, None));
+                    }
+                    ScanPhase::Indexing => {
+                        let frac = if prog.total > 0 {
+                            (prog.processed as f32 / prog.total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        activities.push((
+                            format!(
+                                "Indexing {} · {} / {}",
+                                prog.root_label,
+                                format_count(prog.processed),
+                                format_count(prog.total)
+                            ),
+                            Some(frac),
+                        ));
+                    }
+                    ScanPhase::Finalizing => {
+                        activities.push((format!("Finalizing {}…", prog.root_label), Some(1.0)));
+                    }
+                }
+            } else {
+                activities.push(("Scanning library…".to_string(), None));
+            }
+        }
+        if let Some(job) = self.tagger_ui.running_job {
+            let verb = match job {
+                crate::tagging_view::ActiveTaggerJob::Tagging => "Tagging",
+                crate::tagging_view::ActiveTaggerJob::ClipEmbedding => "CLIP embeddings",
+            };
+            if let Some(ref prog) = self.tagger_ui.progress {
+                if prog.total > 0 {
+                    let frac = (prog.done as f32 / prog.total as f32).clamp(0.0, 1.0);
+                    let rate_txt = if prog.items_per_sec >= 0.05 {
+                        format!(" · {:.1}/s", prog.items_per_sec)
+                    } else {
+                        String::new()
+                    };
+                    activities.push((
+                        format!(
+                            "{verb} · {} / {}{rate_txt}",
+                            format_count(prog.done),
+                            format_count(prog.total),
+                        ),
+                        Some(frac),
+                    ));
+                } else {
+                    activities.push((format!("{verb}…"), None));
+                }
+            } else {
+                activities.push((format!("Starting {verb}…"), None));
+            }
+        }
+        if let Some((model_id, dl)) = self.tagger_ui.downloads.iter().next() {
+            let frac = dl
+                .total
+                .filter(|&t| t > 0)
+                .map(|t| (dl.received as f32 / t as f32).clamp(0.0, 1.0));
+            let label = match frac {
+                Some(f) => format!("Downloading {model_id} · {:.0}%", f * 100.0),
+                None => format!("Downloading {model_id}…"),
+            };
+            activities.push((label, frac));
+        }
+        if self.tagger_ui.cuda_installing {
+            let (label, frac) = if let Some(ref prog) = self.tagger_ui.cuda_progress {
+                let frac = ((prog.package_index.saturating_sub(1)) as f32
+                    / (prog.package_total.max(1) as f32))
+                    .clamp(0.02, 0.99);
+                (
+                    format!(
+                        "Installing CUDA Runtime ({}/{})",
+                        prog.package_index, prog.package_total
+                    ),
+                    Some(frac),
+                )
+            } else {
+                ("Installing CUDA Runtime…".to_string(), None)
+            };
+            activities.push((label, frac));
+        }
+        if self.tagger_ui.ffmpeg_installing {
+            let frac = self.tagger_ui.ffmpeg_progress.as_ref().and_then(|prog| {
+                prog.total_bytes
+                    .filter(|&t| t > 0)
+                    .map(|t| (prog.bytes_received as f32 / t as f32).clamp(0.02, 0.99))
+            });
+            let label = match frac {
+                Some(f) => format!("Installing ffmpeg · {:.0}%", f * 100.0),
+                None => "Installing ffmpeg…".to_string(),
+            };
+            activities.push((label, frac));
+        }
+        if self.organize_ui.phash_scanning {
+            if let Some(ref prog) = self.organize_ui.phash_progress {
+                let frac = if prog.total > 0 {
+                    Some((prog.done as f32 / prog.total as f32).clamp(0.0, 1.0))
+                } else {
+                    None
+                };
+                activities.push((
+                    format!(
+                        "Perceptual hashing · {} / {}",
+                        format_count(prog.done),
+                        format_count(prog.total)
+                    ),
+                    frac,
+                ));
+            } else {
+                activities.push(("Scanning perceptual hashes…".to_string(), None));
+            }
+        }
+        if self.organize_ui.cleanup_scanning {
+            activities.push(("Scanning for cleanup…".to_string(), None));
+        }
+        if self.organize_ui.similar_loading {
+            activities.push(("Clustering similar images…".to_string(), None));
+        }
+        if self.organize_ui.recycling {
+            activities.push(("Moving duplicates to Recycle Bin…".to_string(), None));
+        }
+        activities
+    }
+
+    fn render_statusbar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let left_text = if self.current_tab().section.is_gallery() {
+            let total = self.snapshot.total_matching;
+            let selected_count = self.current_tab().selected_ids.len();
+            if selected_count > 0 {
+                format!(
+                    "{} of {} selected",
+                    format_count(selected_count),
+                    format_count(total)
+                )
+            } else if total == 1 {
+                "1 item".to_string()
+            } else {
+                format!("{} items", format_count(total))
+            }
         } else {
-            format!("{} items", format_count(total))
+            let lib_total = self.snapshot.counts.total;
+            if lib_total == 1 {
+                "1 item in library".to_string()
+            } else {
+                format!("{} items in library", format_count(lib_total))
+            }
+        };
+
+        let activities = self.collect_active_activities();
+        let extra = activities.len().saturating_sub(1);
+        let right_strip: AnyElement = if let Some((label, frac)) = activities.into_iter().next() {
+            let bar_frac = frac.unwrap_or(0.35).clamp(0.03, 1.0);
+            h_flex()
+                .gap(px(8.))
+                .items_center()
+                .child(
+                    Icon::new(IconName::RefreshCw)
+                        .size(icon::XS)
+                        .text_color(p.accent),
+                )
+                .child(div().text_color(p.text_secondary).child(label))
+                .child(
+                    div()
+                        .w(px(88.))
+                        .h(px(3.))
+                        .rounded_full()
+                        .bg(p.hover)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(bar_frac))
+                                .bg(p.accent.opacity(if frac.is_some() { 1.0 } else { 0.55 })),
+                        ),
+                )
+                .when(extra > 0, |d| {
+                    d.child(
+                        div()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(8.))
+                            .bg(p.selection)
+                            .text_color(p.accent)
+                            .child(format!("+{extra}")),
+                    )
+                })
+                .into_any_element()
+        } else if let Some(notice) = self.status_notice.as_ref() {
+            h_flex()
+                .id("statusbar-notice")
+                .gap(px(6.))
+                .items_center()
+                .cursor_pointer()
+                .tooltip(|_, cx| seiri_ui::tooltip::label("Dismiss notice", cx))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.status_notice = None;
+                    cx.notify();
+                }))
+                .child(div().text_color(p.accent).child(notice.clone()))
+                .child(
+                    Icon::new(IconName::X)
+                        .size(icon::XS)
+                        .text_color(p.text_tertiary),
+                )
+                .into_any_element()
+        } else {
+            div().into_any_element()
         };
 
         h_flex()
             .id("seiri-statusbar")
-            .h(px(32.))
+            .h(px(30.))
             .flex_shrink_0()
             .px(px(12.))
+            .gap(px(12.))
             .items_center()
             .justify_between()
             .bg(p.bar_bg)
@@ -4491,17 +5011,8 @@ impl SeiriShell {
             .border_color(p.divider)
             .text_xs()
             .text_color(p.text_secondary)
-            .child(div().child(count_text))
-            .when(self.scanning, |d| {
-                d.child(
-                    h_flex()
-                        .gap(px(5.))
-                        .items_center()
-                        .text_color(p.text_tertiary)
-                        .child(Icon::new(IconName::RefreshCw).size(icon::XS))
-                        .child("Scanning…"),
-                )
-            })
+            .child(div().child(left_text))
+            .child(right_strip)
     }
 
     fn render_delete_confirm(
@@ -4615,6 +5126,23 @@ impl SeiriShell {
     }
 }
 
+struct DirTreeCtx<'a> {
+    folder_id: i64,
+    root: &'a str,
+    root_key: String,
+    tree: &'a FolderDirectoryTree,
+    p: &'a Palette,
+}
+
+fn dir_row_id(folder_id: i64, rel_dir: &str) -> u64 {
+    let mut h = (folder_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xcbf2_9ce4_8422_2325;
+    for b in rel_dir.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
 fn folder_display_name(folder: &FolderRecord) -> String {
     folder
         .label
@@ -4649,7 +5177,6 @@ impl Render for SeiriShell {
         };
 
         let show_commandbar = section.is_gallery();
-        let show_statusbar = section.is_gallery() || self.scanning;
 
         v_flex()
             .id("seiri-shell")
@@ -4870,7 +5397,7 @@ impl Render for SeiriShell {
                             .overflow_hidden()
                             .when(show_commandbar, |d| d.child(self.render_commandbar(&p, cx)))
                             .child(main_content)
-                            .when(show_statusbar, |d| d.child(self.render_statusbar(&p))),
+                            .child(self.render_statusbar(&p, cx)),
                     ),
             )
             .child(

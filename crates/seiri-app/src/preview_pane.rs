@@ -141,6 +141,10 @@ fn render_overview_inspector(shell: &SeiriShell, p: &Palette) -> AnyElement {
     let title = tab.section.title();
     let subtitle = match &tab.section {
         NavSection::Folder(root) => Some(seiri_core::strip_verbatim_str(root)),
+        NavSection::Subfolder { root, rel_dir } => Some(format!(
+            "{}/{rel_dir}",
+            seiri_core::strip_verbatim_str(root)
+        )),
         NavSection::AllMedia => Some("Entire indexed library".to_string()),
         NavSection::Favorites => Some("Starred media items".to_string()),
         _ => None,
@@ -209,7 +213,9 @@ fn render_overview_inspector(shell: &SeiriShell, p: &Palette) -> AnyElement {
                                 .child(
                                     Icon::new(match &tab.section {
                                         NavSection::Favorites => IconName::Heart,
-                                        NavSection::Folder(_) => IconName::Folder,
+                                        NavSection::Folder(_) | NavSection::Subfolder { .. } => {
+                                            IconName::Folder
+                                        }
                                         _ => IconName::Images,
                                     })
                                     .size(icon::SM)
@@ -821,7 +827,7 @@ fn render_multi_inspector(
         format_bytes(total_bytes)
     );
 
-    let mut stack = v_flex()
+    let stack = v_flex()
         .id("preview-multi-scroll")
         .flex_1()
         .min_h_0()
@@ -847,10 +853,6 @@ fn render_multi_inspector(
             p,
             cx,
         ));
-
-    if let Some(notice) = shell.status_notice.as_ref() {
-        stack = stack.child(div().text_xs().text_color(p.accent).child(notice.clone()));
-    }
 
     div()
         .relative()
