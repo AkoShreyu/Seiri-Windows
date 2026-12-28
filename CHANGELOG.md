@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0-beta.2] - 2026-12-28
+
 ### Added
 - **Gallery Appearance Settings, Tile Overlays & Settings Appearance Revamp (`seiri-core`, `seiri-ui`, `seiri-app`):**
   - Added backwards-compatible (`#[serde(default)]`) gallery appearance preferences in `GallerySettings`: `tile_corner_radius` (`None`/`Small`/`Medium`/`Large`), `selection_style` (`Tick`/`Outline`/`Both`), `selection_corner`, `show_favorite_heart` + `favorite_corner`, `show_tag_count` + `tag_count_corner`, and `gallery_topbar_accent`.
