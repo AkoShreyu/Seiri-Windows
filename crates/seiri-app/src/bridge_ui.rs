@@ -16,7 +16,7 @@ use seiri_bridge::{
 };
 use seiri_core::Settings;
 use seiri_ui::input::InputState;
-use seiri_ui::tokens::{BORDER, radius};
+use seiri_ui::tokens::{BORDER, icon, radius};
 use seiri_ui::{FluentBuilder as _, Icon, IconName, Palette, h_flex, v_flex};
 
 use crate::shell::SeiriShell;
@@ -96,7 +96,7 @@ impl BridgeUiState {
             .map(|st| {
                 let bid = st.get_or_create_bridge_id().unwrap_or_default();
                 let devs = st.list_devices().unwrap_or_default();
-                let jobs = st.list_jobs(20).unwrap_or_default();
+                let jobs = st.list_jobs(200).unwrap_or_default();
                 (bid, devs, jobs)
             })
             .unwrap_or_default();
@@ -275,7 +275,7 @@ fn read_poll_snapshot() -> PollSnapshot {
             None => (None, 0),
         };
         let devices = active.store.list_devices().unwrap_or_default();
-        let jobs = active.store.list_jobs(20).unwrap_or_default();
+        let jobs = active.store.list_jobs(200).unwrap_or_default();
         let pending_jobs = active.store.count_pending_jobs().unwrap_or(0).max(0) as usize;
         let low_disk = active.low_disk.lock().ok().and_then(|g| g.clone());
         return PollSnapshot {
@@ -776,72 +776,7 @@ pub(crate) fn render_bridge_settings_card(
                 )),
         );
 
-    // Pairing section
-    let mut pair_row = h_flex().gap(px(12.)).items_center().flex_wrap();
-    if let Some(code) = shell.bridge_ui.pairing_code.clone() {
-        let formatted_code = if code.len() == 6 {
-            format!("{}-{}", &code[..3], &code[3..])
-        } else {
-            code
-        };
-        pair_row = pair_row
-            .when_some(shell.bridge_ui.qr_image.clone(), |d, qr| {
-                d.child(
-                    div()
-                        .p(px(6.))
-                        .rounded(radius::MEDIUM)
-                        .bg(gpui::rgb(0xFFFFFF))
-                        .child(img(qr).size(px(128.))),
-                )
-            })
-            .child(
-                v_flex()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(p.accent)
-                            .child(formatted_code),
-                    )
-                    .child(div().text_xs().text_color(p.text_secondary).child(format!(
-                        "Expires in {}s · single-use SPKI-pinned pairing",
-                        shell.bridge_ui.pairing_remaining_sec
-                    )))
-                    .child(
-                        h_flex()
-                            .gap(px(8.))
-                            .child(pill_btn(
-                                "br-regen-pair",
-                                "Regenerate",
-                                IconName::RefreshCw,
-                                false,
-                                p,
-                                cx.listener(|this, _, _, cx| this.start_bridge_pairing(cx)),
-                            ))
-                            .child(pill_btn(
-                                "br-close-pair",
-                                "Close Window",
-                                IconName::X,
-                                false,
-                                p,
-                                cx.listener(|this, _, _, cx| this.close_bridge_pairing(cx)),
-                            )),
-                    ),
-            );
-    } else {
-        pair_row = pair_row.child(pill_btn(
-            "br-start-pair",
-            "Pair New Android Device (6-digit + QR)",
-            IconName::ShieldCheck,
-            true,
-            p,
-            cx.listener(|this, _, _, cx| this.start_bridge_pairing(cx)),
-        ));
-    }
-    card = card.child(pair_row);
-
-    // Paired devices
+    // Paired devices + dashed-outline Pair New Device card
     let active_devices: Vec<DeviceRecord> = shell
         .bridge_ui
         .devices
@@ -849,167 +784,475 @@ pub(crate) fn render_bridge_settings_card(
         .filter(|d| d.revoked_at.is_none())
         .cloned()
         .collect();
-    let mut devs_box = v_flex().gap(px(6.)).child(
-        div()
-            .text_xs()
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(p.text_secondary)
-            .child(format!("Paired Devices ({})", active_devices.len())),
-    );
-    if active_devices.is_empty() {
-        devs_box = devs_box.child(
-            div()
-                .text_xs()
-                .text_color(p.text_tertiary)
-                .child("No paired Android devices."),
-        );
-    } else {
-        for (ix, dev) in active_devices.iter().enumerate() {
-            let did_b = dev.device_id.clone();
-            let did_a = dev.device_id.clone();
-            let did_r = dev.device_id.clone();
-            devs_box = devs_box.child(
-                h_flex()
-                    .p(px(8.))
-                    .gap(px(8.))
-                    .justify_between()
-                    .items_center()
-                    .rounded(radius::MEDIUM)
-                    .bg(p.tile_bg)
-                    .border(BORDER)
-                    .border_color(p.border)
-                    .child(
-                        v_flex()
-                            .gap(px(1.))
+    let mut devs_grid = h_flex().flex_wrap().gap(px(10.)).items_stretch();
+    for (ix, dev) in active_devices.iter().enumerate() {
+        let did_b = dev.device_id.clone();
+        let did_a = dev.device_id.clone();
+        let did_r = dev.device_id.clone();
+        let last_seen = dev
+            .last_seen_at
+            .as_deref()
+            .map(seiri_app::format_utc_as_local)
+            .unwrap_or_else(|| "Just paired".to_string());
+        let conn_label = if running && dev.last_seen_at.is_some() {
+            "Connected"
+        } else if running {
+            "Ready"
+        } else {
+            "Server off"
+        };
+        let conn_active = running && dev.last_seen_at.is_some();
+
+        devs_grid = devs_grid.child(
+            v_flex()
+                .w(px(344.))
+                .p(px(12.))
+                .gap(px(8.))
+                .rounded(radius::MEDIUM)
+                .bg(p.tile_bg)
+                .border(BORDER)
+                .border_color(if conn_active {
+                    p.selection_border
+                } else {
+                    p.border
+                })
+                .child(
+                    h_flex().justify_between().items_center().gap(px(8.)).child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .min_w_0()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .text_color(p.text)
-                                    .child(format!("{} ({})", dev.name, dev.platform)),
+                                    .size(px(32.))
+                                    .flex_shrink_0()
+                                    .rounded(radius::SMALL)
+                                    .bg(p.selection)
+                                    .border(BORDER)
+                                    .border_color(p.selection_border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Icon::new(IconName::Wifi).size(icon::SM).text_color(
+                                        if conn_active {
+                                            p.accent
+                                        } else {
+                                            p.text_secondary
+                                        },
+                                    )),
                             )
-                            .child(div().text_xs().text_color(p.text_tertiary).child(format!(
-                                "Last IP: {} · ID: {}…",
-                                dev.last_ip.as_deref().unwrap_or("—"),
-                                dev.device_id.chars().take(8).collect::<String>()
-                            ))),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(6.))
-                            .child(pill_btn(
-                                ("br-dev-bk", ix),
-                                if dev.allow_backup {
-                                    "Backup: On"
-                                } else {
-                                    "Backup: Off"
-                                },
-                                IconName::Server,
-                                dev.allow_backup,
-                                p,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.toggle_device_backup(did_b.clone(), cx);
-                                }),
-                            ))
-                            .child(pill_btn(
-                                ("br-dev-app", ix),
-                                if dev.require_approval {
-                                    "Approval: Req"
-                                } else {
-                                    "Auto-Run"
-                                },
-                                IconName::ShieldCheck,
-                                dev.require_approval,
-                                p,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.toggle_device_approval(did_a.clone(), cx);
-                                }),
-                            ))
-                            .child(pill_btn(
-                                ("br-dev-rev", ix),
-                                "Revoke",
-                                IconName::Trash,
-                                false,
-                                p,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.revoke_bridge_device(did_r.clone(), cx);
-                                }),
-                            )),
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(1.))
+                                    .child(
+                                        h_flex()
+                                            .gap(px(6.))
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(p.text)
+                                                    .child(format!(
+                                                        "{} ({})",
+                                                        dev.name, dev.platform
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(6.))
+                                                    .py(px(1.))
+                                                    .rounded(radius::SMALL)
+                                                    .bg(if conn_active {
+                                                        p.selection
+                                                    } else {
+                                                        p.hover
+                                                    })
+                                                    .text_xs()
+                                                    .text_color(if conn_active {
+                                                        p.accent
+                                                    } else {
+                                                        p.text_secondary
+                                                    })
+                                                    .child(conn_label),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_tertiary)
+                                            .truncate()
+                                            .child(format!(
+                                                "Seen {last_seen} · IP {}",
+                                                dev.last_ip.as_deref().unwrap_or("—")
+                                            )),
+                                    ),
+                            ),
                     ),
-            );
-        }
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .child(pill_btn(
+                                    ("br-dev-bk", ix),
+                                    if dev.allow_backup {
+                                        "Backup"
+                                    } else {
+                                        "No backup"
+                                    },
+                                    IconName::Server,
+                                    dev.allow_backup,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.toggle_device_backup(did_b.clone(), cx);
+                                    }),
+                                ))
+                                .child(pill_btn(
+                                    ("br-dev-app", ix),
+                                    if dev.require_approval {
+                                        "Approval"
+                                    } else {
+                                        "Auto-Run"
+                                    },
+                                    IconName::ShieldCheck,
+                                    dev.require_approval,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.toggle_device_approval(did_a.clone(), cx);
+                                    }),
+                                )),
+                        )
+                        .child(crate::settings_view::icon_action_btn(
+                            ("br-dev-rev", ix),
+                            IconName::Trash,
+                            "Revoke device",
+                            false,
+                            true,
+                            p,
+                            cx.listener(move |this, _, _, cx| {
+                                this.revoke_bridge_device(did_r.clone(), cx);
+                            }),
+                        )),
+                ),
+        );
     }
-    card = card.child(devs_box);
 
-    // Recent / Active Bridge jobs
-    if !shell.bridge_ui.jobs.is_empty() {
-        let mut jobs_box = v_flex().gap(px(6.)).child(
+    if let Some(code) = shell.bridge_ui.pairing_code.clone() {
+        let formatted_code = if code.len() == 6 {
+            format!("{}-{}", &code[..3], &code[3..])
+        } else {
+            code
+        };
+        devs_grid = devs_grid.child(
+            h_flex()
+                .w(px(344.))
+                .p(px(12.))
+                .gap(px(12.))
+                .items_center()
+                .rounded(radius::MEDIUM)
+                .bg(p.selection)
+                .border(BORDER)
+                .border_color(p.accent)
+                .when_some(shell.bridge_ui.qr_image.clone(), |d, qr| {
+                    d.child(
+                        div()
+                            .p(px(4.))
+                            .rounded(radius::SMALL)
+                            .bg(gpui::rgb(0xFFFFFF))
+                            .child(img(qr).size(px(96.))),
+                    )
+                })
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(p.accent)
+                                .child(formatted_code),
+                        )
+                        .child(div().text_xs().text_color(p.text_secondary).child(format!(
+                            "Expires in {}s · scan with Seiri Android",
+                            shell.bridge_ui.pairing_remaining_sec
+                        )))
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .child(crate::settings_view::icon_action_btn(
+                                    "br-regen-pair",
+                                    IconName::RefreshCw,
+                                    "Regenerate code",
+                                    false,
+                                    false,
+                                    p,
+                                    cx.listener(|this, _, _, cx| this.start_bridge_pairing(cx)),
+                                ))
+                                .child(crate::settings_view::icon_action_btn(
+                                    "br-close-pair",
+                                    IconName::X,
+                                    "Close pairing",
+                                    false,
+                                    false,
+                                    p,
+                                    cx.listener(|this, _, _, cx| this.close_bridge_pairing(cx)),
+                                )),
+                        ),
+                ),
+        );
+    } else {
+        devs_grid = devs_grid.child(
+            h_flex()
+                .id("br-start-pair")
+                .relative()
+                .w(px(344.))
+                .min_h(px(74.))
+                .p(px(12.))
+                .gap(px(10.))
+                .items_center()
+                .rounded(radius::MEDIUM)
+                .bg(p.tile_bg.opacity(0.45))
+                .cursor_pointer()
+                .hover(|s| s.bg(p.hover.opacity(0.55)))
+                .child(crate::settings_view::dashed_border_overlay(
+                    p.border.opacity(0.95),
+                ))
+                .child(
+                    div()
+                        .size(px(32.))
+                        .flex_shrink_0()
+                        .rounded(radius::SMALL)
+                        .bg(p.hover)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(IconName::ShieldCheck)
+                                .size(icon::SM)
+                                .text_color(p.accent),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .child("Pair New Device"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_tertiary)
+                                .child("Generate QR code & 6-digit pairing PIN"),
+                        ),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.start_bridge_pairing(cx))),
+        );
+    }
+
+    let devs_box = v_flex()
+        .gap(px(8.))
+        .child(
             div()
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(p.text_secondary)
-                .child(format!(
-                    "Bridge Jobs ({} active)",
-                    shell.bridge_ui.pending_jobs
-                )),
-        );
-        for (ix, job) in shell.bridge_ui.jobs.iter().take(6).enumerate() {
-            let jid_app = job.job_id.clone();
-            let jid_can = job.job_id.clone();
-            let is_await = job.state == seiri_bridge::job_states::AWAITING_APPROVAL;
-            let is_open = !seiri_bridge::job_states::is_terminal(&job.state);
-            jobs_box = jobs_box.child(
-                h_flex()
-                    .p(px(8.))
-                    .justify_between()
-                    .items_center()
-                    .rounded(radius::MEDIUM)
-                    .bg(p.tile_bg)
-                    .border(BORDER)
-                    .border_color(p.border)
-                    .child(div().text_xs().text_color(p.text).child(format!(
-                        "{} · {} · {} ({}/{})",
-                        job.device_name,
-                        if job.album_name.is_empty() {
-                            "Batch"
-                        } else {
-                            &job.album_name
-                        },
-                        job.state,
-                        job.tagged,
-                        job.total
-                    )))
-                    .child(
-                        h_flex()
-                            .gap(px(6.))
-                            .when(is_await, |d| {
-                                d.child(pill_btn(
-                                    ("br-job-app", ix),
-                                    "Approve",
-                                    IconName::Check,
-                                    true,
-                                    p,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.approve_bridge_job(jid_app.clone(), cx);
-                                    }),
-                                ))
+                .child(format!("Paired Devices ({})", active_devices.len())),
+        )
+        .child(devs_grid);
+    card = card.child(devs_box);
+
+    // Collapsible Bridge Jobs history section with local date & time and status badges
+    let jobs_open = shell.settings_bridge_jobs_open;
+    let total_jobs = shell.bridge_ui.jobs.len();
+    let mut jobs_section = v_flex()
+        .gap(px(8.))
+        .pt(px(2.))
+        .child(div().h(px(1.)).bg(p.divider))
+        .child(
+            h_flex()
+                .id("br-jobs-collapse")
+                .justify_between()
+                .items_center()
+                .cursor_pointer()
+                .py(px(2.))
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(
+                            Icon::new(if jobs_open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
                             })
-                            .when(is_open, |d| {
-                                d.child(pill_btn(
-                                    ("br-job-can", ix),
-                                    "Cancel",
-                                    IconName::X,
-                                    false,
-                                    p,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.cancel_bridge_job(jid_can.clone(), cx);
-                                    }),
-                                ))
-                            }),
-                    ),
+                            .size(seiri_ui::tokens::icon::XS)
+                            .text_color(p.text_tertiary),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.text_secondary)
+                                .child(format!(
+                                    "Bridge Jobs ({total_jobs} total · {} active)",
+                                    shell.bridge_ui.pending_jobs
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child(if jobs_open {
+                            "Click to collapse"
+                        } else {
+                            "Show history"
+                        }),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings_bridge_jobs_open = !this.settings_bridge_jobs_open;
+                    cx.notify();
+                })),
+        );
+
+    if jobs_open {
+        if shell.bridge_ui.jobs.is_empty() {
+            jobs_section = jobs_section.child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_tertiary)
+                    .child("No Bridge jobs recorded yet."),
             );
+        } else {
+            for (ix, job) in shell.bridge_ui.jobs.iter().enumerate() {
+                let jid_app = job.job_id.clone();
+                let jid_can = job.job_id.clone();
+                let is_await = job.state == seiri_bridge::job_states::AWAITING_APPROVAL;
+                let is_open = !seiri_bridge::job_states::is_terminal(&job.state);
+                let is_err = job.state.eq_ignore_ascii_case("failed")
+                    || job.state.eq_ignore_ascii_case("canceled")
+                    || job.failed > 0;
+                let when_local = seiri_app::format_utc_as_local(&job.created_at);
+                let badge_bg = if is_await || is_open {
+                    p.selection
+                } else if is_err {
+                    gpui::hsla(0.0, 0.72, 0.50, 0.16)
+                } else {
+                    gpui::hsla(0.36, 0.55, 0.45, 0.16)
+                };
+                let badge_fg = if is_await || is_open {
+                    p.accent
+                } else if is_err {
+                    p.danger
+                } else {
+                    gpui::hsla(0.36, 0.65, 0.68, 1.0)
+                };
+
+                jobs_section = jobs_section.child(
+                    h_flex()
+                        .p(px(10.))
+                        .gap(px(10.))
+                        .justify_between()
+                        .items_center()
+                        .rounded(radius::SMALL)
+                        .bg(p.tile_bg)
+                        .border(BORDER)
+                        .border_color(p.border)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    h_flex()
+                                        .gap(px(6.))
+                                        .items_center()
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(p.text)
+                                                .child(format!(
+                                                    "{} · {}",
+                                                    job.device_name,
+                                                    if job.album_name.is_empty() {
+                                                        "Batch"
+                                                    } else {
+                                                        &job.album_name
+                                                    }
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(radius::SMALL)
+                                                .bg(badge_bg)
+                                                .text_xs()
+                                                .text_color(badge_fg)
+                                                .child(job.state.clone()),
+                                        ),
+                                )
+                                .child(div().text_xs().text_color(p.text_tertiary).child(format!(
+                                    "{when_local} · {}/{} tagged{}",
+                                    job.tagged,
+                                    job.total,
+                                    if job.failed > 0 {
+                                        format!(" · {} failed", job.failed)
+                                    } else {
+                                        String::new()
+                                    }
+                                ))),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .when(is_await, |d| {
+                                    d.child(pill_btn(
+                                        ("br-job-app", ix),
+                                        "Approve",
+                                        IconName::Check,
+                                        true,
+                                        p,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.approve_bridge_job(jid_app.clone(), cx);
+                                        }),
+                                    ))
+                                })
+                                .when(is_open, |d| {
+                                    d.child(pill_btn(
+                                        ("br-job-can", ix),
+                                        "Cancel",
+                                        IconName::X,
+                                        false,
+                                        p,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.cancel_bridge_job(jid_can.clone(), cx);
+                                        }),
+                                    ))
+                                }),
+                        ),
+                );
+            }
         }
-        card = card.child(jobs_box);
     }
+    card = card.child(jobs_section);
 
     card
 }

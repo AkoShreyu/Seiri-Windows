@@ -15,7 +15,8 @@ use gpui::{Bounds, Pixels, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, FillRect, HBRUSH, InvalidateRect,
+    CreateRectRgn, CreateSolidBrush, DeleteObject, FillRect, HBRUSH, HRGN, InvalidateRect,
+    SetWindowRgn,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFPMediaPlayer, IMFPMediaPlayerCallback, IMFPMediaPlayerCallback_Impl, MF_VERSION,
@@ -68,15 +69,24 @@ impl Default for VideoSnapshot {
     }
 }
 
+/// Layout bounds + active clip mask captured during GPUI paint for the video slot.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VideoSlotBounds {
+    pub slot: Bounds<Pixels>,
+    pub mask: Bounds<Pixels>,
+}
+
 enum VideoCmd {
     Play {
         owner: isize,
         path: PathBuf,
         rect: [i32; 4],
+        clip: Option<[i32; 4]>,
     },
     Reposition {
         owner: isize,
         rect: [i32; 4],
+        clip: Option<[i32; 4]>,
     },
     SetPlaying(Option<bool>),
     Seek(f64),
@@ -125,9 +135,13 @@ pub fn owner_hwnd(window: &Window) -> Option<isize> {
 /// Convert GPUI window-relative `Bounds<Pixels>` to physical screen `[left, top, right, bottom]`.
 #[must_use]
 pub fn screen_rect(bounds: Bounds<Pixels>, window: &Window) -> Option<[i32; 4]> {
+    screen_rect_min(bounds, window, 8.0)
+}
+
+fn screen_rect_min(bounds: Bounds<Pixels>, window: &Window, min_px: f32) -> Option<[i32; 4]> {
     let w = f32::from(bounds.size.width);
     let h = f32::from(bounds.size.height);
-    if w < 8.0 || h < 8.0 {
+    if w < min_px || h < min_px {
         return None;
     }
     let scale = window.scale_factor();
@@ -137,6 +151,25 @@ pub fn screen_rect(bounds: Bounds<Pixels>, window: &Window) -> Option<[i32; 4]> 
     let right = ((f32::from(origin.x) + f32::from(bounds.origin.x) + w) * scale).round() as i32;
     let bottom = ((f32::from(origin.y) + f32::from(bounds.origin.y) + h) * scale).round() as i32;
     (right > left && bottom > top).then_some([left, top, right, bottom])
+}
+
+/// Convert captured slot + content-mask bounds into `(full_slot_rect, visible_clip_rect)`.
+/// Returns `None` if the slot has not been laid out or is clipped completely out of view.
+#[must_use]
+pub fn clipped_screen_rects(
+    geom: VideoSlotBounds,
+    window: &Window,
+) -> Option<([i32; 4], Option<[i32; 4]>)> {
+    let slot_rect = screen_rect(geom.slot, window)?;
+    let mask_w = f32::from(geom.mask.size.width);
+    let mask_h = f32::from(geom.mask.size.height);
+    if mask_w <= 0.0 || mask_h <= 0.0 {
+        return Some((slot_rect, None));
+    }
+    let visible = geom.slot.intersect(&geom.mask);
+    let clip_rect = screen_rect_min(visible, window, 4.0)?;
+    let clip_opt = (clip_rect != slot_rect).then_some(clip_rect);
+    Some((slot_rect, clip_opt))
 }
 
 fn ensure_runtime() -> &'static StaRuntime {
@@ -176,21 +209,23 @@ fn send_cmd(cmd: VideoCmd) {
     }
 }
 
-pub fn play_or_attach(owner: isize, path: &Path, rect: [i32; 4]) {
+pub fn play_or_attach(owner: isize, path: &Path, rect: [i32; 4], clip: Option<[i32; 4]>) {
     VIDEO_EPOCH.fetch_add(1, Ordering::SeqCst);
     SHOWN_OWNER.store(owner, Ordering::SeqCst);
     send_cmd(VideoCmd::Play {
         owner,
         path: path.to_path_buf(),
         rect,
+        clip,
     });
 }
 
-pub fn reposition(owner: isize, rect: [i32; 4]) {
+pub fn reposition(owner: isize, rect: [i32; 4], clip: Option<[i32; 4]>) {
     if SHOWN_HWND.load(Ordering::SeqCst) == 0 {
         return;
     }
-    send_cmd(VideoCmd::Reposition { owner, rect });
+    SHOWN_OWNER.store(owner, Ordering::SeqCst);
+    send_cmd(VideoCmd::Reposition { owner, rect, clip });
 }
 
 pub fn toggle() {
@@ -373,6 +408,10 @@ struct StaState {
     hwnd: HWND,
     owner: isize,
     player: Option<ActivePlayer>,
+    last_visible: bool,
+    last_owner: isize,
+    last_rect: [i32; 4],
+    last_clip: Option<[i32; 4]>,
 }
 
 thread_local! {
@@ -464,6 +503,10 @@ fn sta_thread_main(rx: mpsc::Receiver<VideoCmd>, hwnd_tx: mpsc::SyncSender<isize
                 hwnd,
                 owner: 0,
                 player: None,
+                last_visible: false,
+                last_owner: 0,
+                last_rect: [0; 4],
+                last_clip: None,
             });
         });
         let _ = hwnd_tx.send(hwnd.0 as isize);
@@ -507,34 +550,140 @@ fn owner_visible(owner: isize) -> bool {
     }
 }
 
-fn position_host(hwnd: HWND, owner: isize, rect: [i32; 4]) {
-    if !owner_visible(owner) {
-        return;
+fn normalize_local_clip(rect: [i32; 4], clip: Option<[i32; 4]>) -> Option<[i32; 4]> {
+    let c = clip?;
+    if c == rect {
+        return None;
     }
     let w = (rect[2] - rect[0]).max(1);
     let h = (rect[3] - rect[1]).max(1);
-    #[expect(unsafe_code, reason = "Attach popup video HWND over GPUI rect")]
-    // SAFETY: `hwnd` lives on current STA thread and `owner` passed IsWindow.
+    let lc = [
+        (c[0] - rect[0]).clamp(0, w),
+        (c[1] - rect[1]).clamp(0, h),
+        (c[2] - rect[0]).clamp(0, w),
+        (c[3] - rect[1]).clamp(0, h),
+    ];
+    (lc != [0, 0, w, h]).then_some(lc)
+}
+
+#[expect(
+    unsafe_code,
+    reason = "Apply or clear Win32 window clip region on STA HWND"
+)]
+unsafe fn apply_window_region(hwnd: HWND, local_clip: Option<[i32; 4]>) {
+    // SAFETY: `hwnd` is owned by `seiri-video-sta`. On non-zero return, Win32 owns `rgn`.
     unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner);
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOP),
-            rect[0],
-            rect[1],
-            w,
-            h,
-            SWP_SHOWWINDOW | SWP_NOACTIVATE,
-        );
-        let _ = InvalidateRect(Some(hwnd), None, true);
+        match local_clip {
+            Some([l, t, r, b]) => {
+                let rgn: HRGN = CreateRectRgn(l, t, r, b);
+                if !rgn.is_invalid() && SetWindowRgn(hwnd, Some(rgn), true) == 0 {
+                    let _ = DeleteObject(rgn.into());
+                }
+            }
+            None => {
+                let _ = SetWindowRgn(hwnd, None, true);
+            }
+        }
     }
 }
 
+/// Position and optionally clip the overlay HWND. Returns `true` if a repaint/resize occurred.
+fn position_host(hwnd: HWND, owner: isize, rect: [i32; 4], clip: Option<[i32; 4]>) -> bool {
+    if !owner_visible(owner) {
+        hide_host_sta(hwnd);
+        return false;
+    }
+    let w = (rect[2] - rect[0]).max(1);
+    let h = (rect[3] - rect[1]).max(1);
+    let local_clip = normalize_local_clip(rect, clip);
+    if let Some([l, t, r, b]) = local_clip
+        && (r - l < 2 || b - t < 2)
+    {
+        hide_host_sta(hwnd);
+        return false;
+    }
+
+    let prev = STA_STATE.with(|s| {
+        let mut b = s.borrow_mut();
+        let st = b.as_mut()?;
+        if st.last_visible
+            && st.last_owner == owner
+            && st.last_rect == rect
+            && st.last_clip == local_clip
+        {
+            return None;
+        }
+        let was_visible = st.last_visible;
+        let prev_owner = st.last_owner;
+        let prev_rect = st.last_rect;
+        let prev_clip = st.last_clip;
+        st.last_visible = true;
+        st.last_owner = owner;
+        st.last_rect = rect;
+        st.last_clip = local_clip;
+        Some((was_visible, prev_owner, prev_rect, prev_clip))
+    });
+
+    let Some((was_visible, prev_owner, prev_rect, prev_clip)) = prev else {
+        return false;
+    };
+
+    let prev_size = (prev_rect[2] - prev_rect[0], prev_rect[3] - prev_rect[1]);
+    let size_changed = prev_size != (w, h);
+    let clip_changed = !was_visible || prev_clip != local_clip;
+
+    #[expect(
+        unsafe_code,
+        reason = "Attach and clip popup video HWND over GPUI rect"
+    )]
+    // SAFETY: `hwnd` lives on current STA thread and `owner` passed IsWindow.
+    unsafe {
+        if !was_visible || prev_owner != owner {
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                rect[0],
+                rect[1],
+                w,
+                h,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            );
+        } else if prev_rect != rect {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                rect[0],
+                rect[1],
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+            );
+        }
+        if clip_changed {
+            apply_window_region(hwnd, local_clip);
+        }
+        if !was_visible || size_changed || clip_changed {
+            let _ = InvalidateRect(Some(hwnd), None, true);
+        }
+    }
+    !was_visible || size_changed
+}
+
 fn hide_host_sta(hwnd: HWND) {
-    #[expect(unsafe_code, reason = "Hide popup video HWND and clear owner")]
+    STA_STATE.with(|s| {
+        if let Some(st) = s.borrow_mut().as_mut() {
+            st.last_visible = false;
+            st.last_owner = 0;
+            st.last_rect = [0; 4];
+            st.last_clip = None;
+        }
+    });
+    #[expect(unsafe_code, reason = "Hide popup video HWND and clear owner/region")]
     // SAFETY: `hwnd` lives on current STA thread.
     unsafe {
         let _ = KillTimer(Some(hwnd), PLAY_TIMER);
+        let _ = SetWindowRgn(hwnd, None, false);
         let _ = SetWindowPos(
             hwnd,
             None,
@@ -569,8 +718,14 @@ fn handle_cmd(cmd: VideoCmd) {
         return;
     };
     match cmd {
-        VideoCmd::Play { owner, path, rect } => {
+        VideoCmd::Play {
+            owner,
+            path,
+            rect,
+            clip,
+        } => {
             if !owner_visible(owner) {
+                hide_host_sta(hwnd);
                 return;
             }
             let same = STA_STATE.with(|s| {
@@ -662,7 +817,7 @@ fn handle_cmd(cmd: VideoCmd) {
                     }
                 });
             }
-            position_host(hwnd, owner, rect);
+            let _ = position_host(hwnd, owner, rect, clip);
             #[expect(unsafe_code, reason = "Start 30ms playback poll timer on STA HWND")]
             // SAFETY: valid STA HWND.
             unsafe {
@@ -670,7 +825,7 @@ fn handle_cmd(cmd: VideoCmd) {
             }
             tick_player_sta(hwnd);
         }
-        VideoCmd::Reposition { owner, rect } => {
+        VideoCmd::Reposition { owner, rect, clip } => {
             let has_player = STA_STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     st.owner = owner;
@@ -679,19 +834,19 @@ fn handle_cmd(cmd: VideoCmd) {
                     false
                 }
             });
-            if has_player {
-                position_host(hwnd, owner, rect);
-                if let Some(mp) = STA_STATE.with(|s| {
+            if has_player
+                && position_host(hwnd, owner, rect, clip)
+                && let Some(mp) = STA_STATE.with(|s| {
                     s.borrow()
                         .as_ref()
                         .and_then(|st| st.player.as_ref())
                         .map(|p| p.mp.clone())
-                }) {
-                    #[expect(unsafe_code, reason = "Repaint MFPlay video frame after reposition")]
-                    // SAFETY: STA COM call.
-                    unsafe {
-                        let _ = mp.UpdateVideo();
-                    }
+                })
+            {
+                #[expect(unsafe_code, reason = "Repaint MFPlay video frame after resize/show")]
+                // SAFETY: STA COM call.
+                unsafe {
+                    let _ = mp.UpdateVideo();
                 }
             }
         }

@@ -19,9 +19,9 @@ pub use media::{
 pub use query::{QueryExpr, parse_query, pretty_query};
 pub use settings::{
     AppearanceSettings, BadgeCorner, BridgeSettings, CacheSettings, CustomModelSetting,
-    ExecutionProvider, GalleryLayoutMode, GallerySettings, GroupMode, LibrarySettings, QuickAction,
-    SelectionIndicatorStyle, Settings, SettingsError, SortDir, SortKey, TaggerSettings,
-    TileCornerRadius, UpdateChannel, UpdateSettings,
+    ExecutionProvider, GalleryLayoutMode, GallerySettings, GroupMode, InspectorActionBarMode,
+    LibrarySettings, QuickAction, SelectionIndicatorStyle, Settings, SettingsError, SortDir,
+    SortKey, TaggerSettings, TileCornerRadius, UpdateChannel, UpdateSettings,
 };
 pub use sort::{
     Group, GroupField, GroupInput, NaturalKey, group_label, group_stable, natural_cmp, natural_key,

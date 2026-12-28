@@ -187,6 +187,7 @@ fn scan_one(
         report,
         on_progress,
     )?;
+    db.set_folder_rescanned_at(folder_id, &format_system_time(SystemTime::now()))?;
     report.folders.push(ScannedFolder {
         folder_id,
         root: canonical,

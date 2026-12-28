@@ -21,9 +21,10 @@ CREATE TABLE IF NOT EXISTS library_meta (
     value TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS folders (
-    id        INTEGER PRIMARY KEY,
-    root_path TEXT NOT NULL UNIQUE,
-    label     TEXT
+    id                INTEGER PRIMARY KEY,
+    root_path         TEXT NOT NULL UNIQUE,
+    label             TEXT,
+    last_rescanned_at TEXT
 );
 CREATE TABLE IF NOT EXISTS media (
     id            INTEGER PRIMARY KEY,
@@ -133,12 +134,14 @@ CREATE INDEX IF NOT EXISTS ix_media_captions_media ON media_captions(media_id);
 pub(crate) fn prepare(conn: &Connection, path: Option<&Path>) -> Result<MigrationKind, DbError> {
     let version = schema_version(conn)?;
     if version >= 7 {
+        ensure_folder_columns(conn)?;
         ensure_media_columns(conn)?;
         conn.execute_batch(SCHEMA_V7)?;
         return Ok(MigrationKind::AlreadyLatest);
     }
     if version == 6 {
         let had_failures_table = table_exists(conn, "tag_failures")?;
+        ensure_folder_columns(conn)?;
         ensure_media_columns(conn)?;
         conn.execute_batch(SCHEMA_V7)?;
         if !had_failures_table {
@@ -156,6 +159,7 @@ pub(crate) fn prepare(conn: &Connection, path: Option<&Path>) -> Result<Migratio
         let _backup = backup_file(conn, path)?;
     }
     migrate_v5_to_v6(conn)?;
+    ensure_folder_columns(conn)?;
     ensure_media_columns(conn)?;
     conn.execute_batch(SCHEMA_V7)?;
     set_version(conn, 7)?;
@@ -283,6 +287,20 @@ fn backfill_tag_failures(conn: &Connection) -> Result<(), DbError> {
          WHERE tag_error IS NOT NULL AND length(trim(tag_error)) > 0",
         [],
     )?;
+    Ok(())
+}
+
+fn ensure_folder_columns(conn: &Connection) -> Result<(), DbError> {
+    if !table_exists(conn, "folders")? {
+        return Ok(());
+    }
+    let have = column_names(conn, "folders")?;
+    if !have
+        .iter()
+        .any(|column| column.eq_ignore_ascii_case("last_rescanned_at"))
+    {
+        conn.execute("ALTER TABLE folders ADD COLUMN last_rescanned_at TEXT", [])?;
+    }
     Ok(())
 }
 

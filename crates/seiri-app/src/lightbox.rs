@@ -66,7 +66,7 @@ pub(crate) struct LightboxState {
     pub panning: Option<(Point<Pixels>, (f32, f32))>,
     pub drawer_open: bool,
     pub stage_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub video_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub video_bounds: Rc<Cell<video_host::VideoSlotBounds>>,
     pub focus: FocusHandle,
 }
 
@@ -86,7 +86,7 @@ impl LightboxState {
             panning: None,
             drawer_open: true,
             stage_bounds: Rc::new(Cell::new(Bounds::default())),
-            video_bounds: Rc::new(Cell::new(Bounds::default())),
+            video_bounds: Rc::new(Cell::new(video_host::VideoSlotBounds::default())),
             focus,
         }
     }
@@ -177,6 +177,7 @@ pub(crate) fn render_lightbox(
     window: &Window,
     cx: &mut Context<SeiriShell>,
 ) -> Option<AnyElement> {
+    let occluded = shell.is_ui_occluded();
     let lb = shell.lightbox.as_mut()?;
     lb.recompute_fit();
 
@@ -234,17 +235,28 @@ pub(crate) fn render_lightbox(
                     }))
                     .child(
                         canvas(
-                            move |bounds, window, _| {
-                                video_bounds_cell.set(bounds);
-                                if owner != 0
-                                    && let Some(rect) = video_host::screen_rect(bounds, window)
-                                    && let Some(ref path) = path_opt
-                                    && snap_path.as_ref() == Some(path)
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                let mask = window.content_mask().bounds;
+                                let geom = video_host::VideoSlotBounds { slot: bounds, mask };
+                                video_bounds_cell.set(geom);
+                                if occluded || owner == 0 {
+                                    return;
+                                }
+                                let matches = path_opt
+                                    .as_ref()
+                                    .is_some_and(|p| snap_path.as_ref() == Some(p));
+                                if !matches {
+                                    return;
+                                }
+                                if let Some((rect, clip)) =
+                                    video_host::clipped_screen_rects(geom, window)
                                 {
-                                    video_host::reposition(owner, rect);
+                                    video_host::reposition(owner, rect, clip);
+                                } else {
+                                    video_host::hide_immediate();
                                 }
                             },
-                            |_, _, _, _| {},
                         )
                         .absolute()
                         .inset_0(),
@@ -302,7 +314,12 @@ pub(crate) fn render_lightbox(
                         .top(px(offset.1))
                         .w(px(shown_w))
                         .h(px(shown_h))
-                        .child(img(im).size_full().object_fit(ObjectFit::Contain)),
+                        .child(
+                            img(im)
+                                .id(("lb-anim", item_id as u64))
+                                .size_full()
+                                .object_fit(ObjectFit::Contain),
+                        ),
                 )
             })
             .child(
@@ -669,9 +686,11 @@ pub(crate) fn render_lightbox(
     Some(overlay.into_any_element())
 }
 
-fn lb_video_bounds(shell: &SeiriShell) -> Bounds<Pixels> {
+fn lb_video_bounds(shell: &SeiriShell) -> video_host::VideoSlotBounds {
     shell
         .lightbox
         .as_ref()
-        .map_or_else(Bounds::default, |lb| lb.video_bounds.get())
+        .map_or_else(video_host::VideoSlotBounds::default, |lb| {
+            lb.video_bounds.get()
+        })
 }

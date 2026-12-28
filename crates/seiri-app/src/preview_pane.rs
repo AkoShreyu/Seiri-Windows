@@ -7,7 +7,7 @@ use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
     Role, StatefulInteractiveElement, Styled, StyledImage as _, Window, canvas, div, hsla, img, px,
 };
-use seiri_core::{MediaItem, MediaKind, QuickAction, Rating, TagCategory};
+use seiri_core::{InspectorActionBarMode, MediaItem, MediaKind, QuickAction, Rating, TagCategory};
 use seiri_db::{CaptionKind, MediaCaptionRecord, TagLink};
 use seiri_tagger::catalog::{TagMediaKind, is_model_installed, merged_catalog};
 use seiri_tagger::models_directory;
@@ -993,6 +993,8 @@ fn render_single_inspector(
         let path_opt = abs.clone();
         let snap = video_host::snapshot();
         let snap_path = snap.active_path.clone();
+        let lightbox_open = shell.lightbox.is_some();
+        let occluded = shell.is_ui_occluded();
         v_flex()
             .flex_shrink_0()
             .gap(px(6.))
@@ -1014,17 +1016,28 @@ fn render_single_inspector(
                     }))
                     .child(
                         canvas(
-                            move |bounds, window, _| {
-                                video_cell.set(bounds);
-                                if owner != 0
-                                    && let Some(rect) = video_host::screen_rect(bounds, window)
-                                    && let Some(ref path) = path_opt
-                                    && snap_path.as_ref() == Some(path)
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                let mask = window.content_mask().bounds;
+                                let geom = video_host::VideoSlotBounds { slot: bounds, mask };
+                                video_cell.set(geom);
+                                if lightbox_open || occluded || owner == 0 {
+                                    return;
+                                }
+                                let matches = path_opt
+                                    .as_ref()
+                                    .is_some_and(|p| snap_path.as_ref() == Some(p));
+                                if !matches {
+                                    return;
+                                }
+                                if let Some((rect, clip)) =
+                                    video_host::clipped_screen_rects(geom, window)
                                 {
-                                    video_host::reposition(owner, rect);
+                                    video_host::reposition(owner, rect, clip);
+                                } else {
+                                    video_host::hide_immediate();
                                 }
                             },
-                            |_, _, _, _| {},
                         )
                         .absolute()
                         .inset_0(),
@@ -1070,6 +1083,7 @@ fn render_single_inspector(
             }))
             .child(match hi_res {
                 Some(im) => img(im)
+                    .id(("preview-anim", item_id as u64))
                     .size_full()
                     .object_fit(ObjectFit::Contain)
                     .into_any_element(),
@@ -1242,7 +1256,10 @@ fn render_single_inspector(
                 .text_color(p.text_secondary)
                 .child(summary_line),
         )
-        .child(render_quick_action_row(shell, p, cx))
+        .when(
+            shell.settings.gallery.when_inspector_open != InspectorActionBarMode::HideInspectorBar,
+            |d| d.child(render_quick_action_row(shell, p, cx)),
+        )
         .child(render_tags_section(
             shell,
             vec![item_id],
@@ -1432,7 +1449,10 @@ fn render_multi_inspector(
                 .text_color(p.text_secondary)
                 .child(summary),
         )
-        .child(render_quick_action_row(shell, p, cx))
+        .when(
+            shell.settings.gallery.when_inspector_open != InspectorActionBarMode::HideInspectorBar,
+            |d| d.child(render_quick_action_row(shell, p, cx)),
+        )
         .child(render_tags_section(
             shell,
             ids,
@@ -1878,7 +1898,7 @@ pub(crate) fn render_video_controls(
     snap: &video_host::VideoSnapshot,
     media_path: Option<&std::path::Path>,
     owner: isize,
-    bounds: gpui::Bounds<gpui::Pixels>,
+    bounds: video_host::VideoSlotBounds,
     window: &Window,
     p: &Palette,
     cx: &mut Context<SeiriShell>,
@@ -1893,7 +1913,7 @@ pub(crate) fn render_video_controls(
         0.0
     };
     let path_owned = media_path.map(std::path::Path::to_path_buf);
-    let rect_opt = video_host::screen_rect(bounds, window);
+    let rect_opt = video_host::clipped_screen_rects(bounds, window);
 
     let bar_bounds = std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::default()));
     let bar_bounds_paint = bar_bounds.clone();
@@ -1958,10 +1978,11 @@ pub(crate) fn render_video_controls(
                     cx.listener(move |this, _, _, cx| {
                         if active_matches {
                             video_host::toggle();
-                        } else if let (Some(path), Some(rect)) = (path_owned.as_ref(), rect_opt)
+                        } else if let (Some(path), Some((rect, clip))) =
+                            (path_owned.as_ref(), rect_opt)
                             && owner != 0
                         {
-                            video_host::play_or_attach(owner, path, rect);
+                            video_host::play_or_attach(owner, path, rect, clip);
                         }
                         this.ensure_video_poll(cx);
                         cx.notify();

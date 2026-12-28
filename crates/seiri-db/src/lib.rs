@@ -11,7 +11,8 @@ mod similarity;
 mod smart_albums;
 
 pub use crud::{
-    CaptionKind, FolderRecord, LibraryCounts, MediaCaptionRecord, MediaStamp, ScoredTag, TagLink,
+    CaptionKind, FolderRecord, FolderStats, LibraryCounts, MediaCaptionRecord, MediaStamp,
+    ScoredTag, TagLink,
 };
 pub use dashboard::{
     FolderCoverage, OlderModelItem, TagFailureRecord, TaggingDashboardItem, TaggingItemStatus,

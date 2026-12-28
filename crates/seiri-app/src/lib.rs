@@ -338,6 +338,60 @@ fn panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 #[must_use]
+pub fn format_utc_as_local(utc_iso: &str) -> String {
+    let trimmed = utc_iso.trim();
+    if trimmed.is_empty() {
+        return "—".to_string();
+    }
+    let Some((y, m, d, hh, mm, ss)) = parse_utc_iso_parts(trimmed) else {
+        return trimmed.to_string();
+    };
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::SYSTEMTIME;
+        use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+        let utc_st = SYSTEMTIME {
+            wYear: y,
+            wMonth: m,
+            wDayOfWeek: 0,
+            wDay: d,
+            wHour: hh,
+            wMinute: mm,
+            wSecond: ss,
+            wMilliseconds: 0,
+        };
+        let mut local_st = SYSTEMTIME::default();
+        #[expect(
+            unsafe_code,
+            reason = "Convert UTC SYSTEMTIME to current Windows local time"
+        )]
+        // SAFETY: Valid SYSTEMTIME pointers on stack; null timezone uses current system local timezone.
+        let ok = unsafe { SystemTimeToTzSpecificLocalTime(None, &utc_st, &mut local_st).is_ok() };
+        if ok {
+            return format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                local_st.wYear, local_st.wMonth, local_st.wDay, local_st.wHour, local_st.wMinute
+            );
+        }
+    }
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02} UTC")
+}
+
+fn parse_utc_iso_parts(raw: &str) -> Option<(u16, u16, u16, u16, u16, u16)> {
+    let core = raw.split(['Z', '+']).next()?.split('.').next()?;
+    let (date, time) = core.split_once('T').or_else(|| core.split_once(' '))?;
+    let mut dp = date.split('-');
+    let y: u16 = dp.next()?.parse().ok()?;
+    let m: u16 = dp.next()?.parse().ok()?;
+    let d: u16 = dp.next()?.parse().ok()?;
+    let mut tp = time.split(':');
+    let hh: u16 = tp.next()?.parse().ok()?;
+    let mm: u16 = tp.next()?.parse().ok()?;
+    let ss: u16 = tp.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    Some((y, m, d, hh, mm, ss))
+}
+
+#[must_use]
 pub fn utc_now() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -469,6 +523,9 @@ mod tests {
         assert_eq!(text.len(), 20);
         assert!(text.ends_with('Z'));
         assert_eq!(&text[10..11], "T");
+        let local = format_utc_as_local(&text);
+        assert!(local.len() >= 16, "unexpected local timestamp: {local}");
+        assert_eq!(format_utc_as_local("   "), "—");
     }
 
     #[test]

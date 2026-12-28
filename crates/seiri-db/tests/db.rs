@@ -1247,3 +1247,53 @@ fn media_captions_crud_and_tag_only_search_isolation() {
     );
     assert_eq!(db.list_media_captions(media_id).unwrap().len(), 1);
 }
+
+#[test]
+fn folder_stats_all_aggregates_kinds_tags_bytes_and_rescan_timestamp() {
+    let db = LibraryDb::open_in_memory().unwrap();
+    let f1 = db.upsert_folder("D:/Photos", Some("Photos")).unwrap();
+    let f2 = db.upsert_folder("D:/Empty", Some("Empty")).unwrap();
+
+    let mut img1 = sample("photos/a.png", MediaKind::Image);
+    img1.folder_id = Some(f1);
+    img1.byte_size = 1500;
+    let mut vid1 = sample("photos/b.mp4", MediaKind::Video);
+    vid1.folder_id = Some(f1);
+    vid1.byte_size = 4500;
+    let mut missing = sample("photos/c.png", MediaKind::Image);
+    missing.folder_id = Some(f1);
+    missing.byte_size = 9999;
+
+    let id_img1 = db.upsert_media(&img1).unwrap();
+    let _id_vid1 = db.upsert_media(&vid1).unwrap();
+    let id_missing = db.upsert_media(&missing).unwrap();
+    db.set_missing(id_missing, true).unwrap();
+
+    db.replace_tags(
+        id_img1,
+        TagSource::Manual,
+        None,
+        &[tag("1girl", TagCategory::General, None)],
+    )
+    .unwrap();
+    db.set_folder_rescanned_at(f1, "2026-12-28T10:00:00Z")
+        .unwrap();
+
+    let stats = db.folder_stats_all().unwrap();
+    let s1 = stats.iter().find(|s| s.folder_id == f1).unwrap();
+    assert_eq!(s1.image_count, 1);
+    assert_eq!(s1.video_count, 1);
+    assert_eq!(s1.tagged_count, 1);
+    assert_eq!(s1.total_bytes, 6000);
+    assert_eq!(
+        s1.last_rescanned_at.as_deref(),
+        Some("2026-12-28T10:00:00Z")
+    );
+
+    let s2 = stats.iter().find(|s| s.folder_id == f2).unwrap();
+    assert_eq!(s2.image_count, 0);
+    assert_eq!(s2.video_count, 0);
+    assert_eq!(s2.tagged_count, 0);
+    assert_eq!(s2.total_bytes, 0);
+    assert_eq!(s2.last_rescanned_at, None);
+}

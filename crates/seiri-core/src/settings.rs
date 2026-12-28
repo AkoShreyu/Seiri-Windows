@@ -328,6 +328,7 @@ impl TileCornerRadius {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SelectionIndicatorStyle {
+    Off,
     Tick,
     Outline,
     #[default]
@@ -336,6 +337,11 @@ pub enum SelectionIndicatorStyle {
 
 impl SelectionIndicatorStyle {
     pub const ALL: &[Self] = &[Self::Tick, Self::Outline, Self::Both];
+
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
 
     #[must_use]
     pub const fn shows_tick(self) -> bool {
@@ -350,6 +356,7 @@ impl SelectionIndicatorStyle {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Off => "Off",
             Self::Tick => "Tick",
             Self::Outline => "Outline",
             Self::Both => "Both",
@@ -388,6 +395,28 @@ impl BadgeCorner {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InspectorActionBarMode {
+    #[default]
+    Both,
+    HideFloatingBar,
+    HideInspectorBar,
+}
+
+impl InspectorActionBarMode {
+    pub const ALL: &[Self] = &[Self::Both, Self::HideFloatingBar, Self::HideInspectorBar];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Both => "Show both bars",
+            Self::HideFloatingBar => "Hide floating bar",
+            Self::HideInspectorBar => "Hide inspector bar",
+        }
+    }
+}
+
 const fn default_favorite_corner() -> BadgeCorner {
     BadgeCorner::TopRight
 }
@@ -407,6 +436,8 @@ pub struct GallerySettings {
     pub group_by: GroupMode,
     pub inspector_actions: Vec<QuickAction>,
     pub selection_bar_actions: Vec<QuickAction>,
+    #[serde(default)]
+    pub when_inspector_open: InspectorActionBarMode,
     #[serde(default)]
     pub tile_corner_radius: TileCornerRadius,
     #[serde(default)]
@@ -436,6 +467,7 @@ impl Default for GallerySettings {
             group_by: GroupMode::None,
             inspector_actions: QuickAction::default_inspector(),
             selection_bar_actions: QuickAction::default_selection_bar(),
+            when_inspector_open: InspectorActionBarMode::Both,
             tile_corner_radius: TileCornerRadius::Medium,
             selection_style: SelectionIndicatorStyle::Both,
             selection_corner: BadgeCorner::TopLeft,
@@ -546,6 +578,7 @@ pub struct TaggerSettings {
     pub meta_threshold: f32,
     pub max_tags: u32,
     pub overwrite_existing: bool,
+    #[serde(default = "default_true")]
     pub write_sidecar: bool,
     pub video_keyframes: u32,
     pub use_danbooru_aliases: bool,
@@ -567,7 +600,7 @@ impl Default for TaggerSettings {
             meta_threshold: 0.35,
             max_tags: 128,
             overwrite_existing: false,
-            write_sidecar: false,
+            write_sidecar: true,
             video_keyframes: 8,
             use_danbooru_aliases: true,
         }
@@ -771,9 +804,11 @@ mod tests {
         custom.gallery.show_tag_count = true;
         custom.gallery.tag_count_corner = BadgeCorner::BottomRight;
         custom.gallery.gallery_topbar_accent = true;
+        custom.gallery.when_inspector_open = InspectorActionBarMode::HideFloatingBar;
 
         let serialized = custom.to_toml().expect("serialize");
         let parsed = Settings::from_toml(&serialized).expect("reparse");
         assert_eq!(parsed.gallery, custom.gallery);
+        assert!(parsed.tagger.write_sidecar);
     }
 }

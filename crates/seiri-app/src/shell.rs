@@ -14,8 +14,8 @@ use gpui::{
     Window, canvas, div, hsla, img, px, rgb, uniform_list,
 };
 use seiri_core::{
-    BadgeCorner, GalleryLayoutMode, MediaItem, MediaKind, QuickAction, Settings, TagCategory,
-    TagSource,
+    BadgeCorner, GalleryLayoutMode, InspectorActionBarMode, MediaItem, MediaKind, QuickAction,
+    Settings, TagCategory, TagSource,
 };
 use seiri_db::{
     CaptionKind, FolderDirectoryTree, FolderRecord, LibraryCounts, MediaCaptionRecord,
@@ -53,7 +53,7 @@ use seiri_app::library::{
     load_item_inspector, normalize_root_key, open_media_file, query_snapshot, read_media_sidecar,
     reconcile_roots_with_folders, remove_folder_from_db, remove_item_tag,
     rescan_roots_with_progress, reveal_media_file, save_item_caption_or_transcript,
-    set_items_rating, set_media_favorite, suggest_query_tags,
+    set_items_rating, set_media_favorite, suggest_query_tags, sync_sidecars_for_media_ids,
 };
 use seiri_app::query_ux::{
     QueryValidation, SearchChipPolarity, SearchTagChip, extract_tag_draft, remove_search_chip,
@@ -232,6 +232,11 @@ pub struct SeiriShell {
     pub(crate) settings_section: crate::settings_view::SettingsSection,
     pub(crate) settings_cache_advanced_open: bool,
     pub(crate) settings_tagger_advanced_open: bool,
+    pub(crate) settings_folder_info_root: Option<String>,
+    pub(crate) settings_tagger_collapsed: HashSet<&'static str>,
+    pub(crate) settings_runtime_notice_sections: HashSet<&'static str>,
+    pub(crate) settings_bridge_jobs_open: bool,
+    pub(crate) settings_pending_theme: Option<String>,
     pub(crate) tags_scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 
@@ -260,7 +265,7 @@ pub struct SeiriShell {
     pub(crate) preview_exif_open: bool,
     pub(crate) preview_add_tag_open: bool,
     pub(crate) preview_resizing: bool,
-    pub(crate) preview_video_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    pub(crate) preview_video_bounds: std::rc::Rc<std::cell::Cell<video_host::VideoSlotBounds>>,
     pub(crate) preview_tag_input: Entity<InputState>,
     pub(crate) preview_tag_category: TagCategory,
     pub(crate) preview_tag_suggestions: Vec<TagSuggestion>,
@@ -488,6 +493,7 @@ impl SeiriShell {
                 groups: Vec::new(),
                 total_matching: 0,
                 folders: Vec::new(),
+                folder_stats: HashMap::new(),
                 counts: LibraryCounts::default(),
                 folder_roots: std::collections::HashMap::new(),
                 smart_albums: Vec::new(),
@@ -517,6 +523,11 @@ impl SeiriShell {
             settings_section: crate::settings_view::SettingsSection::Appearance,
             settings_cache_advanced_open: false,
             settings_tagger_advanced_open: false,
+            settings_folder_info_root: None,
+            settings_tagger_collapsed: HashSet::new(),
+            settings_runtime_notice_sections: HashSet::new(),
+            settings_bridge_jobs_open: false,
+            settings_pending_theme: None,
             tags_scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
             sidebar_scroll: ScrollHandle::new(),
@@ -543,7 +554,9 @@ impl SeiriShell {
             preview_exif_open: false,
             preview_add_tag_open: false,
             preview_resizing: false,
-            preview_video_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            preview_video_bounds: std::rc::Rc::new(std::cell::Cell::new(
+                video_host::VideoSlotBounds::default(),
+            )),
             preview_tag_input,
             preview_tag_category: TagCategory::General,
             preview_tag_suggestions: Vec::new(),
@@ -1910,19 +1923,48 @@ impl SeiriShell {
         .detach();
     }
 
+    pub(crate) fn is_ui_occluded(&self) -> bool {
+        self.open_menu.is_some()
+            || self.open_popover.is_some()
+            || self.confirm_delete.is_some()
+            || self.shortcuts_open
+    }
+
     pub(crate) fn ensure_video_poll(&mut self, cx: &mut Context<Self>) {
         if self.video_poll_active {
             return;
         }
         self.video_poll_active = true;
         cx.spawn(async move |this, cx| {
+            #[derive(PartialEq, Eq)]
+            struct VideoPollKey {
+                playing: bool,
+                pos_tenth: i64,
+                dur_tenth: i64,
+                error: Option<String>,
+                active_path: Option<PathBuf>,
+            }
+            let mut last_state: Option<VideoPollKey> = None;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(60))
                     .await;
                 let snap = video_host::snapshot();
+                let cur_state = VideoPollKey {
+                    playing: snap.playing,
+                    pos_tenth: (snap.position * 10.0).round() as i64,
+                    dur_tenth: (snap.duration * 10.0).round() as i64,
+                    error: snap.error.clone(),
+                    active_path: snap.active_path.clone(),
+                };
+                let changed = last_state.as_ref() != Some(&cur_state);
+                if changed {
+                    last_state = Some(cur_state);
+                }
                 let Ok(keep_going) = this.update(cx, |shell, cx| {
-                    cx.notify();
+                    if changed {
+                        cx.notify();
+                    }
                     if !snap.playing {
                         shell.video_poll_active = false;
                         false
@@ -1941,10 +1983,7 @@ impl SeiriShell {
     }
 
     fn sync_video_overlay(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let occluded = self.open_menu.is_some()
-            || self.open_popover.is_some()
-            || self.confirm_delete.is_some()
-            || self.shortcuts_open;
+        let occluded = self.is_ui_occluded();
         let owner = video_host::owner_hwnd(window).unwrap_or(0);
         if occluded || owner == 0 {
             video_host::hide_immediate();
@@ -1956,14 +1995,17 @@ impl SeiriShell {
                 && item.kind == MediaKind::Video
                 && let Some(ref path) = lb.path
             {
-                if let Some(rect) = video_host::screen_rect(lb.video_bounds.get(), window) {
+                let geom = lb.video_bounds.get();
+                if let Some((rect, clip)) = video_host::clipped_screen_rects(geom, window) {
                     let snap = video_host::snapshot();
                     if snap.active_path.as_ref() != Some(path) {
-                        video_host::play_or_attach(owner, path, rect);
+                        video_host::play_or_attach(owner, path, rect, clip);
                         self.ensure_video_poll(cx);
                     } else {
-                        video_host::reposition(owner, rect);
+                        video_host::reposition(owner, rect, clip);
                     }
+                } else if f32::from(geom.slot.size.width) >= 8.0 {
+                    video_host::hide_immediate();
                 }
                 return;
             }
@@ -1978,13 +2020,16 @@ impl SeiriShell {
             && item.kind == MediaKind::Video
             && let Some(path) = abs_path_for(item, &self.snapshot.folder_roots)
         {
-            if let Some(rect) = video_host::screen_rect(self.preview_video_bounds.get(), window) {
+            let geom = self.preview_video_bounds.get();
+            if let Some((rect, clip)) = video_host::clipped_screen_rects(geom, window) {
                 let snap = video_host::snapshot();
                 if snap.active_path.as_ref() == Some(&path) {
-                    video_host::reposition(owner, rect);
+                    video_host::reposition(owner, rect, clip);
                 } else {
                     video_host::hide_immediate();
                 }
+            } else if f32::from(geom.slot.size.width) >= 8.0 {
+                video_host::hide_immediate();
             }
             return;
         }
@@ -2067,10 +2112,15 @@ impl SeiriShell {
         self.preview_tag_input
             .update(cx, |state, cx| state.set_value("", window, cx));
 
+        let write_sidecar = self.settings.tagger.write_sidecar;
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_spawn(async move {
-                    add_manual_tags(&db_path, &media_ids, &tag_name, category)
+                    add_manual_tags(&db_path, &media_ids, &tag_name, category)?;
+                    if write_sidecar {
+                        let _ = sync_sidecars_for_media_ids(&db_path, &media_ids);
+                    }
+                    Ok::<(), String>(())
                 })
                 .await;
             let _ = this.update(cx, |shell, cx| match res {
@@ -2102,10 +2152,15 @@ impl SeiriShell {
         self.preview_tag_input
             .update(cx, |state, cx| state.set_value("", window, cx));
         let db_path = self.db_path.clone();
+        let write_sidecar = self.settings.tagger.write_sidecar;
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_spawn(async move {
-                    batch_remove_manual_tags(&db_path, &media_ids, &trimmed)
+                    let removed = batch_remove_manual_tags(&db_path, &media_ids, &trimmed)?;
+                    if write_sidecar && removed > 0 {
+                        let _ = sync_sidecars_for_media_ids(&db_path, &media_ids);
+                    }
+                    Ok::<usize, String>(removed)
                 })
                 .await;
             let _ = this.update(cx, |shell, cx| match res {
@@ -2129,9 +2184,16 @@ impl SeiriShell {
         cx: &mut Context<Self>,
     ) {
         let db_path = self.db_path.clone();
+        let write_sidecar = self.settings.tagger.write_sidecar;
         cx.spawn(async move |this, cx| {
             let res = cx
-                .background_spawn(async move { batch_remove_all_tags(&db_path, &media_ids, &name) })
+                .background_spawn(async move {
+                    let removed = batch_remove_all_tags(&db_path, &media_ids, &name)?;
+                    if write_sidecar && removed > 0 {
+                        let _ = sync_sidecars_for_media_ids(&db_path, &media_ids);
+                    }
+                    Ok::<usize, String>(removed)
+                })
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 if let Err(err) = res {
@@ -2153,9 +2215,16 @@ impl SeiriShell {
         cx: &mut Context<Self>,
     ) {
         let db_path = self.db_path.clone();
+        let write_sidecar = self.settings.tagger.write_sidecar;
         cx.spawn(async move |this, cx| {
             let res = cx
-                .background_spawn(async move { remove_item_tag(&db_path, media_id, &name, source) })
+                .background_spawn(async move {
+                    let removed = remove_item_tag(&db_path, media_id, &name, source)?;
+                    if write_sidecar && removed {
+                        let _ = sync_sidecars_for_media_ids(&db_path, &[media_id]);
+                    }
+                    Ok::<bool, String>(removed)
+                })
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 if let Err(err) = res {
@@ -2176,10 +2245,15 @@ impl SeiriShell {
         cx: &mut Context<Self>,
     ) {
         let db_path = self.db_path.clone();
+        let write_sidecar = self.settings.tagger.write_sidecar;
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_spawn(async move {
-                    set_items_rating(&db_path, &media_ids, rating.as_deref())
+                    set_items_rating(&db_path, &media_ids, rating.as_deref())?;
+                    if write_sidecar {
+                        let _ = sync_sidecars_for_media_ids(&db_path, &media_ids);
+                    }
+                    Ok::<(), String>(())
                 })
                 .await;
             let _ = this.update(cx, |shell, cx| {
@@ -4699,6 +4773,10 @@ impl SeiriShell {
             let gallery_bounds_cell = self.gallery_bounds.clone();
             let weak_self = cx.entity().downgrade();
             let has_selection = !self.current_tab().selected_ids.is_empty();
+            let show_floating_bar = has_selection
+                && !(self.preview_open
+                    && self.settings.gallery.when_inspector_open
+                        == InspectorActionBarMode::HideFloatingBar);
             let marquee_rect = self.marquee.as_ref().and_then(|m| {
                 let dx = (f32::from(m.current_local.x) - f32::from(m.origin_local.x)).abs();
                 let dy = (f32::from(m.current_local.y) - f32::from(m.origin_local.y)).abs();
@@ -4847,7 +4925,7 @@ impl SeiriShell {
                             .border_color(p.accent),
                     )
                 })
-                .when(has_selection, |d| d.child(self.render_batch_bar(p, cx)))
+                .when(show_floating_bar, |d| d.child(self.render_batch_bar(p, cx)))
                 .child(
                     canvas(
                         move |bounds, window, _cx| {

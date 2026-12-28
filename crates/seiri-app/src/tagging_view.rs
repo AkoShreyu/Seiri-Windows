@@ -867,6 +867,11 @@ impl SeiriShell {
         if self.tagger_ui.downloads.contains_key(&entry.id) {
             return;
         }
+        if entry.is_captioner() && !self.tagger_ui.llama_status.installed {
+            self.settings_runtime_notice_sections.insert("caption");
+        } else if entry.is_transcriber() && !self.tagger_ui.whisper_status.installed {
+            self.settings_runtime_notice_sections.insert("transcribe");
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         let model_id = entry.id.clone();
         let model_name = entry.display_name.clone();

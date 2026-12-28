@@ -12,7 +12,7 @@ use seiri_core::{
 };
 use seiri_db::{
     CaptionKind, DuplicateItem, ExactDuplicateGroup, FolderCoverage, FolderDirectoryTree,
-    FolderRecord, LibraryCounts, LibraryDb, MediaCaptionRecord, NearDuplicateGroup,
+    FolderRecord, FolderStats, LibraryCounts, LibraryDb, MediaCaptionRecord, NearDuplicateGroup,
     SimilarImageGroup, SmartAlbumQuery, SmartAlbumSummary, TagExplorerRow, TagFailureRecord,
     TagHit, TagLink, TagSuggestion, TaggingDashboardItem, TaggingListFilter,
 };
@@ -43,6 +43,7 @@ pub struct LibrarySnapshot {
     pub groups: Vec<Group<MediaItem>>,
     pub total_matching: usize,
     pub folders: Vec<FolderRecord>,
+    pub folder_stats: HashMap<i64, FolderStats>,
     pub counts: LibraryCounts,
     pub folder_roots: HashMap<i64, PathBuf>,
     pub smart_albums: Vec<SmartAlbumSummary>,
@@ -317,11 +318,18 @@ pub fn query_snapshot(
     let smart_albums = db
         .list_smart_album_summaries()
         .map_err(|err| err.to_string())?;
+    let folder_stats = db
+        .folder_stats_all()
+        .map_err(|err| err.to_string())?
+        .into_iter()
+        .map(|s| (s.folder_id, s))
+        .collect();
 
     Ok(LibrarySnapshot {
         groups,
         total_matching,
         folders,
+        folder_stats,
         counts,
         folder_roots,
         smart_albums,
@@ -626,6 +634,14 @@ pub fn export_media_sidecar(
     media_path: &Path,
 ) -> Result<PathBuf, String> {
     let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    export_media_sidecar_with_db(&db, media_id, media_path)
+}
+
+fn export_media_sidecar_with_db(
+    db: &LibraryDb,
+    media_id: i64,
+    media_path: &Path,
+) -> Result<PathBuf, String> {
     let links = db.tags_for(media_id).map_err(|err| err.to_string())?;
     let media_rating = db
         .media_by_id(media_id)
@@ -649,6 +665,28 @@ pub fn export_media_sidecar(
     }
     write_sidecar(&sidecar, &tags).map_err(|err| err.to_string())?;
     Ok(sidecar)
+}
+
+/// Rewrite `<stem>.txt` sidecars for the given `media_ids` after manual tag or rating edits.
+pub fn sync_sidecars_for_media_ids(db_path: &Path, media_ids: &[i64]) -> Result<(), String> {
+    if media_ids.is_empty() {
+        return Ok(());
+    }
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    let roots = folder_root_map(&db)?;
+    for &media_id in media_ids {
+        let Some(item) = db.media_by_id(media_id).map_err(|err| err.to_string())? else {
+            continue;
+        };
+        let Some(root) = item.folder_id.and_then(|fid| roots.get(&fid)) else {
+            continue;
+        };
+        let abs = resolve_media_path(root, &item.rel_path);
+        if abs.exists() {
+            let _ = export_media_sidecar_with_db(&db, media_id, &abs);
+        }
+    }
+    Ok(())
 }
 
 /// Toggle favorite flag in SQLite.
@@ -2127,6 +2165,42 @@ mod tests {
         drop(db2);
         let insp = load_item_inspector(&db2_path, row2.id, Some(&img)).unwrap();
         assert_eq!(insp.captions.len(), 2);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn manual_tag_edit_syncs_txt_sidecar_when_requested() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("seiri-manual-sidecar-sync-{nanos}"));
+        let root = dir.join("photos");
+        std::fs::create_dir_all(&root).unwrap();
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let img = root.join("sample.png");
+        std::fs::write(&img, PNG_1X1).unwrap();
+        let db_path = dir.join("lib.db");
+        let root_str = root.to_string_lossy().into_owned();
+        rescan_roots(&db_path, std::slice::from_ref(&root_str)).unwrap();
+
+        let db = LibraryDb::open(&db_path).unwrap();
+        let row = db.media_by_path("sample.png").unwrap().unwrap();
+        drop(db);
+
+        add_manual_tags(&db_path, &[row.id], "1girl", TagCategory::General).unwrap();
+        sync_sidecars_for_media_ids(&db_path, &[row.id]).unwrap();
+        let txt = sidecar_path_for(&img);
+        assert!(txt.is_file());
+        let body = std::fs::read_to_string(&txt).unwrap();
+        assert!(body.contains("1girl"), "expected 1girl in sidecar: {body}");
 
         let _ = std::fs::remove_dir_all(dir);
     }

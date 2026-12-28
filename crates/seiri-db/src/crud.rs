@@ -27,6 +27,17 @@ pub struct FolderRecord {
     pub item_count: usize,
 }
 
+/// Aggregated statistics for a single library root folder.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FolderStats {
+    pub folder_id: i64,
+    pub image_count: usize,
+    pub video_count: usize,
+    pub tagged_count: usize,
+    pub total_bytes: u64,
+    pub last_rescanned_at: Option<String>,
+}
+
 /// Summary counts for the sidebar and status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LibraryCounts {
@@ -999,6 +1010,46 @@ impl LibraryDb {
             )
             .optional()?;
         Ok(row.map(|bytes| bytes_to_f32s(&bytes)))
+    }
+
+    /// Aggregated image/video/tagged/size counts + last scan time per root folder.
+    pub fn folder_stats_all(&self) -> Result<Vec<FolderStats>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.id,
+                    COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND m.kind != 'video' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND m.kind = 'video' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND m.tag_count > 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN m.id IS NOT NULL THEN MAX(m.byte_size, 0) ELSE 0 END), 0),
+                    f.last_rescanned_at
+             FROM folders f
+             LEFT JOIN media m ON m.folder_id = f.id AND m.is_missing = 0
+             GROUP BY f.id
+             ORDER BY f.root_path",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(FolderStats {
+                folder_id: row.get(0)?,
+                image_count: usize::try_from(row.get::<_, i64>(1)?.max(0)).unwrap_or(0),
+                video_count: usize::try_from(row.get::<_, i64>(2)?.max(0)).unwrap_or(0),
+                tagged_count: usize::try_from(row.get::<_, i64>(3)?.max(0)).unwrap_or(0),
+                total_bytes: u64::try_from(row.get::<_, i64>(4)?.max(0)).unwrap_or(0),
+                last_rescanned_at: row.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    /// Record the UTC completion timestamp for a root folder rescan.
+    pub fn set_folder_rescanned_at(
+        &self,
+        folder_id: i64,
+        timestamp_utc: &str,
+    ) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE folders SET last_rescanned_at = ?1 WHERE id = ?2",
+            params![timestamp_utc, folder_id],
+        )?;
+        Ok(())
     }
 
     /// All configured library roots ordered by path, with non-missing item counts.

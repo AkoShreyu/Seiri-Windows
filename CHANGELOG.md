@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Animated GIF / WebP Playback (`seiri-app`):** Added item-keyed GPUI element IDs (`("preview-anim", item_id)` in [preview_pane.rs](crates/seiri-app/src/preview_pane.rs) and `("lb-anim", item_id)` in [lightbox.rs](crates/seiri-app/src/lightbox.rs)) so GPUI persists multi-frame `RenderImage` animation state smoothly across frames and restarts cleanly when switching items.
+- **Glitch-Free Video Overlay Clipping & Ownership (`seiri-app`):**
+  - Intersected Inspector/Lightbox video slot bounds with `window.content_mask().bounds` during paint (`video_host::clipped_screen_rects`), applying Win32 `SetWindowRgn` clip rects on partial scroll without squashing aspect ratios and calling `video_host::hide_immediate()` whenever scrolled out of view or minimized.
+  - Suppressed the underlying Inspector video canvas whenever Lightbox or an overlay modal/menu is active, cached applied HWND bounds/regions on `seiri-video-sta` to skip redundant `SetWindowPos`/`InvalidateRect`/`UpdateVideo` calls, and filtered `ensure_video_poll` UI notifications to actual playback state/time changes.
+
+### Changed
+- **Cohesive Redesign of All 6 Settings Sections (`seiri-core`, `seiri-db`, `seiri-media`, `seiri-app`):**
+  - **Library & Cache:** Added `LibraryDb::folder_stats_all` and `folders.last_rescanned_at` tracking (`rescan_roots` / `scan_one`). Rendered watched folders as compact cards with icon-only **Info** (expanding image/video/tagged/disk size/local last-rescan stats), **Rescan**, and **Remove** buttons beside a dashed-outline **Add Folder** card, plus 4 selectable thumbnail cache tier cards (`256 MB`–`2048 MB`) and an icon button opening `thumbs/`.
+  - **Quick Actions:** Added `GallerySettings::when_inspector_open` (`InspectorActionBarMode`: Show both / Hide floating bar / Hide inspector bar), wired into `shell.rs` and `preview_pane.rs`, alongside faithful interactive Inspector & Floating bar live previews showing the `⋯` overflow menu visibly open, reorderable/unpinnable pinned chips, and clickable `+` cards for remaining actions.
+  - **Tagging & Models:** Flipped `write_sidecar` default to `true`, synced `<stem>.txt` sidecars after manual Inspector tag/rating edits when enabled, made every category collapsible with counts, removed all license text, converted model & runtime cards to uniform specs cards (`Size`, `VRAM`, `Recommended: GPU / CPU`) with icon-only Download/Cancel/Delete/Source-link buttons, and added missing-runtime chip notices when downloading Captioners or Whisper before installing `llama.cpp` / `whisper.cpp`.
+  - **Companion Bridge:** Rendered paired devices as compact status cards beside a dashed-outline **Pair New Device** card and a collapsible **Bridge Jobs** history list with local date/time (`format_utc_as_local`) and status badges.
+  - **Updates & About:** Refined Updates card controls and redesigned About with a hero header, version pill, build/architecture, GPU/tagger backend, library summary, quick-open data folder button, and GitHub link (no license text).
+  - **Appearance:** Replaced the separate Theme/Material grids with a unified **Theme Workspace** featuring a large faithful live UI preview, compact Dark/Light theme swatches with non-destructive preview + **Apply Theme**, inline **Window Backdrop** & **Accent Color**, and **Gallery Appearance** conditional row expansion with visual corner-dot cards (`SelectionIndicatorStyle::Off` added).
+
 ## [0.3.0-beta.2] - 2026-12-28
 
 ### Added
