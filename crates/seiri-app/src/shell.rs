@@ -77,6 +77,30 @@ pub(crate) fn category_color(category: TagCategory, p: &Palette) -> gpui::Hsla {
     }
 }
 
+pub(crate) fn configured_category_color(
+    category: TagCategory,
+    gallery: &seiri_core::GallerySettings,
+    p: &Palette,
+) -> gpui::Hsla {
+    if let Some(hex) = gallery.tag_category_colors.get(&category)
+        && let Some(c) = themes::parse_hex(hex)
+    {
+        return c;
+    }
+    category_color(category, p)
+}
+
+pub(crate) fn floating_bar_bg_color(bg: &seiri_core::FloatingBarBg, p: &Palette) -> gpui::Hsla {
+    match bg {
+        seiri_core::FloatingBarBg::DefaultSurface => p.card_bg,
+        seiri_core::FloatingBarBg::AccentTint => {
+            seiri_ui::palette::wash(p.card_bg, p.accent, if p.dark { 0.22 } else { 0.14 })
+        }
+        seiri_core::FloatingBarBg::TranslucentDark => hsla(0.58, 0.25, 0.07, 0.88),
+        seiri_core::FloatingBarBg::Custom(hex) => themes::parse_hex(hex).unwrap_or(p.card_bg),
+    }
+}
+
 gpui::actions!(
     seiri_shell,
     [
@@ -251,6 +275,15 @@ pub struct SeiriShell {
     pub(crate) settings_runtime_notice_sections: HashSet<&'static str>,
     pub(crate) settings_bridge_jobs_open: bool,
     pub(crate) settings_pending_theme: Option<String>,
+    pub(crate) settings_dark_themes_expanded: bool,
+    pub(crate) settings_light_themes_expanded: bool,
+    pub(crate) settings_corner_slider_dragging: bool,
+    pub(crate) settings_corner_slider_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    pub(crate) settings_height_slider_dragging: bool,
+    pub(crate) settings_height_slider_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    pub(crate) settings_tag_color_cat: Option<TagCategory>,
+    pub(crate) settings_tag_color_input: Entity<InputState>,
+    pub(crate) settings_floating_bg_input: Entity<InputState>,
     pub(crate) tags_scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 
@@ -338,6 +371,17 @@ impl SeiriShell {
             InputState::new(window, cx)
                 .placeholder("#60CDFF (leave blank for Windows accent)")
                 .default_value(accent_initial)
+        });
+        let settings_tag_color_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("#RRGGBB (e.g. #4ADE80)"));
+        let floating_bg_initial = match &settings.gallery.floating_bar_bg {
+            seiri_core::FloatingBarBg::Custom(hex) => hex.clone(),
+            _ => String::new(),
+        };
+        let settings_floating_bg_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("#RRGGBB or #RRGGBBAA")
+                .default_value(floating_bg_initial)
         });
         let tag_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tags…"));
         let preview_tag_input =
@@ -553,6 +597,19 @@ impl SeiriShell {
             settings_runtime_notice_sections: HashSet::new(),
             settings_bridge_jobs_open: false,
             settings_pending_theme: None,
+            settings_dark_themes_expanded: false,
+            settings_light_themes_expanded: false,
+            settings_corner_slider_dragging: false,
+            settings_corner_slider_bounds: std::rc::Rc::new(
+                std::cell::Cell::new(Bounds::default()),
+            ),
+            settings_height_slider_dragging: false,
+            settings_height_slider_bounds: std::rc::Rc::new(
+                std::cell::Cell::new(Bounds::default()),
+            ),
+            settings_tag_color_cat: None,
+            settings_tag_color_input,
+            settings_floating_bg_input,
             tags_scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
             sidebar_scroll: ScrollHandle::new(),
@@ -4378,7 +4435,7 @@ impl SeiriShell {
                 .search_highlighted
                 .min(self.search_suggestions.len().saturating_sub(1));
             for (ix, sug) in self.search_suggestions.iter().enumerate() {
-                let dot = category_color(sug.category, p);
+                let dot = configured_category_color(sug.category, &self.settings.gallery, p);
                 let is_hi = ix == hi;
                 panel = panel.child(
                     h_flex()
@@ -4548,9 +4605,11 @@ impl SeiriShell {
         };
 
         let gallery_cfg = &self.settings.gallery;
-        let corner_r = px(gallery_cfg.tile_corner_radius.px_value());
+        let corner_r = px(gallery_cfg.tile_corner_radius_px());
         let show_outline = selected && gallery_cfg.selection_style.shows_outline();
         let any_selected = !self.current_tab().selected_ids.is_empty();
+        let format_badge = item.ext.trim_start_matches('.').trim().to_ascii_uppercase();
+        let format_opt = (!format_badge.is_empty()).then_some(format_badge.as_str());
         let duration_badge = (item.kind == MediaKind::Video).then(|| {
             item.duration_ms
                 .map(format_duration)
@@ -4561,6 +4620,7 @@ impl SeiriShell {
             selected,
             item.is_favorite,
             i64::from(item.tag_count),
+            format_opt,
             duration_badge.as_deref(),
         );
 
@@ -4628,7 +4688,10 @@ impl SeiriShell {
             .primary_selected_item()
             .is_some_and(|i| i.kind == MediaKind::Image);
         let visible_actions = self.settings.gallery.selection_bar_actions.clone();
-        let overflow_visible = visible_actions.clone();
+        let overflow_actions = self.settings.gallery.selection_bar_overflow_actions.clone();
+        let show_more = !overflow_actions.is_empty();
+        let icon_bg = self.settings.gallery.floating_bar_icon_bg;
+        let bar_bg = floating_bar_bg_color(&self.settings.gallery.floating_bar_bg, p);
 
         let mut bar = h_flex()
             .id("batch-action-bar")
@@ -4637,7 +4700,7 @@ impl SeiriShell {
             .gap(px(4.))
             .items_center()
             .rounded(radius::MEDIUM)
-            .bg(p.card_bg)
+            .bg(bar_bg)
             .border(BORDER)
             .border_color(p.border)
             .shadow_md()
@@ -4680,6 +4743,19 @@ impl SeiriShell {
                     .justify_center()
                     .items_center()
                     .rounded(radius::SMALL)
+                    .when(icon_bg, |d| {
+                        d.border(BORDER)
+                            .border_color(if favorited_active && available {
+                                p.selection_border
+                            } else {
+                                p.border
+                            })
+                            .bg(if favorited_active && available {
+                                p.selection
+                            } else {
+                                p.tile_bg
+                            })
+                    })
                     .tooltip(move |_, cx| seiri_ui::tooltip::label(label, cx))
                     .when(!available, |d| d.opacity(0.4))
                     .when(available, |d| {
@@ -4696,45 +4772,50 @@ impl SeiriShell {
 
         let batch_more_cell = self.batch_more_bounds.clone();
         bar = bar
-            .child(
-                h_flex()
-                    .id("batch-more")
-                    .relative()
-                    .role(Role::Button)
-                    .aria_label("More actions")
-                    .size(px(30.))
-                    .justify_center()
-                    .items_center()
-                    .rounded(radius::SMALL)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(p.hover))
-                    .active(|s| s.bg(p.pressed))
-                    .tooltip(|_, cx| seiri_ui::tooltip::label("More actions", cx))
-                    .child(
-                        Icon::new(IconName::Ellipsis)
-                            .size(icon::SM)
-                            .text_color(p.text_secondary),
-                    )
-                    .child(
-                        canvas(
-                            move |bounds, _, _| batch_more_cell.set(bounds),
-                            |_, _, _, _| {},
+            .when(show_more, |d| {
+                d.child(
+                    h_flex()
+                        .id("batch-more")
+                        .relative()
+                        .role(Role::Button)
+                        .aria_label("More actions")
+                        .size(px(30.))
+                        .justify_center()
+                        .items_center()
+                        .rounded(radius::SMALL)
+                        .when(icon_bg, |b| {
+                            b.border(BORDER).border_color(p.border).bg(p.tile_bg)
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.hover))
+                        .active(|s| s.bg(p.pressed))
+                        .tooltip(|_, cx| seiri_ui::tooltip::label("More actions", cx))
+                        .child(
+                            Icon::new(IconName::Ellipsis)
+                                .size(icon::SM)
+                                .text_color(p.text_secondary),
                         )
-                        .absolute()
-                        .inset_0(),
-                    )
-                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
-                        quick_actions::open_overflow_menu(
-                            this,
-                            &overflow_visible,
-                            quick_actions::OverflowPlacement::AboveBar {
-                                bounds: this.batch_more_bounds.get(),
-                                fallback: ev.position(),
-                            },
-                            cx,
-                        );
-                    })),
-            )
+                        .child(
+                            canvas(
+                                move |bounds, _, _| batch_more_cell.set(bounds),
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                            quick_actions::open_overflow_menu(
+                                this,
+                                &overflow_actions,
+                                quick_actions::OverflowPlacement::AboveBar {
+                                    bounds: this.batch_more_bounds.get(),
+                                    fallback: ev.position(),
+                                },
+                                cx,
+                            );
+                        })),
+                )
+            })
             .child(div().w(px(1.)).h(px(18.)).mx(px(2.)).bg(p.divider))
             .child(
                 h_flex()
@@ -5878,6 +5959,28 @@ impl Render for SeiriShell {
                         let next = (100.0 + t * 260.0).round() as u32;
                         this.set_thumbnail_px(next, false, cx);
                     }
+                } else if this.settings_corner_slider_dragging {
+                    let b = this.settings_corner_slider_bounds.get();
+                    if f32::from(b.size.width) > 1.0 {
+                        let t = ((f32::from(ev.position.x - b.left())) / f32::from(b.size.width))
+                            .clamp(0.0, 1.0);
+                        let next = (t * 24.0).round() as u32;
+                        if this.settings.gallery.tile_corner_radius != next {
+                            this.settings.gallery.tile_corner_radius = next;
+                            cx.notify();
+                        }
+                    }
+                } else if this.settings_height_slider_dragging {
+                    let b = this.settings_height_slider_bounds.get();
+                    if f32::from(b.size.width) > 1.0 {
+                        let t = ((f32::from(ev.position.x - b.left())) / f32::from(b.size.width))
+                            .clamp(0.0, 1.0);
+                        let next = (160.0 + t * 360.0).round() as u32;
+                        if this.settings.gallery.inspector_preview_max_height != next {
+                            this.settings.gallery.inspector_preview_max_height = next;
+                            cx.notify();
+                        }
+                    }
                 } else if let Some(ref mut marquee) = this.marquee {
                     let bounds = this.gallery_bounds.get();
                     let cur = gpui::point(
@@ -5930,6 +6033,16 @@ impl Render for SeiriShell {
                     }
                     if this.slider_dragging {
                         this.slider_dragging = false;
+                        this.persist_settings();
+                        cx.notify();
+                    }
+                    if this.settings_corner_slider_dragging {
+                        this.settings_corner_slider_dragging = false;
+                        this.persist_settings();
+                        cx.notify();
+                    }
+                    if this.settings_height_slider_dragging {
+                        this.settings_height_slider_dragging = false;
                         this.persist_settings();
                         cx.notify();
                     }
@@ -6097,6 +6210,17 @@ pub(crate) fn append_tile_corner_overlays<E: Styled + ParentElement>(
                     )
                     .child(count.to_string())
                     .into_any_element(),
+                TileBadge::FormatBadge(fmt) => div()
+                    .px(px(if compact { 4. } else { 5. }))
+                    .py(px(if compact { 0.5 } else { 1. }))
+                    .rounded(px(4.))
+                    .bg(hsla(0., 0., 0., 0.72))
+                    .text_color(hsla(0., 0., 1., 0.95))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .when(compact, |d| d.text_size(px(9.5)))
+                    .when(!compact, |d| d.text_xs())
+                    .child(fmt.clone())
+                    .into_any_element(),
                 TileBadge::VideoDuration(dur) => div()
                     .px(px(if compact { 4. } else { 5. }))
                     .py(px(if compact { 0.5 } else { 1. }))
@@ -6107,6 +6231,40 @@ pub(crate) fn append_tile_corner_overlays<E: Styled + ParentElement>(
                     .when(!compact, |d| d.text_xs())
                     .child(dur.clone())
                     .into_any_element(),
+                TileBadge::OpenLightbox => {
+                    let icon_sz = if compact { px(9.5) } else { px(11.) };
+                    let btn_sz = px(if compact { 16. } else { 20. });
+                    let btn = div()
+                        .size(btn_sz)
+                        .rounded(px(4.))
+                        .bg(hsla(0., 0., 0., 0.72))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(IconName::SquareArrowOutUpRight)
+                                .size(icon_sz)
+                                .text_color(hsla(0., 0., 1., 0.95)),
+                        );
+                    if let Some(tid) = toggle_item_id {
+                        btn.id(("tile-lightbox", tid as u64))
+                            .role(Role::Button)
+                            .aria_label("Open in Lightbox")
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.accent))
+                            .tooltip(|_, cx| seiri_ui::tooltip::label("Open in Lightbox", cx))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_lightbox_for(tid, window, cx);
+                                }),
+                            )
+                            .into_any_element()
+                    } else {
+                        btn.into_any_element()
+                    }
+                }
             };
             group = group.child(el);
         }

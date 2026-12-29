@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Danbooru tag category stored on `tags.category`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TagCategory {
     General,
@@ -15,6 +15,32 @@ pub enum TagCategory {
 }
 
 impl TagCategory {
+    pub const ALL: &[Self] = &[
+        Self::Rating,
+        Self::Copyright,
+        Self::Character,
+        Self::Artist,
+        Self::General,
+        Self::Meta,
+    ];
+
+    #[must_use]
+    pub fn default_inspector_order() -> Vec<Self> {
+        Self::ALL.to_vec()
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Artist => "Artist",
+            Self::Copyright => "Copyright",
+            Self::Character => "Character",
+            Self::Meta => "Meta",
+            Self::Rating => "Rating",
+        }
+    }
+
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {

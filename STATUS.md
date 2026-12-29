@@ -1,7 +1,7 @@
 # STATUS.md — Live Multi-Agent Tracker
 
-> **Last Updated:** 2026-12-27 20:23 IST (2026-12-27 14:53 UTC)  
-> **Current Version:** `0.2.0-beta.5` (Windows pre-release tagged `v0.2.0-beta.5` with M8 core gallery audit, 100k perf fix, app icon & shortcuts; awaiting post-M8 QA/polish pass before `v1.0.0`)  
+> **Last Updated:** 2026-12-29 17:58 IST (2026-12-29 12:28 UTC)  
+> **Current Version:** `0.3.0-beta.4` (with post-beta.4 Settings Appearance redesign, dedicated Sidebar & Floating Bar customization pages, and 6-overlay gallery tile wiring under `[Unreleased]`)  
 > **Current Milestone:** `M8 Complete — Packaging, Core Audit, Polish & v1.0 Release` (`M0`–`M8` complete)
 
 ---
@@ -78,6 +78,7 @@
 | `M8-T02` | 100k Performance & Memory Audit (`crates/seiri-app/tests/perf_audit.rs`) + fixed measured `BoundedImageLru` `O(K log K)` eviction bottleneck with monotonic `BTreeMap` order (**74× speedup** in release) | Antigravity | `5eeae13` | 2026-12-27 | `cargo test --release -p seiri-app --test perf_audit -- --nocapture` (`100k` release + debug benchmarks passed; see table below) |
 | `M8-T03` | Windows Packaging Hardening: embedded `seiri.ico` & `VS_VERSION_INFO` (`build.rs` gated behind `cfg(windows)`), confirmed `PerMonitorV2` manifest via `gpui_platform_windows`, updated `THIRD-PARTY-NOTICES.md` (`rf-gpui`, `ort`, `DirectML`, `SQLite`, `Lucide`, `Inal Sans`), verified full-bundle swap + rollback (`release.yml` portable zip) | Antigravity | `396da25` | 2026-12-27 | `cargo build -p seiri-app` (`VersionInfo` + `IconSize={32,32}` + `PerMonitorV2=True`), `cargo test -p seiri-update-helper` (5 passed incl. `full_bundle_swap_replaces_all_release_files_and_rolls_back_on_error`) |
 | `M8-T04` | Keyboard Shortcut Cheat Sheet modal (`F1`/`?`/`Ctrl+/` + command bar + Settings button), accessibility/tooltip/focus-ring/disabled-state pass, and `CHANGELOG.md` release notes prep | Antigravity | `96becf7` | 2026-12-27 | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (323 passed), live `seiri.exe` verified (`1girl` filter `14768→110`, `F1` modal screenshot, clean exit, no `crash.log`) |
+| `Settings-UI` | Redesign **Settings → Appearance** (`Themes` + `Gallery Card` 4-corner designer, numeric `0–24 px` corner roundness) and replace **Quick Actions** with dedicated **Sidebar** & **Floating Bar** pages wired end-to-end across `seiri-core`, `gallery_layout.rs`, `preview_pane.rs`, `quick_actions.rs`, `shell.rs`, and tag chip views | Antigravity | *(current)* | 2026-12-29 | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (385 passed across all crates), live `seiri.exe` launch verified (no `crash.log`) |
 
 ---
 

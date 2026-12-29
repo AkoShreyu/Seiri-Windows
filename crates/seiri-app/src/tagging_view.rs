@@ -2867,6 +2867,7 @@ pub(crate) fn render_tagging_view(
                 "Top Tags",
                 "tg-top-gen",
                 &dash.top_general_tags,
+                &shell.settings.gallery,
                 p,
                 cx,
             ));
@@ -2876,6 +2877,7 @@ pub(crate) fn render_tagging_view(
                 "Top Characters",
                 "tg-top-chr",
                 &dash.top_character_tags,
+                &shell.settings.gallery,
                 p,
                 cx,
             ));
@@ -3577,13 +3579,14 @@ fn render_top_tag_chart(
     heading: &'static str,
     id_prefix: &'static str,
     tags: &[seiri_db::TagHit],
+    gallery: &seiri_core::GallerySettings,
     p: &Palette,
     cx: &mut Context<SeiriShell>,
 ) -> impl IntoElement {
     let max_count = tags.first().map(|t| t.use_count.max(1)).unwrap_or(1) as f32;
     let mut bars = v_flex().gap(px(4.));
     for (ix, hit) in tags.iter().take(12).enumerate() {
-        let (tint_bg, tint_border, tint_fg) = chip_tint(hit.category, p);
+        let (tint_bg, tint_border, tint_fg) = chip_tint(hit.category, gallery, p);
         let name = hit.name.clone();
         let cat = hit.category;
         let count = hit.use_count.max(0);

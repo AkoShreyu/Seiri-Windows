@@ -523,7 +523,9 @@ pub enum TileBadge {
     SelectionTick { selected: bool },
     FavoriteHeart,
     TagCount(i64),
+    FormatBadge(String),
     VideoDuration(String),
+    OpenLightbox,
 }
 
 /// Non-overlapping corner groups for a single gallery tile.
@@ -556,14 +558,16 @@ impl TileCornerOverlays {
     }
 }
 
-/// Group enabled overlays (selection tick, favorite heart, tag count, video duration)
-/// into the four tile corners so badges sharing a corner stack cleanly side-by-side.
+/// Group enabled overlays (selection tick, favorite heart, tag count, format badge,
+/// video duration, open-in-lightbox) into the four tile corners so badges sharing
+/// a corner stack cleanly side-by-side.
 #[must_use]
 pub fn collect_corner_overlays(
     gallery: &GallerySettings,
     selected: bool,
     is_favorite: bool,
     tag_count: i64,
+    format_label: Option<&str>,
     duration_label: Option<&str>,
 ) -> TileCornerOverlays {
     let mut out = TileCornerOverlays::default();
@@ -579,11 +583,25 @@ pub fn collect_corner_overlays(
     if gallery.show_tag_count && tag_count > 0 {
         out.push(gallery.tag_count_corner, TileBadge::TagCount(tag_count));
     }
-    if let Some(dur) = duration_label {
+    if gallery.show_format_badge
+        && let Some(fmt) = format_label
+        && !fmt.trim().is_empty()
+    {
         out.push(
-            BadgeCorner::BottomRight,
+            gallery.format_badge_corner,
+            TileBadge::FormatBadge(fmt.trim().to_string()),
+        );
+    }
+    if gallery.show_duration_badge
+        && let Some(dur) = duration_label
+    {
+        out.push(
+            gallery.duration_badge_corner,
             TileBadge::VideoDuration(dur.to_string()),
         );
+    }
+    if gallery.show_lightbox_button {
+        out.push(gallery.lightbox_button_corner, TileBadge::OpenLightbox);
     }
     out
 }
@@ -718,23 +736,35 @@ mod tests {
     #[test]
     fn collect_corner_overlays_stacks_shared_corners_cleanly() {
         let mut g = GallerySettings::default();
-        let default_ov = collect_corner_overlays(&g, true, true, 12, Some("0:32"));
+        let default_ov = collect_corner_overlays(&g, true, true, 12, Some("MP4"), Some("0:32"));
         assert_eq!(
             default_ov.top_left,
             vec![TileBadge::SelectionTick { selected: true }]
         );
         assert_eq!(default_ov.top_right, vec![TileBadge::FavoriteHeart]);
-        assert_eq!(default_ov.bottom_left, vec![TileBadge::TagCount(12)]);
+        assert_eq!(
+            default_ov.bottom_left,
+            vec![
+                TileBadge::TagCount(12),
+                TileBadge::FormatBadge("MP4".to_string())
+            ]
+        );
         assert_eq!(
             default_ov.bottom_right,
-            vec![TileBadge::VideoDuration("0:32".to_string())]
+            vec![
+                TileBadge::VideoDuration("0:32".to_string()),
+                TileBadge::OpenLightbox
+            ]
         );
 
         // Moving all overlays to BottomRight stacks them cleanly in one corner without dropping any.
         g.selection_corner = BadgeCorner::BottomRight;
         g.favorite_corner = BadgeCorner::BottomRight;
         g.tag_count_corner = BadgeCorner::BottomRight;
-        let stacked = collect_corner_overlays(&g, false, true, 5, Some("0:10"));
+        g.format_badge_corner = BadgeCorner::BottomRight;
+        g.duration_badge_corner = BadgeCorner::BottomRight;
+        g.lightbox_button_corner = BadgeCorner::BottomRight;
+        let stacked = collect_corner_overlays(&g, false, true, 5, Some("PNG"), Some("0:10"));
         assert!(stacked.top_left.is_empty());
         assert!(stacked.top_right.is_empty());
         assert!(stacked.bottom_left.is_empty());
@@ -744,7 +774,9 @@ mod tests {
                 TileBadge::SelectionTick { selected: false },
                 TileBadge::FavoriteHeart,
                 TileBadge::TagCount(5),
+                TileBadge::FormatBadge("PNG".to_string()),
                 TileBadge::VideoDuration("0:10".to_string()),
+                TileBadge::OpenLightbox,
             ]
         );
 
@@ -752,7 +784,10 @@ mod tests {
         g.selection_style = seiri_core::SelectionIndicatorStyle::Outline;
         g.show_favorite_heart = false;
         g.show_tag_count = false;
-        let minimal = collect_corner_overlays(&g, true, true, 14, None);
+        g.show_format_badge = false;
+        g.show_duration_badge = false;
+        g.show_lightbox_button = false;
+        let minimal = collect_corner_overlays(&g, true, true, 14, Some("JPG"), Some("0:10"));
         assert!(minimal.by_corner().iter().all(|(_, list)| list.is_empty()));
     }
 }

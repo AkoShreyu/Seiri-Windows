@@ -482,7 +482,11 @@ pub(crate) fn render_smart_albums_tab(
                     SmartAlbumChipMode::AnyOf => "~",
                     SmartAlbumChipMode::Exclude => "-",
                 };
-                let (bg, _bd, fg) = chip_tint(chip.category.unwrap_or(TagCategory::General), p);
+                let (bg, _bd, fg) = chip_tint(
+                    chip.category.unwrap_or(TagCategory::General),
+                    &shell.settings.gallery,
+                    p,
+                );
                 rule_chips = rule_chips.child(
                     div()
                         .px(px(6.))
@@ -739,7 +743,7 @@ pub(crate) fn render_smart_albums_tab(
     if !suggested.is_empty() {
         let mut sug_row = h_flex().gap(px(8.)).flex_wrap();
         for (ix, s) in suggested.iter().enumerate() {
-            let (bg, _bd, fg) = chip_tint(s.category, p);
+            let (bg, _bd, fg) = chip_tint(s.category, &shell.settings.gallery, p);
             let title = s.title.clone();
             let tag_name = s.tag_name.clone();
             let cat = s.category;
@@ -939,7 +943,7 @@ fn render_builder_card(
         for (ix, sug) in suggestions.iter().enumerate() {
             let sname = sug.name.clone();
             let scat = sug.category;
-            let (bg, _bd, fg) = chip_tint(scat, p);
+            let (bg, _bd, fg) = chip_tint(scat, &shell.settings.gallery, p);
             sug_box = sug_box.child(
                 h_flex()
                     .id(("org-sa-sug", ix))
@@ -988,7 +992,11 @@ fn render_builder_card(
                 SmartAlbumChipMode::AnyOf => "~",
                 SmartAlbumChipMode::Exclude => "-",
             };
-            let (bg, _bd, fg) = chip_tint(chip.category.unwrap_or(TagCategory::General), p);
+            let (bg, _bd, fg) = chip_tint(
+                chip.category.unwrap_or(TagCategory::General),
+                &shell.settings.gallery,
+                p,
+            );
             chip_row = chip_row.child(
                 h_flex()
                     .gap(px(4.))

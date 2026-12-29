@@ -195,7 +195,7 @@ pub(crate) enum OverflowPlacement {
 
 pub(crate) fn open_overflow_menu(
     shell: &mut SeiriShell,
-    visible_actions: &[QuickAction],
+    overflow_actions: &[QuickAction],
     placement: OverflowPlacement,
     cx: &mut Context<SeiriShell>,
 ) {
@@ -210,10 +210,8 @@ pub(crate) fn open_overflow_menu(
 
     let mut standard = Vec::new();
     let mut destructive = Vec::new();
-    for &action in QuickAction::ALL {
-        if visible_actions.contains(&action)
-            || !is_action_available(action, selection_count, has_paths)
-        {
+    for &action in overflow_actions {
+        if !is_action_available(action, selection_count, has_paths) {
             continue;
         }
         let label = action_label(action, selection_count, any_unfav, is_single_image);

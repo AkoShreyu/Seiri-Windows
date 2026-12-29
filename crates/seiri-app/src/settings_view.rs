@@ -7,8 +7,9 @@ use gpui::{
     ParentElement, Role, StatefulInteractiveElement, Styled, canvas, div, px, rgb,
 };
 use seiri_core::{
-    BadgeCorner, ExecutionProvider, GallerySettings, InspectorActionBarMode, QuickAction,
-    SelectionIndicatorStyle, TileCornerRadius, UpdateChannel,
+    BadgeCorner, ExecutionProvider, FloatingBarBg, GallerySettings, InspectorActionBarMode,
+    InspectorDetailField, InspectorPreviewScaleMode, InspectorSummaryField, QuickAction,
+    SelectionIndicatorStyle, TagCategory, UpdateChannel,
 };
 use seiri_tagger::catalog::{
     ModelCatalogEntry, ModelRole, PreprocessKind, ThresholdPreset, is_model_installed,
@@ -26,7 +27,10 @@ use seiri_ui::tokens::{BORDER, icon, radius, typography};
 use seiri_ui::{BackdropMode, FluentBuilder as _, Icon, IconName, Palette, h_flex, themes, v_flex};
 
 use crate::menu::{MenuItem, OpenMenu};
-use crate::shell::{SeiriShell, append_tile_corner_overlays};
+use crate::preview_pane::chip_tint;
+use crate::shell::{
+    SeiriShell, append_tile_corner_overlays, configured_category_color, floating_bar_bg_color,
+};
 use seiri_app::gallery_layout::collect_corner_overlays;
 use seiri_app::state::{format_bytes, format_count};
 
@@ -34,8 +38,9 @@ use seiri_app::state::{format_bytes, format_count};
 pub(crate) enum SettingsSection {
     #[default]
     Appearance,
+    Sidebar,
+    FloatingBar,
     Library,
-    QuickActions,
     Tagging,
     Bridge,
     Updates,
@@ -44,12 +49,9 @@ pub(crate) enum SettingsSection {
 impl SettingsSection {
     const ALL: &[(Self, IconName, &'static str)] = &[
         (Self::Appearance, IconName::Palette, "Appearance"),
+        (Self::Sidebar, IconName::PanelRight, "Sidebar"),
+        (Self::FloatingBar, IconName::PanelBottom, "Floating Bar"),
         (Self::Library, IconName::Folder, "Library & Cache"),
-        (
-            Self::QuickActions,
-            IconName::SlidersHorizontal,
-            "Quick Actions",
-        ),
         (Self::Tagging, IconName::Sparkles, "Tagging & Models"),
         (Self::Bridge, IconName::Wifi, "Companion Bridge"),
         (Self::Updates, IconName::Download, "Updates & About"),
@@ -58,8 +60,9 @@ impl SettingsSection {
     const fn title(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
+            Self::Sidebar => "Sidebar",
+            Self::FloatingBar => "Floating Bar",
             Self::Library => "Library & Cache",
-            Self::QuickActions => "Quick Actions",
             Self::Tagging => "Tagging & Models",
             Self::Bridge => "Companion Bridge",
             Self::Updates => "Updates & About",
@@ -171,11 +174,18 @@ pub fn render_settings(
 
     let body_section = match active {
         SettingsSection::Appearance => render_appearance_section(shell, p, cx),
+        SettingsSection::Sidebar => render_sidebar_section(shell, p, cx),
+        SettingsSection::FloatingBar => render_floating_bar_section(shell, p, cx),
         SettingsSection::Library => render_library_section(shell, p, cx),
-        SettingsSection::QuickActions => render_quick_actions_section(shell, p, cx),
         SettingsSection::Tagging => render_tagging_section(shell, p, cx),
         SettingsSection::Bridge => render_bridge_section(shell, p, cx),
         SettingsSection::Updates => render_updates_section(shell, p, cx),
+    };
+
+    let page_max_w = if active == SettingsSection::Sidebar {
+        px(880.)
+    } else {
+        px(760.)
     };
 
     let page = v_flex()
@@ -190,7 +200,7 @@ pub fn render_settings(
         .child(
             typography::TITLE
                 .apply(div())
-                .max_w(px(740.))
+                .max_w(page_max_w)
                 .text_color(p.text)
                 .child(active.title()),
         )
@@ -216,6 +226,139 @@ pub fn render_settings(
                 )),
         )
         .into_any_element()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TileOverlayItem {
+    SelectionTick,
+    FavoriteHeart,
+    TagCount,
+    FormatBadge,
+    DurationBadge,
+    OpenLightbox,
+}
+
+impl TileOverlayItem {
+    const ALL: &[Self] = &[
+        Self::SelectionTick,
+        Self::FavoriteHeart,
+        Self::TagCount,
+        Self::FormatBadge,
+        Self::DurationBadge,
+        Self::OpenLightbox,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::SelectionTick => "Selection Tick",
+            Self::FavoriteHeart => "Heart",
+            Self::TagCount => "Tag Count",
+            Self::FormatBadge => "Format",
+            Self::DurationBadge => "Duration",
+            Self::OpenLightbox => "Open in Lightbox",
+        }
+    }
+
+    const fn is_visible(self, g: &GallerySettings) -> bool {
+        match self {
+            Self::SelectionTick => g.selection_style.shows_tick(),
+            Self::FavoriteHeart => g.show_favorite_heart,
+            Self::TagCount => g.show_tag_count,
+            Self::FormatBadge => g.show_format_badge,
+            Self::DurationBadge => g.show_duration_badge,
+            Self::OpenLightbox => g.show_lightbox_button,
+        }
+    }
+
+    const fn corner(self, g: &GallerySettings) -> BadgeCorner {
+        match self {
+            Self::SelectionTick => g.selection_corner,
+            Self::FavoriteHeart => g.favorite_corner,
+            Self::TagCount => g.tag_count_corner,
+            Self::FormatBadge => g.format_badge_corner,
+            Self::DurationBadge => g.duration_badge_corner,
+            Self::OpenLightbox => g.lightbox_button_corner,
+        }
+    }
+
+    fn set_corner(self, g: &mut GallerySettings, corner: BadgeCorner) {
+        match self {
+            Self::SelectionTick => g.selection_corner = corner,
+            Self::FavoriteHeart => g.favorite_corner = corner,
+            Self::TagCount => g.tag_count_corner = corner,
+            Self::FormatBadge => g.format_badge_corner = corner,
+            Self::DurationBadge => g.duration_badge_corner = corner,
+            Self::OpenLightbox => g.lightbox_button_corner = corner,
+        }
+    }
+
+    fn set_visible(self, g: &mut GallerySettings, visible: bool) {
+        match self {
+            Self::SelectionTick => {
+                g.selection_style = match (g.selection_style, visible) {
+                    (SelectionIndicatorStyle::Off, true) => SelectionIndicatorStyle::Tick,
+                    (SelectionIndicatorStyle::Outline, true) => SelectionIndicatorStyle::Both,
+                    (SelectionIndicatorStyle::Both, false) => SelectionIndicatorStyle::Outline,
+                    (SelectionIndicatorStyle::Tick, false) => SelectionIndicatorStyle::Off,
+                    (other, _) => other,
+                };
+            }
+            Self::FavoriteHeart => g.show_favorite_heart = visible,
+            Self::TagCount => g.show_tag_count = visible,
+            Self::FormatBadge => g.show_format_badge = visible,
+            Self::DurationBadge => g.show_duration_badge = visible,
+            Self::OpenLightbox => g.show_lightbox_button = visible,
+        }
+    }
+}
+
+fn adjacent_corner_moves(corner: BadgeCorner) -> [(IconName, BadgeCorner, &'static str); 2] {
+    match corner {
+        BadgeCorner::TopLeft => [
+            (
+                IconName::ArrowDown,
+                BadgeCorner::BottomLeft,
+                "Move to Bottom-Left",
+            ),
+            (
+                IconName::ArrowRight,
+                BadgeCorner::TopRight,
+                "Move to Top-Right",
+            ),
+        ],
+        BadgeCorner::TopRight => [
+            (
+                IconName::ArrowDown,
+                BadgeCorner::BottomRight,
+                "Move to Bottom-Right",
+            ),
+            (
+                IconName::ArrowLeft,
+                BadgeCorner::TopLeft,
+                "Move to Top-Left",
+            ),
+        ],
+        BadgeCorner::BottomLeft => [
+            (IconName::ArrowUp, BadgeCorner::TopLeft, "Move to Top-Left"),
+            (
+                IconName::ArrowRight,
+                BadgeCorner::BottomRight,
+                "Move to Bottom-Right",
+            ),
+        ],
+        BadgeCorner::BottomRight => [
+            (
+                IconName::ArrowUp,
+                BadgeCorner::TopRight,
+                "Move to Top-Right",
+            ),
+            (
+                IconName::ArrowLeft,
+                BadgeCorner::BottomLeft,
+                "Move to Bottom-Left",
+            ),
+        ],
+    }
 }
 
 fn render_appearance_section(
@@ -281,11 +424,6 @@ fn render_appearance_section(
             .unwrap_or_else(|| preview_theme.clone())
     };
 
-    let system_selected = active_theme.eq_ignore_ascii_case("system");
-    let system_previewed = preview_theme.eq_ignore_ascii_case("system");
-    let (system_palette, _) =
-        themes::resolve_palette("system", BackdropMode::Solid, custom_dir.as_deref());
-
     let mut dark_cards = Vec::new();
     let mut light_cards = Vec::new();
     for summary in &all_themes {
@@ -313,36 +451,104 @@ fn render_appearance_section(
         }
     }
 
-    let themes_top_row = h_flex()
-        .items_center()
+    let dark_total = dark_cards.len();
+    let dark_expanded = shell.settings_dark_themes_expanded;
+    let visible_dark: Vec<AnyElement> = if dark_expanded || dark_total <= 4 {
+        dark_cards
+    } else {
+        dark_cards.into_iter().take(4).collect()
+    };
+
+    let light_total = light_cards.len();
+    let light_expanded = shell.settings_light_themes_expanded;
+    let visible_light: Vec<AnyElement> = if light_expanded || light_total <= 4 {
+        light_cards
+    } else {
+        light_cards.into_iter().take(4).collect()
+    };
+
+    let render_4col_grid = |cards: Vec<AnyElement>| {
+        let mut grid = v_flex().gap(px(8.));
+        let mut iter = cards.into_iter().peekable();
+        while iter.peek().is_some() {
+            let mut row = h_flex().gap(px(8.)).items_stretch();
+            let mut count = 0;
+            while count < 4 {
+                if let Some(card) = iter.next() {
+                    row = row.child(card);
+                } else {
+                    row = row.child(div().flex_1().min_w_0());
+                }
+                count += 1;
+            }
+            grid = grid.child(row);
+        }
+        grid
+    };
+
+    let gallery = shell.settings.gallery.clone();
+    let unified_preview = render_unified_theme_preview(
+        &preview_palette,
+        active_backdrop,
+        &gallery,
+        &preview_theme_name,
+        p,
+    );
+
+    let system_selected = active_theme.eq_ignore_ascii_case("system");
+    let system_previewed = preview_theme.eq_ignore_ascii_case("system");
+
+    let themes_header = h_flex()
         .justify_between()
-        .gap(px(8.))
+        .items_center()
+        .gap(px(10.))
         .flex_wrap()
-        .child(theme_swatch_card(
-            "theme-system",
-            "Follow System",
-            &system_palette,
-            system_selected,
-            system_previewed,
-            p,
-            cx.listener(|this, _, _, cx| {
-                this.settings_pending_theme = Some("system".to_string());
-                cx.notify();
-            }),
-        ))
-        .when_some(custom_dir, |d, dir| {
-            d.child(icon_action_btn(
-                "open-themes-dir",
-                IconName::FolderOpen,
-                "Open custom themes folder",
-                false,
-                false,
-                p,
-                cx.listener(move |this, _, _, cx| {
-                    let _ = std::fs::create_dir_all(&dir);
-                    this.open_or_reveal_dir(dir.clone(), cx);
-                }),
-            ))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .child("Themes"),
+        )
+        .when(has_pending_theme, |d| {
+            let pending_apply = preview_theme.clone();
+            let label = format!("Previewing {preview_theme_name}");
+            d.child(
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(div().text_xs().text_color(p.text_secondary).child(label))
+                    .child(
+                        h_flex()
+                            .id("theme-discard-preview")
+                            .role(Role::Button)
+                            .h(px(28.))
+                            .px(px(9.))
+                            .gap(px(4.))
+                            .items_center()
+                            .rounded(radius::SMALL)
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover).text_color(p.text))
+                            .child(Icon::new(IconName::X).size(icon::XS))
+                            .child("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_pending_theme = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(primary_btn_owned(
+                        "theme-apply-preview",
+                        "Apply Theme",
+                        IconName::Check,
+                        p,
+                        cx.listener(move |this, _, window, cx| {
+                            this.settings_pending_theme = None;
+                            this.switch_theme(pending_apply.clone(), window, cx);
+                        }),
+                    )),
+            )
         });
 
     let backdrop_row = h_flex()
@@ -366,7 +572,35 @@ fn render_appearance_section(
                 p,
                 cx.listener(move |this, _, window, cx| this.switch_backdrop(mode, window, cx)),
             )
-        }));
+        }))
+        .child(div().flex_1())
+        .child(choice_pill(
+            "theme-system-pill",
+            if system_selected {
+                "Follow System ✓"
+            } else {
+                "Follow System"
+            },
+            system_previewed || system_selected,
+            p,
+            cx.listener(|this, _, _, cx| {
+                this.settings_pending_theme = Some("system".to_string());
+                cx.notify();
+            }),
+        ))
+        .when_some(custom_dir, |d, dir| {
+            d.child(action_chip(
+                "open-themes-dir",
+                "Open Themes folder",
+                IconName::FolderOpen,
+                false,
+                p,
+                cx.listener(move |this, _, _, cx| {
+                    let _ = std::fs::create_dir_all(&dir);
+                    this.open_or_reveal_dir(dir.clone(), cx);
+                }),
+            ))
+        });
 
     let accent_row = h_flex()
         .gap(px(8.))
@@ -409,271 +643,290 @@ fn render_appearance_section(
             }),
         ));
 
-    let gallery = shell.settings.gallery.clone();
-    let unified_preview = render_unified_theme_preview(
-        &preview_palette,
-        active_backdrop,
-        &gallery,
-        &preview_theme_name,
-        p,
-    );
-
-    let theme_workspace = section_card(
-        "Theme Workspace",
-        Some(
-            "Preview themes, window backdrop, and accent color together before applying"
-                .to_string(),
-        ),
-        p,
-    )
-    .child(unified_preview)
-    .when(has_pending_theme, |d| {
-        let pending_apply = preview_theme.clone();
-        let label = format!("Previewing \"{preview_theme_name}\"");
-        d.child(
+    let themes_card = v_flex()
+        .p(px(18.))
+        .gap(px(14.))
+        .rounded(radius::MEDIUM)
+        .bg(p.card_bg)
+        .border(BORDER)
+        .border_color(p.border)
+        .child(themes_header)
+        .child(
             h_flex()
-                .p(px(10.))
-                .gap(px(10.))
-                .justify_between()
-                .items_center()
-                .rounded(radius::SMALL)
-                .bg(p.selection)
-                .border(BORDER)
-                .border_color(p.selection_border)
-                .child(
-                    h_flex()
-                        .gap(px(6.))
-                        .items_center()
-                        .child(Icon::new(IconName::Eye).size(icon::XS).text_color(p.accent))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text)
-                                .child(label),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap(px(6.))
-                        .child(action_chip(
-                            "theme-discard-preview",
-                            "Cancel",
-                            IconName::X,
-                            false,
-                            p,
-                            cx.listener(|this, _, _, cx| {
-                                this.settings_pending_theme = None;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(primary_btn_owned(
-                            "theme-apply-preview",
-                            "Apply Theme",
-                            IconName::Check,
-                            p,
-                            cx.listener(move |this, _, window, cx| {
-                                this.settings_pending_theme = None;
-                                this.switch_theme(pending_apply.clone(), window, cx);
-                            }),
-                        )),
-                ),
+                .w_full()
+                .justify_center()
+                .py(px(2.))
+                .child(unified_preview),
         )
-    })
-    .child(themes_top_row)
-    .child(theme_subsection_label("Dark", p))
-    .child(h_flex().flex_wrap().gap(px(8.)).children(dark_cards))
-    .child(theme_subsection_label("Light", p))
-    .child(h_flex().flex_wrap().gap(px(8.)).children(light_cards))
-    .child(div().w_full().h(px(1.)).bg(p.divider))
-    .child(backdrop_row)
-    .child(accent_row);
-
-    let live_preview = render_gallery_live_preview(&gallery, p, cx);
-    let sel_enabled = gallery.selection_style.is_enabled();
-
-    let corners_row = setting_control_row(
-        "Rounded corners",
-        h_flex()
-            .gap(px(6.))
-            .flex_wrap()
-            .children(TileCornerRadius::ALL.iter().map(|&r| {
-                choice_pill(
-                    ("tile-radius", r as u64),
-                    r.label(),
-                    gallery.tile_corner_radius == r,
-                    p,
-                    cx.listener(move |this, _, _, cx| {
-                        this.settings.gallery.tile_corner_radius = r;
-                        this.persist_settings();
-                        cx.notify();
-                    }),
-                )
-            })),
-        p,
-    );
-
-    let selection_block =
-        v_flex()
-            .gap(px(6.))
-            .child(setting_control_row(
-                "Selection indicator",
-                on_off_pill(
-                    "sel-enabled-toggle",
-                    sel_enabled,
-                    p,
-                    cx.listener(move |this, _, _, cx| {
-                        this.settings.gallery.selection_style = if sel_enabled {
-                            SelectionIndicatorStyle::Off
-                        } else {
-                            SelectionIndicatorStyle::Both
-                        };
-                        this.persist_settings();
-                        cx.notify();
-                    }),
-                ),
-                p,
-            ))
-            .when(sel_enabled, |d| {
-                d.child(
+        .child(theme_subsection_label("Dark", p))
+        .child(render_4col_grid(visible_dark))
+        .when(dark_total > 4, |d| {
+            let hidden_n = dark_total - 4;
+            d.child(
+                h_flex().w_full().justify_center().child(
                     h_flex()
-                        .pl(px(12.))
-                        .gap(px(12.))
-                        .flex_wrap()
+                        .id("themes-dark-expand")
+                        .role(Role::Button)
+                        .h(px(26.))
+                        .px(px(10.))
+                        .gap(px(5.))
                         .items_center()
-                        .justify_between()
-                        .child(h_flex().gap(px(6.)).children(
-                            SelectionIndicatorStyle::ALL.iter().map(|&style| {
-                                choice_pill(
-                                    ("sel-style", style as u64),
-                                    style.label(),
-                                    gallery.selection_style == style,
-                                    p,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.settings.gallery.selection_style = style;
-                                        this.persist_settings();
-                                        cx.notify();
-                                    }),
-                                )
-                            }),
-                        ))
-                        .when(gallery.selection_style.shows_tick(), |row| {
-                            row.child(visual_corner_picker(
-                                "sel-corner",
-                                gallery.selection_corner,
-                                p,
-                                cx,
-                                |this, corner| this.settings.gallery.selection_corner = corner,
-                            ))
-                        }),
-                )
-            });
-
-    let favorite_block = v_flex()
-        .gap(px(6.))
-        .child(setting_control_row(
-            "Favorite red heart",
-            on_off_pill(
-                "fav-heart-toggle",
-                gallery.show_favorite_heart,
-                p,
-                cx.listener(|this, _, _, cx| {
-                    this.settings.gallery.show_favorite_heart =
-                        !this.settings.gallery.show_favorite_heart;
-                    this.persist_settings();
-                    cx.notify();
-                }),
-            ),
-            p,
-        ))
-        .when(gallery.show_favorite_heart, |d| {
-            d.child(
-                h_flex()
-                    .pl(px(12.))
-                    .justify_end()
-                    .child(visual_corner_picker(
-                        "fav-corner",
-                        gallery.favorite_corner,
-                        p,
-                        cx,
-                        |this, corner| this.settings.gallery.favorite_corner = corner,
-                    )),
+                        .rounded(radius::SMALL)
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.hover).text_color(p.text))
+                        .child(
+                            Icon::new(if dark_expanded {
+                                IconName::ChevronUp
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .size(icon::XS),
+                        )
+                        .child(if dark_expanded {
+                            "Show less".to_string()
+                        } else {
+                            format!("Show {hidden_n} more")
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_dark_themes_expanded =
+                                !this.settings_dark_themes_expanded;
+                            cx.notify();
+                        })),
+                ),
             )
-        });
-
-    let tag_count_block = v_flex()
-        .gap(px(6.))
-        .child(setting_control_row(
-            "Tag count badge",
-            on_off_pill(
-                "tag-count-toggle",
-                gallery.show_tag_count,
-                p,
-                cx.listener(|this, _, _, cx| {
-                    this.settings.gallery.show_tag_count = !this.settings.gallery.show_tag_count;
-                    this.persist_settings();
-                    cx.notify();
-                }),
-            ),
-            p,
-        ))
-        .when(gallery.show_tag_count, |d| {
+        })
+        .child(theme_subsection_label("Light", p))
+        .child(render_4col_grid(visible_light))
+        .when(light_total > 4, |d| {
+            let hidden_n = light_total - 4;
             d.child(
-                h_flex()
-                    .pl(px(12.))
-                    .justify_end()
-                    .child(visual_corner_picker(
-                        "tag-corner",
-                        gallery.tag_count_corner,
-                        p,
-                        cx,
-                        |this, corner| this.settings.gallery.tag_count_corner = corner,
-                    )),
+                h_flex().w_full().justify_center().child(
+                    h_flex()
+                        .id("themes-light-expand")
+                        .role(Role::Button)
+                        .h(px(26.))
+                        .px(px(10.))
+                        .gap(px(5.))
+                        .items_center()
+                        .rounded(radius::SMALL)
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.hover).text_color(p.text))
+                        .child(
+                            Icon::new(if light_expanded {
+                                IconName::ChevronUp
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .size(icon::XS),
+                        )
+                        .child(if light_expanded {
+                            "Show less".to_string()
+                        } else {
+                            format!("Show {hidden_n} more")
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_light_themes_expanded =
+                                !this.settings_light_themes_expanded;
+                            cx.notify();
+                        })),
+                ),
             )
-        });
+        })
+        .child(div().w_full().h(px(1.)).bg(p.divider))
+        .child(backdrop_row)
+        .child(accent_row);
 
-    let topbar_tint_row = setting_control_row(
-        "Accent-tinted gallery top bar",
-        on_off_pill(
-            "topbar-accent-toggle",
-            gallery.gallery_topbar_accent,
+    let gallery_card_interactive = render_gallery_card_designer(&gallery, shell, p, cx);
+    let hidden_overlays: Vec<TileOverlayItem> = TileOverlayItem::ALL
+        .iter()
+        .copied()
+        .filter(|ov| !ov.is_visible(&gallery))
+        .collect();
+
+    let radius_px = gallery.tile_corner_radius.min(24);
+    let radius_slider = h_flex()
+        .gap(px(10.))
+        .items_center()
+        .flex_wrap()
+        .child(
+            div()
+                .w(px(120.))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text)
+                .child("Corner Roundness"),
+        )
+        .child(numeric_slider_control(
+            "corner-roundness",
+            radius_px,
+            0,
+            24,
+            1,
+            false,
+            shell.settings_corner_slider_bounds.clone(),
             p,
-            cx.listener(|this, _, _, cx| {
-                this.settings.gallery.gallery_topbar_accent =
-                    !this.settings.gallery.gallery_topbar_accent;
+            cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                this.settings_corner_slider_dragging = true;
+                let b = this.settings_corner_slider_bounds.get();
+                if f32::from(b.size.width) > 1.0 {
+                    let t = ((f32::from(ev.position.x - b.left())) / f32::from(b.size.width))
+                        .clamp(0.0, 1.0);
+                    this.settings.gallery.tile_corner_radius = (t * 24.0).round() as u32;
+                    cx.notify();
+                }
+            }),
+            cx.listener(move |this, _, _, cx| {
+                this.settings.gallery.tile_corner_radius =
+                    this.settings.gallery.tile_corner_radius.saturating_sub(1);
                 this.persist_settings();
                 cx.notify();
             }),
-        ),
+            cx.listener(move |this, _, _, cx| {
+                this.settings.gallery.tile_corner_radius =
+                    (this.settings.gallery.tile_corner_radius + 1).min(24);
+                this.persist_settings();
+                cx.notify();
+            }),
+        ))
+        .child(
+            div()
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(radius::SMALL)
+                .bg(p.tile_bg)
+                .border(BORDER)
+                .border_color(p.border)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text)
+                .child(format!("{radius_px} px")),
+        );
+
+    let tick_and_topbar_row = h_flex()
+        .gap(px(14.))
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .child(
+            h_flex()
+                .gap(px(8.))
+                .items_center()
+                .flex_wrap()
+                .child(
+                    div()
+                        .w(px(120.))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text)
+                        .child("Tick style"),
+                )
+                .children(SelectionIndicatorStyle::ALL.iter().map(|&style| {
+                    choice_pill(
+                        ("sel-style", style as u64),
+                        style.label(),
+                        gallery.selection_style == style,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.settings.gallery.selection_style = style;
+                            this.persist_settings();
+                            cx.notify();
+                        }),
+                    )
+                })),
+        )
+        .child(
+            h_flex()
+                .gap(px(10.))
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text)
+                        .child("Gallery top bar accent"),
+                )
+                .child(fluent_switch(
+                    "topbar-accent-toggle",
+                    gallery.gallery_topbar_accent,
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        this.settings.gallery.gallery_topbar_accent =
+                            !this.settings.gallery.gallery_topbar_accent;
+                        this.persist_settings();
+                        cx.notify();
+                    }),
+                )),
+        );
+
+    let gallery_card = section_card(
+        "Gallery Card",
+        Some("Arrange corner overlays around the card, toggle visibility, and adjust corner roundness".to_string()),
         p,
+    )
+    .child(gallery_card_interactive)
+    .when(!hidden_overlays.is_empty(), |d| {
+        d.child(
+            h_flex()
+                .w_full()
+                .p(px(8.))
+                .gap(px(6.))
+                .flex_wrap()
+                .items_center()
+                .rounded(radius::SMALL)
+                .bg(p.tile_bg)
+                .border(BORDER)
+                .border_color(p.divider)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_secondary)
+                        .pr(px(4.))
+                        .child("Hidden:"),
+                )
+                .children(hidden_overlays.into_iter().map(|ov| {
+                    h_flex()
+                        .id(("ov-restore", ov as u64))
+                        .role(Role::Button)
+                        .h(px(24.))
+                        .px(px(8.))
+                        .gap(px(4.))
+                        .items_center()
+                        .rounded(radius::SMALL)
+                        .bg(p.card_bg)
+                        .border(BORDER)
+                        .border_color(p.border)
+                        .text_xs()
+                        .text_color(p.text)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.hover).border_color(p.selection_border))
+                        .child(Icon::new(IconName::Plus).size(px(11.)).text_color(p.accent))
+                        .child(ov.label())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            ov.set_visible(&mut this.settings.gallery, true);
+                            this.persist_settings();
+                            cx.notify();
+                        }))
+                })),
+        )
+    })
+    .child(div().w_full().h(px(1.)).bg(p.divider))
+    .child(
+        v_flex()
+            .gap(px(10.))
+            .child(radius_slider)
+            .child(tick_and_topbar_row),
     );
 
     v_flex()
-        .max_w(px(740.))
-        .gap(px(14.))
-        .child(theme_workspace)
-        .child(
-            section_card(
-                "Gallery Appearance",
-                Some("Live preview updates immediately as you customize tile corners, badges, and top bar tint".to_string()),
-                p,
-            )
-            .child(
-                v_flex()
-                    .gap(px(12.))
-                    .child(live_preview)
-                    .child(div().w_full().h(px(1.)).bg(p.divider))
-                    .child(
-                        v_flex()
-                            .gap(px(10.))
-                            .child(corners_row)
-                            .child(selection_block)
-                            .child(favorite_block)
-                            .child(tag_count_block)
-                            .child(topbar_tint_row),
-                    ),
-            ),
-        )
+        .max_w(px(760.))
+        .gap(px(16.))
+        .child(themes_card)
+        .child(gallery_card)
         .into_any_element()
 }
 
@@ -1228,197 +1481,638 @@ fn render_library_section(
         .into_any_element()
 }
 
-fn render_quick_actions_section(
-    shell: &SeiriShell,
+const TAG_COLOR_SWATCHES: &[&str] = &[
+    "#F87171", "#FB923C", "#FACC15", "#4ADE80", "#38BDF8", "#60A5FA", "#A78BFA", "#F472B6",
+];
+
+const FLOATING_BG_SWATCHES: &[&str] = &[
+    "#141A21", "#182635", "#1F2937", "#231F2D", "#162421", "#0F172A",
+];
+
+fn small_icon_step_btn(
+    id: impl Into<gpui::ElementId>,
+    icon_name: IconName,
+    tip: &'static str,
+    danger: bool,
     p: &Palette,
-    cx: &mut Context<SeiriShell>,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum TargetBar {
-        Inspector,
-        SelectionBar,
-    }
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(tip)
+        .size(px(20.))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(p.hover))
+        .tooltip(move |_, cx| seiri_ui::tooltip::label(tip, cx))
+        .child(Icon::new(icon_name).size(px(11.)).text_color(if danger {
+            p.danger
+        } else {
+            p.text_secondary
+        }))
+        .on_click(on_click)
+        .into_any_element()
+}
 
-    let mode = shell.settings.gallery.when_inspector_open;
-    let inspector_actions = shell.settings.gallery.inspector_actions.clone();
-    let floating_actions = shell.settings.gallery.selection_bar_actions.clone();
+fn render_inspector_live_preview(gallery: &GallerySettings, p: &Palette) -> AnyElement {
+    let is_fill = gallery.inspector_preview_scale == InspectorPreviewScaleMode::Fill;
+    let max_h = gallery.inspector_preview_max_height_px();
+    let preview_h = if is_fill {
+        166.0
+    } else {
+        (max_h * 0.52).clamp(96.0, 210.0)
+    };
 
-    let policy_card = section_card(
-        "When Inspector sidebar is open",
-        Some("Avoid duplicate action rows while both an item is selected and the Inspector is visible".to_string()),
-        p,
-    )
-    .child(h_flex().gap(px(8.)).flex_wrap().children(
-        InspectorActionBarMode::ALL.iter().map(|&opt| {
-            choice_pill(
-                ("qa-when-insp", opt as u64),
-                opt.label(),
-                mode == opt,
-                p,
-                cx.listener(move |this, _, _, cx| {
-                    this.settings.gallery.when_inspector_open = opt;
-                    this.persist_settings();
-                    cx.notify();
-                }),
-            )
-        }),
-    ));
-
-    let render_overflow_menu_preview =
-        |pinned: &[QuickAction], id_ns: &'static str| -> AnyElement {
-            let mut overflow: Vec<QuickAction> = QuickAction::ALL
-                .iter()
-                .copied()
-                .filter(|a| !pinned.contains(a))
-                .collect();
-            if overflow.is_empty() {
-                return div()
-                    .w(px(196.))
-                    .p(px(8.))
-                    .rounded(radius::MEDIUM)
-                    .bg(p.card_bg)
-                    .border(BORDER)
-                    .border_color(p.border)
-                    .shadow_md()
-                    .text_xs()
-                    .text_color(p.text_tertiary)
-                    .child("All actions are pinned")
-                    .into_any_element();
-            }
-            overflow.sort_by_key(|a| {
-                usize::from(matches!(
-                    a,
-                    QuickAction::MoveToTrash | QuickAction::DeletePermanently
-                ))
-            });
-            let mut menu = v_flex()
-                .w(px(196.))
-                .p(px(4.))
-                .gap(px(1.))
-                .rounded(radius::MEDIUM)
-                .bg(p.card_bg)
-                .border(BORDER)
-                .border_color(p.border)
-                .shadow_md();
-            let mut added_sep = false;
-            for (ix, action) in overflow.into_iter().enumerate() {
-                let destructive = matches!(
-                    action,
-                    QuickAction::MoveToTrash | QuickAction::DeletePermanently
-                );
-                if destructive && !added_sep && ix > 0 {
-                    added_sep = true;
-                    menu = menu.child(div().h(px(1.)).my(px(2.)).bg(p.divider));
-                }
-                let danger = action == QuickAction::DeletePermanently;
-                menu = menu.child(
-                    h_flex()
-                        .id((id_ns, ix))
-                        .h(px(24.))
-                        .px(px(8.))
-                        .gap(px(8.))
-                        .items_center()
-                        .rounded(radius::SMALL)
-                        .text_xs()
-                        .text_color(if danger { p.danger } else { p.text_secondary })
-                        .child(
-                            Icon::new(crate::quick_actions::action_icon(action))
-                                .size(px(12.))
-                                .text_color(if danger { p.danger } else { p.text_tertiary }),
-                        )
-                        .child(action.label()),
-                );
-            }
-            menu.into_any_element()
-        };
-
-    let render_bar_preview_panel = |target: TargetBar,
-                                    title: &'static str,
-                                    subtitle: &'static str,
-                                    pinned: Vec<QuickAction>| {
-        let id_prefix = match target {
-            TargetBar::Inspector => "qa-prev-insp",
-            TargetBar::SelectionBar => "qa-prev-sel",
-        };
-        let hidden_by_policy = match target {
-            TargetBar::Inspector => mode == InspectorActionBarMode::HideInspectorBar,
-            TargetBar::SelectionBar => mode == InspectorActionBarMode::HideFloatingBar,
-        };
-        let len = pinned.len();
-
-        let mut bar_row = h_flex()
-            .p(px(6.))
-            .gap(px(4.))
-            .items_center()
-            .rounded(radius::MEDIUM)
-            .bg(p.card_bg)
+    let media_frame = if is_fill {
+        div()
+            .w_full()
+            .h(px(preview_h))
+            .rounded(radius::SMALL)
+            .overflow_hidden()
             .border(BORDER)
             .border_color(p.border)
-            .when(target == TargetBar::SelectionBar, |d| {
-                d.child(
-                    div()
-                        .px(px(6.))
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.accent)
-                        .child("1 selected"),
-                )
-                .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(p.divider))
-            });
+            .bg(rgb(0x6E737B))
+            .relative()
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-14.))
+                    .left(px(18.))
+                    .right(px(-12.))
+                    .h(px(110.))
+                    .rounded(px(72.))
+                    .bg(rgb(0xF59E0B)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(0.))
+                    .left(px(0.))
+                    .w(px(36.))
+                    .h(px(90.))
+                    .bg(rgb(0xE5E7EB)),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .w_full()
+            .h(px(preview_h))
+            .rounded(radius::SMALL)
+            .overflow_hidden()
+            .border(BORDER)
+            .border_color(p.border)
+            .bg(rgb(0x0B0D10))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(164.))
+                    .h_full()
+                    .bg(rgb(0x6E737B))
+                    .relative()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(8.))
+                            .left(px(12.))
+                            .right(px(8.))
+                            .h(px(72.))
+                            .rounded(px(48.))
+                            .bg(rgb(0xF59E0B)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(0.))
+                            .left(px(0.))
+                            .w(px(22.))
+                            .h(px(64.))
+                            .bg(rgb(0xE5E7EB)),
+                    ),
+            )
+            .into_any_element()
+    };
 
-        for (ix, &action) in pinned.iter().enumerate() {
-            let danger = matches!(
-                action,
-                QuickAction::MoveToTrash | QuickAction::DeletePermanently
-            );
-            bar_row = bar_row.child(
-                h_flex()
-                    .id((id_prefix, ix as u64))
-                    .h(px(28.))
-                    .px(px(6.))
-                    .gap(px(4.))
-                    .items_center()
+    let mut summary_parts = Vec::new();
+    for &field in &gallery.inspector_summary_fields {
+        summary_parts.push(match field {
+            InspectorSummaryField::Format => "MP4",
+            InspectorSummaryField::Resolution => "1920×1080",
+            InspectorSummaryField::Size => "12.4 MB",
+            InspectorSummaryField::Duration => "0:32",
+            InspectorSummaryField::Date => "Dec 29, 2026",
+        });
+    }
+
+    let rows: Vec<Vec<QuickAction>> = gallery
+        .inspector_action_rows
+        .iter()
+        .filter(|r| !r.is_empty())
+        .cloned()
+        .collect();
+    let show_more = !gallery.inspector_overflow_actions.is_empty();
+
+    let mut qa_preview = v_flex().gap(px(4.));
+    if rows.is_empty() && show_more {
+        qa_preview = qa_preview.child(
+            h_flex().w_full().justify_end().child(
+                div()
+                    .w(px(28.))
+                    .h(px(26.))
                     .rounded(radius::SMALL)
                     .bg(p.tile_bg)
                     .border(BORDER)
                     .border_color(p.border)
-                    .tooltip(move |_, cx| seiri_ui::tooltip::label(action.label(), cx))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .child(
-                        Icon::new(crate::quick_actions::action_icon(action))
-                            .size(icon::XS)
-                            .text_color(if danger { p.danger } else { p.text }),
+                        Icon::new(IconName::Ellipsis)
+                            .size(px(12.))
+                            .text_color(p.text_secondary),
+                    ),
+            ),
+        );
+    } else {
+        for (row_ix, actions) in rows.iter().enumerate() {
+            let mut row = h_flex().w_full().gap(px(4.)).items_center();
+            for &action in actions {
+                let danger = matches!(
+                    action,
+                    QuickAction::MoveToTrash | QuickAction::DeletePermanently
+                );
+                row = row.child(
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(22.))
+                        .h(px(26.))
+                        .justify_center()
+                        .items_center()
+                        .rounded(radius::SMALL)
+                        .bg(p.tile_bg)
+                        .border(BORDER)
+                        .border_color(p.border)
+                        .child(
+                            Icon::new(crate::quick_actions::action_icon(action))
+                                .size(px(12.))
+                                .text_color(if danger { p.danger } else { p.text }),
+                        ),
+                );
+            }
+            if row_ix == 0 && show_more {
+                row = row.child(
+                    div()
+                        .w(px(26.))
+                        .h(px(26.))
+                        .flex_shrink_0()
+                        .rounded(radius::SMALL)
+                        .bg(p.tile_bg)
+                        .border(BORDER)
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(IconName::Ellipsis)
+                                .size(px(12.))
+                                .text_color(p.text_secondary),
+                        ),
+                );
+            }
+            qa_preview = qa_preview.child(row);
+        }
+    }
+
+    let sample_tags: &[(TagCategory, &str)] = &[
+        (TagCategory::Rating, "general"),
+        (TagCategory::Copyright, "original"),
+        (TagCategory::Character, "miku"),
+        (TagCategory::Artist, "artist_name"),
+        (TagCategory::General, "1girl"),
+        (TagCategory::Meta, "highres"),
+    ];
+
+    let mut tags_preview = v_flex()
+        .p(px(9.))
+        .gap(px(6.))
+        .rounded(radius::MEDIUM)
+        .bg(p.tile_bg)
+        .border(BORDER)
+        .border_color(p.border)
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_secondary)
+                .child("Tags (69)"),
+        );
+    for &cat in &gallery.inspector_tag_category_order {
+        let sample = sample_tags
+            .iter()
+            .find(|(c, _)| *c == cat)
+            .map(|(_, s)| *s)
+            .unwrap_or("tag");
+        let (tbg, tbd, tfg) = chip_tint(cat, gallery, p);
+        tags_preview = tags_preview.child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(p.text_tertiary)
+                        .child(cat.label()),
+                )
+                .child(
+                    div()
+                        .px(px(7.))
+                        .py(px(1.))
+                        .rounded(px(9.))
+                        .bg(tbg)
+                        .border(BORDER)
+                        .border_color(tbd)
+                        .text_size(px(10.))
+                        .text_color(tfg)
+                        .child(sample),
+                ),
+        );
+    }
+
+    let sample_detail_value = |field: InspectorDetailField| -> (&'static str, &'static str) {
+        match field {
+            InspectorDetailField::Filename => ("Filename", "sunset_walk.mp4"),
+            InspectorDetailField::Path => ("Folder / Path", "D:\\Media\\Clips\\sunset_walk.mp4"),
+            InspectorDetailField::Dimensions => ("Dimensions", "1920 × 1080"),
+            InspectorDetailField::FileSize => ("File Size", "12.4 MB"),
+            InspectorDetailField::Format => ("Format", "MP4"),
+            InspectorDetailField::Duration => ("Duration", "0:32"),
+            InspectorDetailField::DateModified => ("Date Modified", "Dec 29, 2026 14:20"),
+            InspectorDetailField::DateTaken => ("Date Taken", "Dec 28, 2026 18:05"),
+            InspectorDetailField::TagSource => ("Tag Source", "Manual, Model"),
+        }
+    };
+
+    let mut details_preview = v_flex()
+        .p(px(9.))
+        .gap(px(4.))
+        .rounded(radius::MEDIUM)
+        .bg(p.tile_bg)
+        .border(BORDER)
+        .border_color(p.border)
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_secondary)
+                .child("Details"),
+        );
+    if gallery.inspector_detail_fields.is_empty() {
+        details_preview = details_preview.child(
+            div()
+                .text_size(px(10.5))
+                .text_color(p.text_tertiary)
+                .child("No detail fields selected"),
+        );
+    } else {
+        for &field in &gallery.inspector_detail_fields {
+            let (k, v) = sample_detail_value(field);
+            details_preview = details_preview.child(
+                h_flex()
+                    .gap(px(6.))
+                    .text_size(px(10.5))
+                    .child(
+                        div()
+                            .w(px(76.))
+                            .flex_shrink_0()
+                            .text_color(p.text_tertiary)
+                            .child(k),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(p.text)
+                            .child(v),
                     ),
             );
         }
-        bar_row = bar_row.child(
+    }
+
+    v_flex()
+        .w(px(292.))
+        .flex_shrink_0()
+        .p(px(12.))
+        .gap(px(9.))
+        .rounded(radius::MEDIUM)
+        .bg(p.sidebar_bg)
+        .border(BORDER)
+        .border_color(p.border)
+        .child(
             div()
-                .size(px(28.))
-                .rounded(radius::SMALL)
-                .bg(p.selection)
-                .border(BORDER)
-                .border_color(p.selection_border)
-                .flex()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_secondary)
+                .child("INSPECTOR"),
+        )
+        .child(media_frame)
+        .child(if summary_parts.is_empty() {
+            div()
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .child("Summary metadata hidden")
+                .into_any_element()
+        } else {
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_secondary)
+                .child(summary_parts.join(" • "))
+                .into_any_element()
+        })
+        .when(!rows.is_empty() || show_more, |d| d.child(qa_preview))
+        .child(tags_preview)
+        .child(
+            h_flex()
+                .p(px(9.))
+                .justify_between()
                 .items_center()
-                .justify_center()
+                .rounded(radius::MEDIUM)
+                .bg(p.tile_bg)
+                .border(BORDER)
+                .border_color(p.border)
                 .child(
-                    Icon::new(IconName::Ellipsis)
-                        .size(icon::XS)
-                        .text_color(p.accent),
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_secondary)
+                        .child("Captions"),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(p.text_tertiary)
+                        .child("+ Add"),
+                ),
+        )
+        .child(details_preview)
+        .into_any_element()
+}
+
+fn render_sidebar_section(
+    shell: &SeiriShell,
+    p: &Palette,
+    cx: &mut Context<SeiriShell>,
+) -> AnyElement {
+    let gallery = &shell.settings.gallery;
+    let is_fill = gallery.inspector_preview_scale == InspectorPreviewScaleMode::Fill;
+    let max_h = gallery.inspector_preview_max_height.clamp(160, 520);
+
+    let preview_card = section_card(
+        "Media Preview",
+        Some("Control image & video framing inside the Inspector".to_string()),
+        p,
+    )
+    .child(
+        h_flex()
+            .gap(px(8.))
+            .items_center()
+            .flex_wrap()
+            .child(
+                div()
+                    .w(px(86.))
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child("Scale mode"),
+            )
+            .children(InspectorPreviewScaleMode::ALL.iter().map(|&mode| {
+                choice_pill(
+                    ("sb-scale", mode as u64),
+                    mode.label(),
+                    gallery.inspector_preview_scale == mode,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.settings.gallery.inspector_preview_scale = mode;
+                        this.persist_settings();
+                        cx.notify();
+                    }),
+                )
+            })),
+    )
+    .child(
+        h_flex()
+            .gap(px(8.))
+            .items_center()
+            .flex_wrap()
+            .when(is_fill, |d| d.opacity(0.42))
+            .child(
+                div()
+                    .w(px(86.))
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child("Max height"),
+            )
+            .child(numeric_slider_control(
+                "sb-max-height",
+                max_h,
+                160,
+                520,
+                10,
+                is_fill,
+                shell.settings_height_slider_bounds.clone(),
+                p,
+                cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                    this.settings_height_slider_dragging = true;
+                    let b = this.settings_height_slider_bounds.get();
+                    if f32::from(b.size.width) > 1.0 {
+                        let t = ((f32::from(ev.position.x - b.left())) / f32::from(b.size.width))
+                            .clamp(0.0, 1.0);
+                        this.settings.gallery.inspector_preview_max_height =
+                            (160.0 + t * 360.0).round() as u32;
+                        cx.notify();
+                    }
+                }),
+                cx.listener(|this, _, _, cx| {
+                    let cur = this.settings.gallery.inspector_preview_max_height;
+                    this.settings.gallery.inspector_preview_max_height =
+                        cur.saturating_sub(10).max(160);
+                    this.persist_settings();
+                    cx.notify();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    let cur = this.settings.gallery.inspector_preview_max_height;
+                    this.settings.gallery.inspector_preview_max_height = (cur + 10).min(520);
+                    this.persist_settings();
+                    cx.notify();
+                }),
+            ))
+            .child(
+                div()
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded(radius::SMALL)
+                    .bg(p.tile_bg)
+                    .border(BORDER)
+                    .border_color(p.border)
+                    .text_xs()
+                    .text_color(p.text)
+                    .child(if is_fill {
+                        "Fill".to_string()
+                    } else {
+                        format!("{max_h} px")
+                    }),
+            ),
+    );
+
+    let summary_card =
+        section_card(
+            "Summary Metadata Line",
+            Some("Choose which fields appear in the compact line below the preview".to_string()),
+            p,
+        )
+        .child(h_flex().gap(px(6.)).flex_wrap().children(
+            InspectorSummaryField::ALL.iter().map(|&field| {
+                let active = gallery.inspector_summary_fields.contains(&field);
+                h_flex()
+                    .id(("sb-sum", field as u64))
+                    .role(Role::CheckBox)
+                    .h(px(28.))
+                    .px(px(10.))
+                    .gap(px(6.))
+                    .items_center()
+                    .rounded(radius::SMALL)
+                    .border(BORDER)
+                    .border_color(if active { p.selection_border } else { p.border })
+                    .bg(if active { p.selection } else { p.tile_bg })
+                    .text_xs()
+                    .text_color(if active { p.accent } else { p.text_secondary })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(if active { p.selection } else { p.hover }))
+                    .child(
+                        Icon::new(if active {
+                            IconName::SquareCheck
+                        } else {
+                            IconName::Square
+                        })
+                        .size(px(13.)),
+                    )
+                    .child(field.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let list = &mut this.settings.gallery.inspector_summary_fields;
+                        if let Some(pos) = list.iter().position(|f| *f == field) {
+                            list.remove(pos);
+                        } else {
+                            let existing = list.clone();
+                            let mut next = Vec::new();
+                            for &f in InspectorSummaryField::ALL {
+                                if f == field || existing.contains(&f) {
+                                    next.push(f);
+                                }
+                            }
+                            *list = next;
+                        }
+                        this.persist_settings();
+                        cx.notify();
+                    }))
+            }),
+        ));
+
+    // Quick Actions multi-row + overflow + hidden editor
+    let rows = &gallery.inspector_action_rows;
+    let row_count = rows.len();
+    let overflow = &gallery.inspector_overflow_actions;
+    let hidden_actions: Vec<QuickAction> = QuickAction::ALL
+        .iter()
+        .copied()
+        .filter(|a| !rows.iter().any(|r| r.contains(a)) && !overflow.contains(a))
+        .collect();
+
+    let mut qa_card = v_flex()
+        .p(px(16.))
+        .gap(px(10.))
+        .rounded(radius::MEDIUM)
+        .bg(p.card_bg)
+        .border(BORDER)
+        .border_color(p.border)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    v_flex()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child("Quick Actions"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .child("Arrange actions across rows (auto-sized to width). Empty ⋯ menu hides automatically."),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .child(action_chip(
+                            "sb-qa-add-row",
+                            "Add Row",
+                            IconName::Plus,
+                            false,
+                            p,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.gallery.inspector_action_rows.push(Vec::new());
+                                this.settings.gallery.sync_inspector_actions_flat();
+                                this.persist_settings();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(icon_action_btn(
+                            "sb-qa-reset",
+                            IconName::RotateCcw,
+                            "Reset Quick Actions to defaults",
+                            false,
+                            false,
+                            p,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.gallery.inspector_action_rows =
+                                    vec![QuickAction::default_inspector()];
+                                this.settings.gallery.inspector_overflow_actions =
+                                    QuickAction::default_inspector_overflow();
+                                this.settings.gallery.sync_inspector_actions_flat();
+                                this.persist_settings();
+                                cx.notify();
+                            }),
+                        )),
                 ),
         );
 
-        let overflow_menu = render_overflow_menu_preview(&pinned, id_prefix);
-
-        // Pinned reorderable chips strip
-        let mut pinned_chips = h_flex().flex_wrap().gap(px(6.));
-        for (ix, &action) in pinned.iter().enumerate() {
-            let can_left = ix > 0;
-            let can_right = ix + 1 < len;
-            pinned_chips = pinned_chips.child(
+    for (row_ix, actions) in rows.iter().enumerate() {
+        let len = actions.len();
+        let mut chips = h_flex().flex_wrap().gap(px(5.));
+        for (col_ix, &action) in actions.iter().enumerate() {
+            let can_left = col_ix > 0;
+            let can_right = col_ix + 1 < len;
+            let can_up = row_ix > 0;
+            let can_down = row_ix + 1 < row_count;
+            let key_base = (row_ix * 100 + col_ix) as u64;
+            chips = chips.child(
                 h_flex()
                     .h(px(26.))
                     .px(px(6.))
-                    .gap(px(4.))
+                    .gap(px(3.))
                     .items_center()
                     .rounded(radius::SMALL)
                     .bg(p.selection)
@@ -1433,250 +2127,1459 @@ fn render_quick_actions_section(
                     )
                     .child(action.label())
                     .when(can_left, |d| {
-                        d.child(
-                            div()
-                                .id((id_prefix, 1000u64 + ix as u64))
-                                .px(px(2.))
-                                .cursor_pointer()
-                                .hover(|s| s.text_color(p.accent))
-                                .child(Icon::new(IconName::ChevronLeft).size(px(11.)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let list = match target {
-                                        TargetBar::Inspector => {
-                                            &mut this.settings.gallery.inspector_actions
-                                        }
-                                        TargetBar::SelectionBar => {
-                                            &mut this.settings.gallery.selection_bar_actions
-                                        }
-                                    };
-                                    if ix > 0 && ix < list.len() {
-                                        list.swap(ix, ix - 1);
-                                        this.persist_settings();
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                    })
-                    .when(can_right, |d| {
-                        d.child(
-                            div()
-                                .id((id_prefix, 2000u64 + ix as u64))
-                                .px(px(2.))
-                                .cursor_pointer()
-                                .hover(|s| s.text_color(p.accent))
-                                .child(Icon::new(IconName::ChevronRight).size(px(11.)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let list = match target {
-                                        TargetBar::Inspector => {
-                                            &mut this.settings.gallery.inspector_actions
-                                        }
-                                        TargetBar::SelectionBar => {
-                                            &mut this.settings.gallery.selection_bar_actions
-                                        }
-                                    };
-                                    if ix + 1 < list.len() {
-                                        list.swap(ix, ix + 1);
-                                        this.persist_settings();
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id((id_prefix, 3000u64 + ix as u64))
-                            .px(px(2.))
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(p.danger))
-                            .child(Icon::new(IconName::X).size(px(11.)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let list = match target {
-                                    TargetBar::Inspector => {
-                                        &mut this.settings.gallery.inspector_actions
-                                    }
-                                    TargetBar::SelectionBar => {
-                                        &mut this.settings.gallery.selection_bar_actions
-                                    }
-                                };
-                                if ix < list.len() {
-                                    list.remove(ix);
+                        d.child(small_icon_step_btn(
+                            ("sb-qa-l", key_base),
+                            IconName::ChevronLeft,
+                            "Move left",
+                            false,
+                            p,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(row) =
+                                    this.settings.gallery.inspector_action_rows.get_mut(row_ix)
+                                    && col_ix > 0
+                                    && col_ix < row.len()
+                                {
+                                    row.swap(col_ix, col_ix - 1);
+                                    this.settings.gallery.sync_inspector_actions_flat();
                                     this.persist_settings();
                                     cx.notify();
                                 }
-                            })),
-                    ),
-            );
-        }
-
-        // Unpinned available actions as compact clickable cards
-        let unpinned: Vec<QuickAction> = QuickAction::ALL
-            .iter()
-            .copied()
-            .filter(|a| !pinned.contains(a))
-            .collect();
-        let mut add_cards = h_flex().flex_wrap().gap(px(6.));
-        for (ix, action) in unpinned.iter().copied().enumerate() {
-            add_cards = add_cards.child(
-                h_flex()
-                    .id((id_prefix, 4000u64 + ix as u64))
-                    .role(Role::Button)
-                    .h(px(28.))
-                    .px(px(9.))
-                    .gap(px(5.))
-                    .items_center()
-                    .rounded(radius::SMALL)
-                    .bg(p.tile_bg)
-                    .border(BORDER)
-                    .border_color(p.border)
-                    .text_xs()
-                    .text_color(p.text_secondary)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(p.hover).text_color(p.text))
-                    .child(Icon::new(IconName::Plus).size(px(11.)).text_color(p.accent))
-                    .child(
-                        Icon::new(crate::quick_actions::action_icon(action))
-                            .size(icon::XS)
-                            .text_color(p.text_secondary),
-                    )
-                    .child(action.label())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let list = match target {
-                            TargetBar::Inspector => &mut this.settings.gallery.inspector_actions,
-                            TargetBar::SelectionBar => {
-                                &mut this.settings.gallery.selection_bar_actions
-                            }
-                        };
-                        if !list.contains(&action) {
-                            list.push(action);
-                            this.persist_settings();
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-
-        v_flex()
-            .p(px(14.))
-            .gap(px(10.))
-            .rounded(radius::MEDIUM)
-            .bg(p.card_bg)
-            .border(BORDER)
-            .border_color(p.border)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        v_flex()
-                            .gap(px(1.))
-                            .child(
-                                h_flex()
-                                    .gap(px(6.))
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text)
-                                            .child(title),
-                                    )
-                                    .when(hidden_by_policy, |d| {
-                                        d.child(small_badge("Hidden when Inspector open", false, p))
-                                    }),
-                            )
-                            .child(div().text_xs().text_color(p.text_secondary).child(subtitle)),
-                    )
-                    .child(icon_action_btn(
-                        (id_prefix, 9999u64),
-                        IconName::RotateCcw,
-                        "Reset to defaults",
-                        false,
+                            }),
+                        ))
+                    })
+                    .when(can_right, |d| {
+                        d.child(small_icon_step_btn(
+                            ("sb-qa-r", key_base),
+                            IconName::ChevronRight,
+                            "Move right",
+                            false,
+                            p,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(row) =
+                                    this.settings.gallery.inspector_action_rows.get_mut(row_ix)
+                                    && col_ix + 1 < row.len()
+                                {
+                                    row.swap(col_ix, col_ix + 1);
+                                    this.settings.gallery.sync_inspector_actions_flat();
+                                    this.persist_settings();
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                    })
+                    .when(can_up, |d| {
+                        d.child(small_icon_step_btn(
+                            ("sb-qa-u", key_base),
+                            IconName::ArrowUp,
+                            "Move to row above",
+                            false,
+                            p,
+                            cx.listener(move |this, _, _, cx| {
+                                let rows = &mut this.settings.gallery.inspector_action_rows;
+                                if row_ix > 0 && row_ix < rows.len() && col_ix < rows[row_ix].len()
+                                {
+                                    let item = rows[row_ix].remove(col_ix);
+                                    rows[row_ix - 1].push(item);
+                                    this.settings.gallery.sync_inspector_actions_flat();
+                                    this.persist_settings();
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                    })
+                    .when(can_down, |d| {
+                        d.child(small_icon_step_btn(
+                            ("sb-qa-d", key_base),
+                            IconName::ArrowDown,
+                            "Move to row below",
+                            false,
+                            p,
+                            cx.listener(move |this, _, _, cx| {
+                                let rows = &mut this.settings.gallery.inspector_action_rows;
+                                if row_ix + 1 < rows.len() && col_ix < rows[row_ix].len() {
+                                    let item = rows[row_ix].remove(col_ix);
+                                    rows[row_ix + 1].push(item);
+                                    this.settings.gallery.sync_inspector_actions_flat();
+                                    this.persist_settings();
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                    })
+                    .child(small_icon_step_btn(
+                        ("sb-qa-ov", key_base),
+                        IconName::Ellipsis,
+                        "Move to ⋯ menu",
                         false,
                         p,
                         cx.listener(move |this, _, _, cx| {
-                            match target {
-                                TargetBar::Inspector => {
-                                    this.settings.gallery.inspector_actions =
-                                        QuickAction::default_inspector();
+                            if let Some(row) =
+                                this.settings.gallery.inspector_action_rows.get_mut(row_ix)
+                                && col_ix < row.len()
+                            {
+                                let item = row.remove(col_ix);
+                                if !this
+                                    .settings
+                                    .gallery
+                                    .inspector_overflow_actions
+                                    .contains(&item)
+                                {
+                                    this.settings.gallery.inspector_overflow_actions.push(item);
                                 }
-                                TargetBar::SelectionBar => {
-                                    this.settings.gallery.selection_bar_actions =
-                                        QuickAction::default_selection_bar();
-                                }
+                                this.settings.gallery.sync_inspector_actions_flat();
+                                this.persist_settings();
+                                cx.notify();
                             }
-                            this.persist_settings();
-                            cx.notify();
+                        }),
+                    ))
+                    .child(small_icon_step_btn(
+                        ("sb-qa-hide", key_base),
+                        IconName::EyeOff,
+                        "Hide action",
+                        true,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(row) =
+                                this.settings.gallery.inspector_action_rows.get_mut(row_ix)
+                                && col_ix < row.len()
+                            {
+                                row.remove(col_ix);
+                                this.settings.gallery.sync_inspector_actions_flat();
+                                this.persist_settings();
+                                cx.notify();
+                            }
                         }),
                     )),
+            );
+        }
+
+        qa_card = qa_card.child(
+            v_flex()
+                .p(px(9.))
+                .gap(px(6.))
+                .rounded(radius::SMALL)
+                .bg(p.tile_bg)
+                .border(BORDER)
+                .border_color(p.border)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_secondary)
+                                .child(format!("Row {}", row_ix + 1)),
+                        )
+                        .when(row_count > 1, |d| {
+                            d.child(
+                                div()
+                                    .id(("sb-qa-rm-row", row_ix as u64))
+                                    .role(Role::Button)
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(radius::SMALL)
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.hover).text_color(p.danger))
+                                    .child("Remove row")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.settings.gallery.inspector_action_rows.len() > 1
+                                            && row_ix
+                                                < this.settings.gallery.inspector_action_rows.len()
+                                        {
+                                            let removed = this
+                                                .settings
+                                                .gallery
+                                                .inspector_action_rows
+                                                .remove(row_ix);
+                                            for item in removed {
+                                                if let Some(first) = this
+                                                    .settings
+                                                    .gallery
+                                                    .inspector_action_rows
+                                                    .first_mut()
+                                                    && !first.contains(&item)
+                                                {
+                                                    first.push(item);
+                                                }
+                                            }
+                                            this.settings.gallery.sync_inspector_actions_flat();
+                                            this.persist_settings();
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        }),
+                )
+                .child(if actions.is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child("Empty row — click + on hidden actions below or move actions down")
+                        .into_any_element()
+                } else {
+                    chips.into_any_element()
+                }),
+        );
+    }
+
+    let ov_len = overflow.len();
+    let mut ov_chips = h_flex().flex_wrap().gap(px(5.));
+    for (ix, &action) in overflow.iter().enumerate() {
+        let can_left = ix > 0;
+        let can_right = ix + 1 < ov_len;
+        ov_chips = ov_chips.child(
+            h_flex()
+                .h(px(26.))
+                .px(px(6.))
+                .gap(px(3.))
+                .items_center()
+                .rounded(radius::SMALL)
+                .bg(p.card_bg)
+                .border(BORDER)
+                .border_color(p.border)
+                .text_xs()
+                .text_color(p.text)
+                .child(
+                    Icon::new(crate::quick_actions::action_icon(action))
+                        .size(px(11.))
+                        .text_color(p.text_secondary),
+                )
+                .child(action.label())
+                .when(can_left, |d| {
+                    d.child(small_icon_step_btn(
+                        ("sb-ov-l", ix as u64),
+                        IconName::ChevronLeft,
+                        "Move left",
+                        false,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            let list = &mut this.settings.gallery.inspector_overflow_actions;
+                            if ix > 0 && ix < list.len() {
+                                list.swap(ix, ix - 1);
+                                this.persist_settings();
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                })
+                .when(can_right, |d| {
+                    d.child(small_icon_step_btn(
+                        ("sb-ov-r", ix as u64),
+                        IconName::ChevronRight,
+                        "Move right",
+                        false,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            let list = &mut this.settings.gallery.inspector_overflow_actions;
+                            if ix + 1 < list.len() {
+                                list.swap(ix, ix + 1);
+                                this.persist_settings();
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                })
+                .child(small_icon_step_btn(
+                    ("sb-ov-torow", ix as u64),
+                    IconName::ArrowUp,
+                    "Move to Row 1",
+                    false,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        let ov = &mut this.settings.gallery.inspector_overflow_actions;
+                        if ix < ov.len() {
+                            let item = ov.remove(ix);
+                            if this.settings.gallery.inspector_action_rows.is_empty() {
+                                this.settings.gallery.inspector_action_rows.push(Vec::new());
+                            }
+                            if let Some(first) =
+                                this.settings.gallery.inspector_action_rows.first_mut()
+                                && !first.contains(&item)
+                            {
+                                first.push(item);
+                            }
+                            this.settings.gallery.sync_inspector_actions_flat();
+                            this.persist_settings();
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .child(small_icon_step_btn(
+                    ("sb-ov-hide", ix as u64),
+                    IconName::EyeOff,
+                    "Hide action",
+                    true,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        let ov = &mut this.settings.gallery.inspector_overflow_actions;
+                        if ix < ov.len() {
+                            ov.remove(ix);
+                            this.persist_settings();
+                            cx.notify();
+                        }
+                    }),
+                )),
+        );
+    }
+
+    qa_card = qa_card.child(
+        v_flex()
+            .p(px(9.))
+            .gap(px(6.))
+            .rounded(radius::SMALL)
+            .bg(p.tile_bg)
+            .border(BORDER)
+            .border_color(p.border)
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_secondary)
+                    .child("⋯ Overflow Menu"),
             )
-            .child({
-                // Live preview box showing bar + open overflow menu cleanly
-                let box_el = v_flex()
-                    .p(px(12.))
-                    .gap(px(8.))
+            .child(if overflow.is_empty() {
+                div()
+                    .text_xs()
+                    .text_color(p.text_tertiary)
+                    .child("Empty — ⋯ button is hidden in the Inspector")
+                    .into_any_element()
+            } else {
+                ov_chips.into_any_element()
+            }),
+    );
+
+    if !hidden_actions.is_empty() {
+        qa_card =
+            qa_card.child(
+                v_flex()
+                    .p(px(9.))
+                    .gap(px(6.))
                     .rounded(radius::SMALL)
-                    .bg(p.content_bg)
+                    .bg(p.tile_bg.opacity(0.65))
                     .border(BORDER)
                     .border_color(p.divider)
-                    .items_end();
-                if target == TargetBar::SelectionBar {
-                    box_el.child(overflow_menu).child(bar_row)
-                } else {
-                    box_el.child(bar_row).child(overflow_menu)
-                }
-            })
-            .child(
-                v_flex()
-                    .gap(px(4.))
                     .child(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_secondary)
-                            .child("Pinned actions (reorder or unpin)"),
+                            .child("Hidden actions"),
                     )
-                    .child(if pinned.is_empty() {
-                        div()
-                            .text_xs()
-                            .text_color(p.text_tertiary)
-                            .child("No actions pinned — all actions appear in ⋯")
-                            .into_any_element()
-                    } else {
-                        pinned_chips.into_any_element()
-                    }),
+                    .child(h_flex().flex_wrap().gap(px(5.)).children(
+                        hidden_actions.into_iter().map(|action| {
+                            h_flex()
+                                .h(px(26.))
+                                .px(px(6.))
+                                .gap(px(4.))
+                                .items_center()
+                                .rounded(radius::SMALL)
+                                .bg(p.card_bg)
+                                .border(BORDER)
+                                .border_color(p.border)
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .child(
+                                    Icon::new(crate::quick_actions::action_icon(action))
+                                        .size(px(11.)),
+                                )
+                                .child(action.label())
+                                .child(small_icon_step_btn(
+                                    ("sb-hid-add", action as u64),
+                                    IconName::Plus,
+                                    "Add to last row",
+                                    false,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if this.settings.gallery.inspector_action_rows.is_empty() {
+                                            this.settings
+                                                .gallery
+                                                .inspector_action_rows
+                                                .push(Vec::new());
+                                        }
+                                        if let Some(last) =
+                                            this.settings.gallery.inspector_action_rows.last_mut()
+                                            && !last.contains(&action)
+                                        {
+                                            last.push(action);
+                                        }
+                                        this.settings.gallery.sync_inspector_actions_flat();
+                                        this.persist_settings();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(small_icon_step_btn(
+                                    ("sb-hid-ov", action as u64),
+                                    IconName::Ellipsis,
+                                    "Add to ⋯ menu",
+                                    false,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if !this
+                                            .settings
+                                            .gallery
+                                            .inspector_overflow_actions
+                                            .contains(&action)
+                                        {
+                                            this.settings
+                                                .gallery
+                                                .inspector_overflow_actions
+                                                .push(action);
+                                            this.persist_settings();
+                                            cx.notify();
+                                        }
+                                    }),
+                                ))
+                        }),
+                    )),
+            );
+    }
+
+    // Tags section: category order + category colors
+    let order = &gallery.inspector_tag_category_order;
+    let order_len = order.len();
+    let editing_cat = shell.settings_tag_color_cat;
+    let mut tags_card = section_card(
+        "Tags Section",
+        Some("Reorder tag categories and customize each category's badge color".to_string()),
+        p,
+    );
+
+    for (ix, &cat) in order.iter().enumerate() {
+        let can_up = ix > 0;
+        let can_down = ix + 1 < order_len;
+        let cat_color = configured_category_color(cat, gallery, p);
+        let has_custom = gallery.tag_category_colors.contains_key(&cat);
+        let is_picking = editing_cat == Some(cat);
+
+        tags_card = tags_card.child(
+            v_flex()
+                .p(px(8.))
+                .gap(px(6.))
+                .rounded(radius::SMALL)
+                .bg(p.tile_bg)
+                .border(BORDER)
+                .border_color(if is_picking {
+                    p.selection_border
+                } else {
+                    p.border
+                })
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .size(px(14.))
+                                        .rounded_full()
+                                        .bg(cat_color)
+                                        .border(BORDER)
+                                        .border_color(p.border),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .child(cat.label()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(4.))
+                                .items_center()
+                                .when(can_up, |d| {
+                                    d.child(small_icon_step_btn(
+                                        ("sb-tag-up", cat as u64),
+                                        IconName::ArrowUp,
+                                        "Move up",
+                                        false,
+                                        p,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let ord = &mut this
+                                                .settings
+                                                .gallery
+                                                .inspector_tag_category_order;
+                                            if ix > 0 && ix < ord.len() {
+                                                ord.swap(ix, ix - 1);
+                                                this.persist_settings();
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ))
+                                })
+                                .when(can_down, |d| {
+                                    d.child(small_icon_step_btn(
+                                        ("sb-tag-dn", cat as u64),
+                                        IconName::ArrowDown,
+                                        "Move down",
+                                        false,
+                                        p,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let ord = &mut this
+                                                .settings
+                                                .gallery
+                                                .inspector_tag_category_order;
+                                            if ix + 1 < ord.len() {
+                                                ord.swap(ix, ix + 1);
+                                                this.persist_settings();
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ))
+                                })
+                                .child(
+                                    h_flex()
+                                        .id(("sb-tag-col", cat as u64))
+                                        .role(Role::Button)
+                                        .h(px(22.))
+                                        .px(px(7.))
+                                        .gap(px(4.))
+                                        .items_center()
+                                        .rounded(radius::SMALL)
+                                        .bg(if is_picking { p.selection } else { p.card_bg })
+                                        .border(BORDER)
+                                        .border_color(if is_picking {
+                                            p.selection_border
+                                        } else {
+                                            p.border
+                                        })
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(p.hover).text_color(p.text))
+                                        .child(Icon::new(IconName::Palette).size(px(11.)))
+                                        .child("Color")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if this.settings_tag_color_cat == Some(cat) {
+                                                this.settings_tag_color_cat = None;
+                                            } else {
+                                                this.settings_tag_color_cat = Some(cat);
+                                                let cur = this
+                                                    .settings
+                                                    .gallery
+                                                    .tag_category_colors
+                                                    .get(&cat)
+                                                    .cloned()
+                                                    .unwrap_or_default();
+                                                this.settings_tag_color_input.update(
+                                                    cx,
+                                                    |s, cx| {
+                                                        s.set_value(&cur, window, cx);
+                                                    },
+                                                );
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(has_custom, |d| {
+                                    d.child(small_icon_step_btn(
+                                        ("sb-tag-rst", cat as u64),
+                                        IconName::RotateCcw,
+                                        "Reset category color",
+                                        false,
+                                        p,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.settings.gallery.tag_category_colors.remove(&cat);
+                                            this.persist_settings();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                }),
+                        ),
+                )
+                .when(is_picking, |d| {
+                    d.child(
+                        v_flex()
+                            .pt(px(4.))
+                            .gap(px(6.))
+                            .child(h_flex().gap(px(6.)).flex_wrap().items_center().children(
+                                TAG_COLOR_SWATCHES.iter().enumerate().map(|(s_ix, &hex)| {
+                                    let swatch_c = themes::parse_hex(hex).unwrap_or(p.accent);
+                                    div()
+                                        .id(("sb-tag-sw", (cat as u64) * 20 + s_ix as u64))
+                                        .role(Role::Button)
+                                        .size(px(20.))
+                                        .rounded_full()
+                                        .bg(swatch_c)
+                                        .border(BORDER)
+                                        .border_color(p.border)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.settings
+                                                .gallery
+                                                .tag_category_colors
+                                                .insert(cat, hex.to_string());
+                                            this.settings_tag_color_input
+                                                .update(cx, |s, cx| s.set_value(hex, window, cx));
+                                            this.persist_settings();
+                                            cx.notify();
+                                        }))
+                                }),
+                            ))
+                            .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(div().w(px(140.)).child(Input::new(
+                                        &shell.settings_tag_color_input,
+                                        accent_input_menu,
+                                    )))
+                                    .child(action_chip(
+                                        ("sb-tag-hex-apply", cat as u64),
+                                        "Apply",
+                                        IconName::Check,
+                                        false,
+                                        p,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let val = this
+                                                .settings_tag_color_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_string();
+                                            if let Some(rgb24) =
+                                                seiri_ui::accent::parse_hex_rgb(&val)
+                                            {
+                                                let norm = seiri_ui::accent::to_hex_rgb(rgb24);
+                                                this.settings
+                                                    .gallery
+                                                    .tag_category_colors
+                                                    .insert(cat, norm);
+                                                this.persist_settings();
+                                                cx.notify();
+                                            } else {
+                                                this.status_notice = Some(
+                                                    "Enter a valid #RRGGBB hex color".to_string(),
+                                                );
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )),
+                            ),
+                    )
+                }),
+        );
+    }
+
+    let details_card = section_card(
+        "Details Section",
+        Some("Choose which information fields appear in the Inspector's Details card".to_string()),
+        p,
+    )
+    .child(
+        h_flex()
+            .gap(px(6.))
+            .flex_wrap()
+            .children(InspectorDetailField::ALL.iter().map(|&field| {
+                let active = gallery.inspector_detail_fields.contains(&field);
+                h_flex()
+                    .id(("sb-det", field as u64))
+                    .role(Role::CheckBox)
+                    .h(px(28.))
+                    .px(px(10.))
+                    .gap(px(6.))
+                    .items_center()
+                    .rounded(radius::SMALL)
+                    .border(BORDER)
+                    .border_color(if active { p.selection_border } else { p.border })
+                    .bg(if active { p.selection } else { p.tile_bg })
+                    .text_xs()
+                    .text_color(if active { p.accent } else { p.text_secondary })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(if active { p.selection } else { p.hover }))
+                    .child(
+                        Icon::new(if active {
+                            IconName::SquareCheck
+                        } else {
+                            IconName::Square
+                        })
+                        .size(px(13.)),
+                    )
+                    .child(field.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let list = &mut this.settings.gallery.inspector_detail_fields;
+                        if let Some(pos) = list.iter().position(|f| *f == field) {
+                            list.remove(pos);
+                        } else {
+                            let existing = list.clone();
+                            let mut next = Vec::new();
+                            for &f in InspectorDetailField::ALL {
+                                if f == field || existing.contains(&f) {
+                                    next.push(f);
+                                }
+                            }
+                            *list = next;
+                        }
+                        this.persist_settings();
+                        cx.notify();
+                    }))
+            })),
+    );
+
+    h_flex()
+        .max_w(px(880.))
+        .gap(px(18.))
+        .items_start()
+        .child(render_inspector_live_preview(gallery, p))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(12.))
+                .child(preview_card)
+                .child(summary_card)
+                .child(qa_card)
+                .child(tags_card)
+                .child(details_card),
+        )
+        .into_any_element()
+}
+
+fn render_floating_bar_preview(gallery: &GallerySettings, p: &Palette) -> AnyElement {
+    let bar_bg = floating_bar_bg_color(&gallery.floating_bar_bg, p);
+    let icon_bg = gallery.floating_bar_icon_bg;
+    let show_more = !gallery.selection_bar_overflow_actions.is_empty();
+    let hidden_by_policy = gallery.when_inspector_open == InspectorActionBarMode::HideFloatingBar;
+
+    let tile_block = |h: f32| {
+        div()
+            .w_full()
+            .h(px(h))
+            .rounded(radius::SMALL)
+            .bg(p.hover.opacity(0.6))
+            .border(BORDER)
+            .border_color(p.divider.opacity(0.6))
+    };
+
+    let backdrop_grid = h_flex()
+        .size_full()
+        .p(px(10.))
+        .gap(px(8.))
+        .items_start()
+        .child(
+            v_flex()
+                .flex_1()
+                .gap(px(8.))
+                .child(tile_block(56.))
+                .child(tile_block(82.)),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .gap(px(8.))
+                .child(tile_block(78.))
+                .child(tile_block(64.)),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .gap(px(8.))
+                .child(tile_block(48.))
+                .child(tile_block(92.)),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .gap(px(8.))
+                .child(tile_block(72.))
+                .child(tile_block(68.)),
+        );
+
+    let mut bar = h_flex()
+        .px(px(10.))
+        .py(px(5.))
+        .gap(px(4.))
+        .items_center()
+        .rounded(radius::MEDIUM)
+        .bg(bar_bg)
+        .border(BORDER)
+        .border_color(p.border)
+        .shadow_md()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.accent)
+                .px(px(4.))
+                .child("1 selected"),
+        )
+        .child(div().w(px(1.)).h(px(18.)).mx(px(2.)).bg(p.divider));
+
+    for &action in &gallery.selection_bar_actions {
+        let danger = matches!(
+            action,
+            QuickAction::MoveToTrash | QuickAction::DeletePermanently
+        );
+        bar = bar.child(
+            h_flex()
+                .size(px(30.))
+                .justify_center()
+                .items_center()
+                .rounded(radius::SMALL)
+                .when(icon_bg, |d| {
+                    d.border(BORDER).border_color(p.border).bg(p.tile_bg)
+                })
+                .child(
+                    Icon::new(crate::quick_actions::action_icon(action))
+                        .size(icon::SM)
+                        .text_color(if danger { p.danger } else { p.text }),
+                ),
+        );
+    }
+
+    if show_more {
+        bar = bar.child(
+            h_flex()
+                .size(px(30.))
+                .justify_center()
+                .items_center()
+                .rounded(radius::SMALL)
+                .when(icon_bg, |d| {
+                    d.border(BORDER).border_color(p.border).bg(p.tile_bg)
+                })
+                .child(
+                    Icon::new(IconName::Ellipsis)
+                        .size(icon::SM)
+                        .text_color(p.text_secondary),
+                ),
+        );
+    }
+
+    bar = bar
+        .child(div().w(px(1.)).h(px(18.)).mx(px(2.)).bg(p.divider))
+        .child(
+            h_flex()
+                .size(px(28.))
+                .justify_center()
+                .items_center()
+                .rounded(radius::SMALL)
+                .child(
+                    Icon::new(IconName::X)
+                        .size(icon::XS)
+                        .text_color(p.text_secondary),
+                ),
+        );
+
+    div()
+        .relative()
+        .w_full()
+        .h(px(188.))
+        .rounded(radius::MEDIUM)
+        .overflow_hidden()
+        .bg(p.content_bg)
+        .border(BORDER)
+        .border_color(p.border)
+        .child(backdrop_grid)
+        .when(hidden_by_policy, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(10.))
+                    .right(px(10.))
+                    .child(small_badge("Hidden when Inspector open", false, p)),
             )
-            .when(!unpinned.is_empty(), |d| {
-                d.child(
+        })
+        .child(
+            div()
+                .absolute()
+                .bottom(px(22.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(bar),
+        )
+        .into_any_element()
+}
+
+fn render_floating_bar_section(
+    shell: &SeiriShell,
+    p: &Palette,
+    cx: &mut Context<SeiriShell>,
+) -> AnyElement {
+    let gallery = &shell.settings.gallery;
+    let mode = gallery.when_inspector_open;
+    let main_actions = &gallery.selection_bar_actions;
+    let overflow_actions = &gallery.selection_bar_overflow_actions;
+    let hidden_actions: Vec<QuickAction> = QuickAction::ALL
+        .iter()
+        .copied()
+        .filter(|a| !main_actions.contains(a) && !overflow_actions.contains(a))
+        .collect();
+
+    let preview_card = section_card(
+        "Floating Action Bar Preview",
+        Some("Live preview of the selection bar centered over the gallery".to_string()),
+        p,
+    )
+    .child(render_floating_bar_preview(gallery, p));
+
+    let policy_card = section_card(
+        "When Sidebar is Open",
+        Some("Avoid duplicate action rows while both an item is selected and the Inspector is visible".to_string()),
+        p,
+    )
+    .child(h_flex().gap(px(8.)).flex_wrap().children(
+        InspectorActionBarMode::ALL.iter().map(|&opt| {
+            choice_pill(
+                ("fb-when-insp", opt as u64),
+                opt.label(),
+                mode == opt,
+                p,
+                cx.listener(move |this, _, _, cx| {
+                    this.settings.gallery.when_inspector_open = opt;
+                    this.persist_settings();
+                    cx.notify();
+                }),
+            )
+        }),
+    ));
+
+    let main_len = main_actions.len();
+    let mut main_chips = h_flex().flex_wrap().gap(px(5.));
+    for (ix, &action) in main_actions.iter().enumerate() {
+        let can_left = ix > 0;
+        let can_right = ix + 1 < main_len;
+        main_chips = main_chips.child(
+            h_flex()
+                .h(px(26.))
+                .px(px(6.))
+                .gap(px(3.))
+                .items_center()
+                .rounded(radius::SMALL)
+                .bg(p.selection)
+                .border(BORDER)
+                .border_color(p.selection_border)
+                .text_xs()
+                .text_color(p.text)
+                .child(
+                    Icon::new(crate::quick_actions::action_icon(action))
+                        .size(px(11.))
+                        .text_color(p.accent),
+                )
+                .child(action.label())
+                .when(can_left, |d| {
+                    d.child(small_icon_step_btn(
+                        ("fb-main-l", ix as u64),
+                        IconName::ChevronLeft,
+                        "Move left",
+                        false,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            let list = &mut this.settings.gallery.selection_bar_actions;
+                            if ix > 0 && ix < list.len() {
+                                list.swap(ix, ix - 1);
+                                this.persist_settings();
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                })
+                .when(can_right, |d| {
+                    d.child(small_icon_step_btn(
+                        ("fb-main-r", ix as u64),
+                        IconName::ChevronRight,
+                        "Move right",
+                        false,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            let list = &mut this.settings.gallery.selection_bar_actions;
+                            if ix + 1 < list.len() {
+                                list.swap(ix, ix + 1);
+                                this.persist_settings();
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                })
+                .child(small_icon_step_btn(
+                    ("fb-main-ov", ix as u64),
+                    IconName::Ellipsis,
+                    "Move to ⋯ menu",
+                    false,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        let main = &mut this.settings.gallery.selection_bar_actions;
+                        if ix < main.len() {
+                            let item = main.remove(ix);
+                            if !this
+                                .settings
+                                .gallery
+                                .selection_bar_overflow_actions
+                                .contains(&item)
+                            {
+                                this.settings
+                                    .gallery
+                                    .selection_bar_overflow_actions
+                                    .push(item);
+                            }
+                            this.persist_settings();
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .child(small_icon_step_btn(
+                    ("fb-main-hide", ix as u64),
+                    IconName::EyeOff,
+                    "Hide action",
+                    true,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        let main = &mut this.settings.gallery.selection_bar_actions;
+                        if ix < main.len() {
+                            main.remove(ix);
+                            this.persist_settings();
+                            cx.notify();
+                        }
+                    }),
+                )),
+        );
+    }
+
+    let ov_len = overflow_actions.len();
+    let mut ov_chips = h_flex().flex_wrap().gap(px(5.));
+    for (ix, &action) in overflow_actions.iter().enumerate() {
+        let can_left = ix > 0;
+        let can_right = ix + 1 < ov_len;
+        ov_chips = ov_chips.child(
+            h_flex()
+                .h(px(26.))
+                .px(px(6.))
+                .gap(px(3.))
+                .items_center()
+                .rounded(radius::SMALL)
+                .bg(p.card_bg)
+                .border(BORDER)
+                .border_color(p.border)
+                .text_xs()
+                .text_color(p.text)
+                .child(
+                    Icon::new(crate::quick_actions::action_icon(action))
+                        .size(px(11.))
+                        .text_color(p.text_secondary),
+                )
+                .child(action.label())
+                .when(can_left, |d| {
+                    d.child(small_icon_step_btn(
+                        ("fb-ov-l", ix as u64),
+                        IconName::ChevronLeft,
+                        "Move left",
+                        false,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            let list = &mut this.settings.gallery.selection_bar_overflow_actions;
+                            if ix > 0 && ix < list.len() {
+                                list.swap(ix, ix - 1);
+                                this.persist_settings();
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                })
+                .when(can_right, |d| {
+                    d.child(small_icon_step_btn(
+                        ("fb-ov-r", ix as u64),
+                        IconName::ChevronRight,
+                        "Move right",
+                        false,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            let list = &mut this.settings.gallery.selection_bar_overflow_actions;
+                            if ix + 1 < list.len() {
+                                list.swap(ix, ix + 1);
+                                this.persist_settings();
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                })
+                .child(small_icon_step_btn(
+                    ("fb-ov-main", ix as u64),
+                    IconName::ArrowUp,
+                    "Move to Main bar",
+                    false,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        let ov = &mut this.settings.gallery.selection_bar_overflow_actions;
+                        if ix < ov.len() {
+                            let item = ov.remove(ix);
+                            if !this.settings.gallery.selection_bar_actions.contains(&item) {
+                                this.settings.gallery.selection_bar_actions.push(item);
+                            }
+                            this.persist_settings();
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .child(small_icon_step_btn(
+                    ("fb-ov-hide", ix as u64),
+                    IconName::EyeOff,
+                    "Hide action",
+                    true,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        let ov = &mut this.settings.gallery.selection_bar_overflow_actions;
+                        if ix < ov.len() {
+                            ov.remove(ix);
+                            this.persist_settings();
+                            cx.notify();
+                        }
+                    }),
+                )),
+        );
+    }
+
+    let mut actions_card = v_flex()
+        .p(px(16.))
+        .gap(px(10.))
+        .rounded(radius::MEDIUM)
+        .bg(p.card_bg)
+        .border(BORDER)
+        .border_color(p.border)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(
                     v_flex()
-                        .gap(px(4.))
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child("Actions & Order"),
+                        )
                         .child(
                             div()
                                 .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_secondary)
-                                .child("Available actions (click to pin)"),
-                        )
-                        .child(add_cards),
+                                .child("Assign actions to the Main bar, ⋯ menu, or hide them. Empty ⋯ menu hides automatically."),
+                        ),
                 )
-            })
-    };
+                .child(icon_action_btn(
+                    "fb-qa-reset",
+                    IconName::RotateCcw,
+                    "Reset Floating Bar actions to defaults",
+                    false,
+                    false,
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        this.settings.gallery.selection_bar_actions =
+                            QuickAction::default_selection_bar();
+                        this.settings.gallery.selection_bar_overflow_actions =
+                            QuickAction::default_selection_bar_overflow();
+                        this.persist_settings();
+                        cx.notify();
+                    }),
+                )),
+        )
+        .child(
+            v_flex()
+                .p(px(10.))
+                .gap(px(6.))
+                .rounded(radius::SMALL)
+                .bg(p.tile_bg)
+                .border(BORDER)
+                .border_color(p.border)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_secondary)
+                        .child("Main Bar"),
+                )
+                .child(if main_actions.is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child("No actions on Main Bar")
+                        .into_any_element()
+                } else {
+                    main_chips.into_any_element()
+                }),
+        )
+        .child(
+            v_flex()
+                .p(px(10.))
+                .gap(px(6.))
+                .rounded(radius::SMALL)
+                .bg(p.tile_bg)
+                .border(BORDER)
+                .border_color(p.border)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_secondary)
+                        .child("⋯ Overflow Menu"),
+                )
+                .child(if overflow_actions.is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child("Empty — ⋯ button is hidden on the Floating Bar")
+                        .into_any_element()
+                } else {
+                    ov_chips.into_any_element()
+                }),
+        );
+
+    if !hidden_actions.is_empty() {
+        actions_card =
+            actions_card.child(
+                v_flex()
+                    .p(px(10.))
+                    .gap(px(6.))
+                    .rounded(radius::SMALL)
+                    .bg(p.tile_bg.opacity(0.65))
+                    .border(BORDER)
+                    .border_color(p.divider)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child("Hidden actions"),
+                    )
+                    .child(h_flex().flex_wrap().gap(px(5.)).children(
+                        hidden_actions.into_iter().map(|action| {
+                            h_flex()
+                                .h(px(26.))
+                                .px(px(6.))
+                                .gap(px(4.))
+                                .items_center()
+                                .rounded(radius::SMALL)
+                                .bg(p.card_bg)
+                                .border(BORDER)
+                                .border_color(p.border)
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .child(
+                                    Icon::new(crate::quick_actions::action_icon(action))
+                                        .size(px(11.)),
+                                )
+                                .child(action.label())
+                                .child(small_icon_step_btn(
+                                    ("fb-hid-main", action as u64),
+                                    IconName::Plus,
+                                    "Add to Main bar",
+                                    false,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if !this
+                                            .settings
+                                            .gallery
+                                            .selection_bar_actions
+                                            .contains(&action)
+                                        {
+                                            this.settings
+                                                .gallery
+                                                .selection_bar_actions
+                                                .push(action);
+                                            this.persist_settings();
+                                            cx.notify();
+                                        }
+                                    }),
+                                ))
+                                .child(small_icon_step_btn(
+                                    ("fb-hid-ov", action as u64),
+                                    IconName::Ellipsis,
+                                    "Add to ⋯ menu",
+                                    false,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if !this
+                                            .settings
+                                            .gallery
+                                            .selection_bar_overflow_actions
+                                            .contains(&action)
+                                        {
+                                            this.settings
+                                                .gallery
+                                                .selection_bar_overflow_actions
+                                                .push(action);
+                                            this.persist_settings();
+                                            cx.notify();
+                                        }
+                                    }),
+                                ))
+                        }),
+                    )),
+            );
+    }
+
+    let bg_card = section_card(
+        "Bar Background & Icon Style",
+        Some(
+            "Customize the floating bar's background color and whether icons show a button box"
+                .to_string(),
+        ),
+        p,
+    )
+    .child(
+        h_flex()
+            .gap(px(8.))
+            .flex_wrap()
+            .items_center()
+            .child(
+                div()
+                    .w(px(120.))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_secondary)
+                    .child("Bar background"),
+            )
+            .children(
+                FloatingBarBg::PRESETS
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, preset)| {
+                        let selected = gallery.floating_bar_bg == *preset;
+                        let preset_clone = preset.clone();
+                        choice_pill(
+                            ("fb-bg-preset", ix as u64),
+                            preset.label(),
+                            selected,
+                            p,
+                            cx.listener(move |this, _, window, cx| {
+                                this.settings.gallery.floating_bar_bg = preset_clone.clone();
+                                this.settings_floating_bg_input
+                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                this.persist_settings();
+                                cx.notify();
+                            }),
+                        )
+                    }),
+            ),
+    )
+    .child(
+        h_flex()
+            .gap(px(8.))
+            .flex_wrap()
+            .items_center()
+            .child(div().w(px(120.)))
+            .children(FLOATING_BG_SWATCHES.iter().enumerate().map(|(ix, &hex)| {
+                let swatch_c = themes::parse_hex(hex).unwrap_or(p.card_bg);
+                let active = matches!(
+                    &gallery.floating_bar_bg,
+                    FloatingBarBg::Custom(cur) if cur.eq_ignore_ascii_case(hex)
+                );
+                div()
+                    .id(("fb-bg-sw", ix as u64))
+                    .role(Role::Button)
+                    .size(px(22.))
+                    .rounded_full()
+                    .bg(swatch_c)
+                    .border(if active { px(2.) } else { BORDER })
+                    .border_color(if active { p.accent } else { p.border })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.settings.gallery.floating_bar_bg =
+                            FloatingBarBg::Custom(hex.to_string());
+                        this.settings_floating_bg_input
+                            .update(cx, |s, cx| s.set_value(hex, window, cx));
+                        this.persist_settings();
+                        cx.notify();
+                    }))
+            }))
+            .child(div().w(px(150.)).child(Input::new(
+                &shell.settings_floating_bg_input,
+                accent_input_menu,
+            )))
+            .child(action_chip(
+                "fb-bg-apply",
+                "Apply",
+                IconName::Check,
+                false,
+                p,
+                cx.listener(|this, _, _, cx| {
+                    let val = this
+                        .settings_floating_bg_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .to_string();
+                    if themes::parse_hex(&val).is_some() {
+                        this.settings.gallery.floating_bar_bg = FloatingBarBg::Custom(val);
+                        this.persist_settings();
+                        cx.notify();
+                    } else {
+                        this.status_notice =
+                            Some("Enter a valid #RRGGBB or #RRGGBBAA hex color".to_string());
+                        cx.notify();
+                    }
+                }),
+            ))
+            .child(action_chip(
+                "fb-bg-reset",
+                "Reset",
+                IconName::RotateCcw,
+                false,
+                p,
+                cx.listener(|this, _, window, cx| {
+                    this.settings.gallery.floating_bar_bg = FloatingBarBg::DefaultSurface;
+                    this.settings_floating_bg_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    this.persist_settings();
+                    cx.notify();
+                }),
+            )),
+    )
+    .child(div().w_full().h(px(1.)).bg(p.divider))
+    .child(
+        h_flex()
+            .gap(px(8.))
+            .flex_wrap()
+            .items_center()
+            .child(
+                div()
+                    .w(px(120.))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_secondary)
+                    .child("Icon background"),
+            )
+            .child(choice_pill(
+                "fb-icon-bg-none",
+                "None (Default)",
+                !gallery.floating_bar_icon_bg,
+                p,
+                cx.listener(|this, _, _, cx| {
+                    this.settings.gallery.floating_bar_icon_bg = false;
+                    this.persist_settings();
+                    cx.notify();
+                }),
+            ))
+            .child(choice_pill(
+                "fb-icon-bg-box",
+                "Button Box",
+                gallery.floating_bar_icon_bg,
+                p,
+                cx.listener(|this, _, _, cx| {
+                    this.settings.gallery.floating_bar_icon_bg = true;
+                    this.persist_settings();
+                    cx.notify();
+                }),
+            )),
+    );
 
     v_flex()
-        .max_w(px(740.))
+        .max_w(px(760.))
         .gap(px(14.))
+        .child(preview_card)
         .child(policy_card)
-        .child(render_bar_preview_panel(
-            TargetBar::Inspector,
-            "Inspector Quick Actions",
-            "Shown inside the right Inspector sidebar",
-            inspector_actions,
-        ))
-        .child(render_bar_preview_panel(
-            TargetBar::SelectionBar,
-            "Floating Selection Bar",
-            "Shown over the gallery bottom center when items are selected",
-            floating_actions,
-        ))
+        .child(actions_card)
+        .child(bg_card)
         .into_any_element()
 }
 
@@ -4179,17 +6082,25 @@ fn theme_swatch_card(
 ) -> AnyElement {
     let hover = p.tile_hover;
     let name: gpui::SharedString = name.into();
-    let dots = [tp.window_bg, tp.sidebar_bg, tp.content_bg, tp.accent];
+    let dots = [tp.window_bg, tp.card_bg, tp.accent];
 
-    h_flex()
+    v_flex()
         .id(id)
         .role(Role::Button)
-        .h(px(34.))
+        .flex_1()
+        .min_w_0()
+        .h(px(74.))
         .px(px(10.))
+        .py(px(10.))
         .gap(px(8.))
         .items_center()
-        .rounded(radius::SMALL)
-        .border(if previewed { px(1.5) } else { BORDER })
+        .justify_center()
+        .rounded(radius::MEDIUM)
+        .border(if previewed || committed {
+            px(1.5)
+        } else {
+            BORDER
+        })
         .border_color(if previewed {
             p.accent
         } else if committed {
@@ -4202,35 +6113,46 @@ fn theme_swatch_card(
         .hover(move |s| s.bg(if previewed { p.selection } else { hover }))
         .child(
             h_flex()
-                .gap(px(3.))
                 .items_center()
-                .children(dots.into_iter().map(|c| {
+                .justify_center()
+                .children(dots.into_iter().enumerate().map(|(ix, c)| {
                     div()
-                        .size(px(10.))
+                        .size(px(20.))
+                        .when(ix > 0, |d| d.ml(px(-6.)))
                         .rounded_full()
                         .bg(c)
-                        .border(BORDER)
-                        .border_color(p.border)
+                        .border(px(1.5))
+                        .border_color(p.card_bg)
                 })),
         )
         .child(
-            div()
-                .text_xs()
-                .font_weight(if previewed || committed {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if previewed { p.accent } else { p.text })
-                .child(name),
+            h_flex()
+                .w_full()
+                .gap(px(4.))
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(if previewed || committed {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if previewed { p.accent } else { p.text })
+                        .child(name),
+                )
+                .when(committed, |d| {
+                    d.child(
+                        div().flex_shrink_0().child(
+                            Icon::new(IconName::Check)
+                                .size(px(11.))
+                                .text_color(p.accent),
+                        ),
+                    )
+                }),
         )
-        .when(committed, |d| {
-            d.child(
-                Icon::new(IconName::Check)
-                    .size(px(11.))
-                    .text_color(p.accent),
-            )
-        })
         .on_click(on_click)
         .into_any_element()
 }
@@ -4252,11 +6174,13 @@ fn render_unified_theme_preview(
     } else {
         tp.divider
     };
-    let tile_r = (gallery.tile_corner_radius.px_value() * 0.65).max(0.0);
+    let tile_r = (gallery.tile_corner_radius_px() * 0.65).max(0.0);
+
+    let tile_colors = [0x8EC7CB_u32, 0xC6D790, 0x622426, 0x3D234E];
 
     v_flex()
-        .w_full()
-        .h(px(214.))
+        .w(px(440.))
+        .h(px(206.))
         .rounded(radius::MEDIUM)
         .border(BORDER)
         .border_color(tp.border)
@@ -4265,7 +6189,7 @@ fn render_unified_theme_preview(
         .child(
             // Title bar with rounded active tab + theme/backdrop pill + window buttons
             h_flex()
-                .h(px(28.))
+                .h(px(26.))
                 .px(px(10.))
                 .gap(px(8.))
                 .items_center()
@@ -4274,18 +6198,18 @@ fn render_unified_theme_preview(
                 .border_color(tp.divider)
                 .child(
                     h_flex()
-                        .h(px(20.))
-                        .px(px(8.))
-                        .gap(px(5.))
+                        .h(px(18.))
+                        .px(px(7.))
+                        .gap(px(4.))
                         .items_center()
                         .rounded(radius::SMALL)
                         .bg(tp.tab_active)
                         .border(BORDER)
                         .border_color(tp.border)
-                        .child(div().size(px(7.)).rounded_full().bg(tp.accent))
+                        .child(div().size(px(6.)).rounded_full().bg(tp.accent))
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(9.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(tp.text)
                                 .child("All Media"),
@@ -4293,31 +6217,30 @@ fn render_unified_theme_preview(
                 )
                 .child(
                     div()
-                        .px(px(7.))
-                        .py(px(2.))
+                        .px(px(6.))
+                        .py(px(1.))
                         .rounded(px(4.))
                         .bg(tp.tile_bg)
-                        .text_size(px(10.))
+                        .text_size(px(9.))
                         .text_color(tp.text_secondary)
                         .child(format!("{theme_label} · {}", backdrop.display_name())),
                 )
                 .child(div().flex_1())
                 .child(
                     h_flex()
-                        .gap(px(6.))
+                        .gap(px(5.))
                         .items_center()
-                        .child(div().w(px(8.)).h(px(1.5)).bg(tp.text_tertiary))
+                        .child(div().w(px(7.)).h(px(1.5)).bg(tp.text_tertiary))
                         .child(
                             div()
-                                .size(px(7.))
+                                .size(px(6.))
                                 .border(BORDER)
                                 .border_color(tp.text_tertiary),
                         )
-                        .child(div().size(px(7.)).rounded_full().bg(tp.text_tertiary)),
+                        .child(div().size(px(6.)).rounded_full().bg(tp.text_tertiary)),
                 ),
         )
         .child(
-            // Main split: sidebar + inset rounded content pane + bottom activity bar
             h_flex()
                 .flex_1()
                 .min_h_0()
@@ -4326,7 +6249,7 @@ fn render_unified_theme_preview(
                 .child(
                     // Left sidebar
                     v_flex()
-                        .w(px(120.))
+                        .w(px(108.))
                         .h_full()
                         .p(px(6.))
                         .gap(px(4.))
@@ -4334,7 +6257,7 @@ fn render_unified_theme_preview(
                         .bg(tp.sidebar_bg)
                         .child(
                             h_flex()
-                                .h(px(20.))
+                                .h(px(18.))
                                 .px(px(6.))
                                 .gap(px(5.))
                                 .items_center()
@@ -4342,10 +6265,10 @@ fn render_unified_theme_preview(
                                 .bg(tp.selection)
                                 .border(BORDER)
                                 .border_color(tp.selection_border)
-                                .child(div().size(px(6.)).rounded_full().bg(tp.accent))
+                                .child(div().size(px(5.)).rounded_full().bg(tp.accent))
                                 .child(
                                     div()
-                                        .text_size(px(10.))
+                                        .text_size(px(9.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(tp.text)
                                         .child("All Media"),
@@ -4353,37 +6276,37 @@ fn render_unified_theme_preview(
                         )
                         .child(
                             h_flex()
-                                .h(px(18.))
+                                .h(px(16.))
                                 .px(px(6.))
                                 .gap(px(5.))
                                 .items_center()
-                                .child(div().size(px(5.)).rounded_full().bg(tp.text_tertiary))
+                                .child(div().size(px(4.5)).rounded_full().bg(tp.text_tertiary))
                                 .child(
                                     div()
-                                        .text_size(px(10.))
+                                        .text_size(px(9.5))
                                         .text_color(tp.text_secondary)
                                         .child("Favorites"),
                                 ),
                         )
                         .child(
                             h_flex()
-                                .h(px(18.))
+                                .h(px(16.))
                                 .px(px(6.))
                                 .gap(px(5.))
                                 .items_center()
-                                .child(div().size(px(5.)).rounded_full().bg(tp.text_tertiary))
+                                .child(div().size(px(4.5)).rounded_full().bg(tp.text_tertiary))
                                 .child(
                                     div()
-                                        .text_size(px(10.))
+                                        .text_size(px(9.5))
                                         .text_color(tp.text_secondary)
-                                        .child("Tagging"),
+                                        .child("Tags"),
                                 ),
                         )
                         .child(div().h(px(1.)).my(px(2.)).bg(tp.divider))
                         .child(
                             div()
                                 .px(px(4.))
-                                .text_size(px(9.))
+                                .text_size(px(8.5))
                                 .text_color(tp.text_tertiary)
                                 .child("FOLDERS"),
                         )
@@ -4392,17 +6315,17 @@ fn render_unified_theme_preview(
                                 .px(px(6.))
                                 .gap(px(4.))
                                 .items_center()
-                                .child(div().size(px(5.)).rounded(px(1.)).bg(tp.accent))
+                                .child(div().size(px(4.5)).rounded(px(1.)).bg(tp.accent))
                                 .child(
                                     div()
-                                        .text_size(px(10.))
+                                        .text_size(px(9.5))
                                         .text_color(tp.text_secondary)
                                         .child("Art Dump"),
                                 ),
                         ),
                 )
                 .child(
-                    // Inset rounded main content pane
+                    // Main gallery pane
                     v_flex()
                         .flex_1()
                         .min_w_0()
@@ -4413,9 +6336,8 @@ fn render_unified_theme_preview(
                         .bg(tp.content_bg)
                         .overflow_hidden()
                         .child(
-                            // Command bar
                             h_flex()
-                                .h(px(28.))
+                                .h(px(26.))
                                 .px(px(8.))
                                 .gap(px(6.))
                                 .items_center()
@@ -4425,20 +6347,20 @@ fn render_unified_theme_preview(
                                 .child(
                                     h_flex()
                                         .flex_1()
-                                        .h(px(18.))
+                                        .h(px(16.))
                                         .px(px(6.))
                                         .items_center()
                                         .rounded(px(4.))
                                         .bg(tp.card_bg)
                                         .border(BORDER)
                                         .border_color(tp.border)
-                                        .text_size(px(9.5))
+                                        .text_size(px(9.))
                                         .text_color(tp.text_tertiary)
                                         .child("Search tags..."),
                                 )
                                 .child(
                                     div()
-                                        .h(px(18.))
+                                        .h(px(16.))
                                         .px(px(6.))
                                         .flex()
                                         .items_center()
@@ -4446,57 +6368,30 @@ fn render_unified_theme_preview(
                                         .bg(tp.tile_bg)
                                         .border(BORDER)
                                         .border_color(tp.border)
-                                        .text_size(px(9.5))
+                                        .text_size(px(9.))
                                         .text_color(tp.text_secondary)
-                                        .child("Grid"),
+                                        .child("River"),
                                 ),
                         )
                         .child(
-                            // Gallery tiles grid
                             h_flex()
                                 .flex_1()
-                                .p(px(8.))
-                                .gap(px(6.))
-                                .items_stretch()
-                                .child(
+                                .p(px(10.))
+                                .gap(px(8.))
+                                .items_center()
+                                .children(tile_colors.into_iter().enumerate().map(|(ix, hex)| {
                                     div()
                                         .flex_1()
+                                        .h(px(84.))
                                         .rounded(px(tile_r))
-                                        .bg(tp.selection)
-                                        .border(px(1.5))
-                                        .border_color(tp.accent)
-                                        .p(px(4.))
-                                        .child(div().size(px(10.)).rounded_full().bg(tp.accent)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .rounded(px(tile_r))
-                                        .bg(tp.card_bg)
-                                        .border(BORDER)
-                                        .border_color(tp.border),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .rounded(px(tile_r))
-                                        .bg(tp.tile_bg)
-                                        .border(BORDER)
-                                        .border_color(tp.border),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .rounded(px(tile_r))
-                                        .bg(tp.tile_hover)
-                                        .border(BORDER)
-                                        .border_color(tp.border),
-                                ),
+                                        .bg(rgb(hex))
+                                        .border(if ix == 0 { px(1.5) } else { BORDER })
+                                        .border_color(if ix == 0 { tp.accent } else { tp.border })
+                                })),
                         )
                         .child(
-                            // Bottom activity bar
                             h_flex()
-                                .h(px(20.))
+                                .h(px(18.))
                                 .px(px(8.))
                                 .justify_between()
                                 .items_center()
@@ -4505,35 +6400,12 @@ fn render_unified_theme_preview(
                                 .border_color(tp.divider)
                                 .child(
                                     div()
-                                        .text_size(px(9.))
+                                        .text_size(px(8.5))
                                         .text_color(tp.text_secondary)
                                         .child("14,768 items"),
                                 )
                                 .child(
-                                    h_flex()
-                                        .gap(px(5.))
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .w(px(42.))
-                                                .h(px(3.))
-                                                .rounded_full()
-                                                .bg(tp.hover)
-                                                .overflow_hidden()
-                                                .child(
-                                                    div()
-                                                        .w(gpui::relative(0.62))
-                                                        .h_full()
-                                                        .rounded_full()
-                                                        .bg(tp.accent),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(9.))
-                                                .text_color(tp.accent)
-                                                .child("CUDA"),
-                                        ),
+                                    div().text_size(px(8.5)).text_color(tp.accent).child("CUDA"),
                                 ),
                         ),
                 ),
@@ -4541,295 +6413,293 @@ fn render_unified_theme_preview(
         .into_any_element()
 }
 
-fn render_gallery_live_preview(
+fn render_gallery_card_designer(
     gallery: &GallerySettings,
+    _shell: &SeiriShell,
     p: &Palette,
     cx: &mut Context<SeiriShell>,
 ) -> AnyElement {
-    let topbar_bg = if gallery.gallery_topbar_accent {
-        wash(p.content_bg, p.accent, 0.14)
-    } else {
-        p.commandbar_bg
-    };
-    let topbar_border = if gallery.gallery_topbar_accent {
-        p.selection_border
-    } else {
-        p.divider
-    };
-    let corner_px = gallery.tile_corner_radius.px_value();
+    let corner_px = gallery.tile_corner_radius_px();
+    let show_outline = gallery.selection_style.shows_outline();
+    let overlays = collect_corner_overlays(gallery, true, true, 69, Some("MP4"), Some("0:32"));
 
-    struct PreviewSample<'a> {
-        selected: bool,
-        favorite: bool,
-        tag_count: i64,
-        duration: Option<&'a str>,
-        top_hex: u32,
-        bot_hex: u32,
-    }
-
-    let samples = [
-        PreviewSample {
-            selected: true,
-            favorite: true,
-            tag_count: 14,
-            duration: None,
-            top_hex: 0x334168,
-            bot_hex: 0x5C4878,
-        },
-        PreviewSample {
-            selected: false,
-            favorite: true,
-            tag_count: 8,
-            duration: None,
-            top_hex: 0x6B433B,
-            bot_hex: 0x8F6547,
-        },
-        PreviewSample {
-            selected: false,
-            favorite: false,
-            tag_count: 5,
-            duration: Some("0:32"),
-            top_hex: 0x264D59,
-            bot_hex: 0x3C6B6E,
-        },
-        PreviewSample {
-            selected: false,
-            favorite: false,
-            tag_count: 0,
-            duration: None,
-            top_hex: 0x4A3A59,
-            bot_hex: 0x634B69,
-        },
-    ];
-
-    let mut tiles_row = h_flex().gap(px(10.)).p(px(12.)).items_center();
-    for (idx, sample) in samples.iter().enumerate() {
-        let overlays = collect_corner_overlays(
-            gallery,
-            sample.selected,
-            sample.favorite,
-            sample.tag_count,
-            sample.duration,
-        );
-        let tile_bg = if sample.selected && gallery.selection_style.shows_outline() {
-            p.selection
-        } else {
-            p.tile_bg
-        };
-        let border_color = if sample.selected && gallery.selection_style.shows_outline() {
-            p.accent
-        } else {
-            p.border
-        };
-
-        let tile_inner = v_flex()
-            .size_full()
-            .rounded(px(corner_px))
-            .overflow_hidden()
-            .bg(rgb(sample.top_hex))
-            .child(div().flex_1().w_full().bg(rgb(sample.top_hex)))
-            .child(div().h(px(46.)).w_full().bg(rgb(sample.bot_hex)));
-
-        let tile_with_art = div()
-            .id(("gallery-preview-tile", idx))
-            .relative()
-            .flex_1()
-            .h(px(116.))
-            .rounded(px(corner_px))
-            .bg(tile_bg)
-            .border(
-                if sample.selected && gallery.selection_style.shows_outline() {
-                    px(2.)
-                } else {
-                    BORDER
-                },
-            )
-            .border_color(border_color)
-            .overflow_hidden()
-            .child(tile_inner);
-
-        tiles_row = tiles_row.child(append_tile_corner_overlays(
-            tile_with_art,
-            &overlays,
-            None,
-            true,
-            true,
-            p,
-            cx,
-        ));
-    }
-
-    v_flex()
-        .w_full()
-        .rounded(radius::MEDIUM)
-        .border(BORDER)
-        .border_color(p.border)
-        .bg(p.content_bg)
+    let preview_art = div()
+        .size_full()
+        .rounded(px(corner_px))
         .overflow_hidden()
+        .bg(rgb(0x7B8089))
+        .relative()
         .child(
-            // Mini gallery top bar matching the real gallery top bar styling.
-            h_flex()
-                .h(px(36.))
-                .px(px(10.))
-                .gap(px(8.))
-                .items_center()
-                .bg(topbar_bg)
-                .border_b(BORDER)
-                .border_color(topbar_border)
-                .child(
-                    div()
-                        .size(px(22.))
-                        .rounded(radius::SMALL)
-                        .bg(p.tile_bg)
-                        .border(BORDER)
-                        .border_color(p.border)
-                        .flex()
+            div()
+                .absolute()
+                .top(px(-28.))
+                .left(px(36.))
+                .right(px(-22.))
+                .h(px(124.))
+                .rounded(px(90.))
+                .bg(rgb(0xF59E0B)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(14.))
+                .right(px(64.))
+                .size(px(14.))
+                .rounded_full()
+                .bg(rgb(0xFDE047)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(46.))
+                .left(px(94.))
+                .size(px(18.))
+                .rounded_full()
+                .bg(rgb(0xFACC15)),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom(px(0.))
+                .left(px(0.))
+                .w(px(32.))
+                .h(px(110.))
+                .bg(rgb(0xF3F4F6)),
+        );
+
+    let card_frame = div()
+        .id("gallery-card-live-preview")
+        .relative()
+        .w(px(270.))
+        .h(px(174.))
+        .flex_shrink_0()
+        .rounded(px(corner_px))
+        .bg(if show_outline { p.selection } else { p.tile_bg })
+        .border(if show_outline { px(2.) } else { BORDER })
+        .border_color(if show_outline { p.accent } else { p.border })
+        .overflow_hidden()
+        .child(preview_art);
+
+    let card_with_overlays =
+        append_tile_corner_overlays(card_frame, &overlays, None, true, false, p, cx);
+
+    let render_corner_box = |corner: BadgeCorner, title: &'static str| {
+        let items: Vec<TileOverlayItem> = TileOverlayItem::ALL
+            .iter()
+            .copied()
+            .filter(|ov| ov.is_visible(gallery) && ov.corner(gallery) == corner)
+            .collect();
+        let moves = adjacent_corner_moves(corner);
+
+        let mut box_el = v_flex()
+            .w_full()
+            .p(px(8.))
+            .gap(px(5.))
+            .rounded(radius::SMALL)
+            .bg(p.tile_bg)
+            .border(BORDER)
+            .border_color(p.border)
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_tertiary)
+                    .child(title),
+            );
+
+        if items.is_empty() {
+            box_el = box_el.child(div().text_xs().text_color(p.text_tertiary).child("None"));
+        } else {
+            for ov in items {
+                let id_base = (corner as u64) * 32 + (ov as u64) * 4;
+                let (icon_a, dest_a, tip_a) = moves[0];
+                let (icon_b, dest_b, tip_b) = moves[1];
+                box_el = box_el.child(
+                    v_flex()
+                        .gap(px(2.))
                         .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::new(IconName::PanelLeft)
-                                .size(icon::XS)
-                                .text_color(p.text_secondary),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .h(px(24.))
-                        .px(px(8.))
-                        .gap(px(6.))
-                        .items_center()
-                        .rounded(radius::SMALL)
-                        .bg(p.card_bg)
-                        .border(BORDER)
-                        .border_color(p.border)
-                        .child(
-                            Icon::new(IconName::Search)
-                                .size(icon::XS)
-                                .text_color(p.text_tertiary),
-                        )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(p.text_tertiary)
-                                .child("Search tags..."),
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .child(ov.label()),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(4.))
+                                .items_center()
+                                .child(small_icon_step_btn(
+                                    ("gc-mv-a", id_base),
+                                    icon_a,
+                                    tip_a,
+                                    false,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        ov.set_corner(&mut this.settings.gallery, dest_a);
+                                        this.persist_settings();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(small_icon_step_btn(
+                                    ("gc-mv-b", id_base),
+                                    icon_b,
+                                    tip_b,
+                                    false,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        ov.set_corner(&mut this.settings.gallery, dest_b);
+                                        this.persist_settings();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(small_icon_step_btn(
+                                    ("gc-hide", id_base),
+                                    IconName::EyeOff,
+                                    "Hide overlay",
+                                    true,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        ov.set_visible(&mut this.settings.gallery, false);
+                                        this.persist_settings();
+                                        cx.notify();
+                                    }),
+                                )),
                         ),
-                )
+                );
+            }
+        }
+        box_el
+    };
+
+    h_flex()
+        .w_full()
+        .py(px(6.))
+        .gap(px(14.))
+        .justify_center()
+        .items_stretch()
+        .child(
+            v_flex()
+                .w(px(160.))
+                .justify_between()
+                .child(render_corner_box(BadgeCorner::TopLeft, "Top-Left"))
+                .child(render_corner_box(BadgeCorner::BottomLeft, "Bottom-Left")),
+        )
+        .child(
+            v_flex()
+                .justify_center()
+                .items_center()
+                .child(card_with_overlays),
+        )
+        .child(
+            v_flex()
+                .w(px(160.))
+                .justify_between()
+                .child(render_corner_box(BadgeCorner::TopRight, "Top-Right"))
+                .child(render_corner_box(BadgeCorner::BottomRight, "Bottom-Right")),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn numeric_slider_control(
+    id_prefix: &'static str,
+    value: u32,
+    min: u32,
+    max: u32,
+    _step: u32,
+    disabled: bool,
+    bounds_cell: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
+    p: &Palette,
+    on_track_down: impl Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_dec: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_inc: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let clamped = value.clamp(min, max);
+    let span = (max.saturating_sub(min)).max(1) as f32;
+    let frac = ((clamped - min) as f32 / span).clamp(0.0, 1.0);
+    let paint_cell = bounds_cell;
+
+    h_flex()
+        .gap(px(8.))
+        .items_center()
+        .child(
+            div()
+                .id((id_prefix, 1u64))
+                .role(Role::Button)
+                .px(px(7.))
+                .py(px(2.))
+                .rounded(radius::SMALL)
+                .bg(p.hover)
+                .text_xs()
+                .text_color(p.text)
+                .when(!disabled, |d| d.cursor_pointer().on_click(on_dec))
+                .child("−"),
+        )
+        .child(
+            div()
+                .id((id_prefix, 2u64))
+                .relative()
+                .w(px(200.))
+                .h(px(20.))
+                .flex()
+                .items_center()
+                .when(!disabled, |d| {
+                    d.cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, on_track_down)
+                })
                 .child(
-                    h_flex()
-                        .h(px(22.))
-                        .px(px(7.))
-                        .gap(px(4.))
-                        .items_center()
-                        .rounded(radius::SMALL)
-                        .bg(p.tile_bg)
-                        .border(BORDER)
-                        .border_color(p.border)
-                        .text_xs()
-                        .text_color(p.text_secondary)
-                        .child("Date")
-                        .child(Icon::new(IconName::ArrowDown).size(px(10.))),
+                    div()
+                        .w_full()
+                        .h(px(5.))
+                        .rounded_full()
+                        .bg(p.hover)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(frac))
+                                .rounded_full()
+                                .bg(p.accent),
+                        ),
                 )
                 .child(
                     div()
-                        .size(px(22.))
-                        .rounded(radius::SMALL)
-                        .bg(p.tile_bg)
-                        .border(BORDER)
-                        .border_color(p.border)
-                        .flex()
-                        .items_center()
-                        .justify_center()
+                        .absolute()
+                        .left(px(0.))
+                        .right(px(14.))
+                        .top(px(3.))
+                        .h(px(14.))
                         .child(
-                            Icon::new(IconName::SlidersHorizontal)
-                                .size(icon::XS)
-                                .text_color(p.text_secondary),
+                            div()
+                                .absolute()
+                                .left(gpui::relative(frac))
+                                .size(px(14.))
+                                .rounded_full()
+                                .bg(p.card_bg)
+                                .border(BORDER)
+                                .border_color(p.accent),
                         ),
+                )
+                .child(
+                    canvas(move |b, _, _| paint_cell.set(b), |_, _, _, _| {})
+                        .absolute()
+                        .inset_0(),
                 ),
         )
-        .child(tiles_row)
-        .into_any_element()
-}
-
-fn setting_control_row(label: &str, control: impl IntoElement, p: &Palette) -> AnyElement {
-    h_flex()
-        .w_full()
-        .gap(px(12.))
-        .items_center()
-        .justify_between()
-        .flex_wrap()
         .child(
             div()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text)
-                .child(label.to_string()),
-        )
-        .child(control)
-        .into_any_element()
-}
-
-fn on_off_pill(
-    id: impl Into<gpui::ElementId>,
-    enabled: bool,
-    p: &Palette,
-    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    choice_pill(id, if enabled { "On" } else { "Off" }, enabled, p, on_click).into_any_element()
-}
-
-fn visual_corner_picker(
-    prefix: &'static str,
-    active: BadgeCorner,
-    p: &Palette,
-    cx: &mut Context<SeiriShell>,
-    setter: fn(&mut SeiriShell, BadgeCorner),
-) -> AnyElement {
-    h_flex()
-        .gap(px(6.))
-        .items_center()
-        .child(div().text_xs().text_color(p.text_tertiary).child("Corner"))
-        .children(BadgeCorner::ALL.iter().map(|&corner| {
-            let selected = corner == active;
-            let hover = p.hover;
-            let tip = match corner {
-                BadgeCorner::TopLeft => "Top left",
-                BadgeCorner::TopRight => "Top right",
-                BadgeCorner::BottomLeft => "Bottom left",
-                BadgeCorner::BottomRight => "Bottom right",
-            };
-            let dot = div().size(px(6.)).rounded_full().bg(if selected {
-                p.accent
-            } else {
-                p.text_secondary
-            });
-            let positioned_dot = match corner {
-                BadgeCorner::TopLeft => dot.absolute().top(px(3.)).left(px(3.)),
-                BadgeCorner::TopRight => dot.absolute().top(px(3.)).right(px(3.)),
-                BadgeCorner::BottomLeft => dot.absolute().bottom(px(3.)).left(px(3.)),
-                BadgeCorner::BottomRight => dot.absolute().bottom(px(3.)).right(px(3.)),
-            };
-            div()
-                .id((prefix, corner as u64))
+                .id((id_prefix, 3u64))
                 .role(Role::Button)
-                .aria_label(tip)
-                .relative()
-                .w(px(32.))
-                .h(px(22.))
-                .rounded(px(5.))
-                .border(if selected { px(1.5) } else { BORDER })
-                .border_color(if selected { p.accent } else { p.border })
-                .bg(if selected { p.selection } else { p.tile_bg })
-                .cursor_pointer()
-                .hover(move |s| s.bg(if selected { p.selection } else { hover }))
-                .tooltip(move |_, cx| seiri_ui::tooltip::label(tip, cx))
-                .child(positioned_dot)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    setter(this, corner);
-                    this.persist_settings();
-                    cx.notify();
-                }))
-        }))
+                .px(px(7.))
+                .py(px(2.))
+                .rounded(radius::SMALL)
+                .bg(p.hover)
+                .text_xs()
+                .text_color(p.text)
+                .when(!disabled, |d| d.cursor_pointer().on_click(on_inc))
+                .child("+"),
+        )
         .into_any_element()
 }
 

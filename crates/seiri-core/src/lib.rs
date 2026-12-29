@@ -19,7 +19,8 @@ pub use media::{
 pub use query::{QueryExpr, parse_query, pretty_query};
 pub use settings::{
     AppearanceSettings, BadgeCorner, BridgeSettings, CacheSettings, CustomModelSetting,
-    ExecutionProvider, GalleryLayoutMode, GallerySettings, GroupMode, InspectorActionBarMode,
+    ExecutionProvider, FloatingBarBg, GalleryLayoutMode, GallerySettings, GroupMode,
+    InspectorActionBarMode, InspectorDetailField, InspectorPreviewScaleMode, InspectorSummaryField,
     LibrarySettings, QuickAction, SelectionIndicatorStyle, Settings, SettingsError, SortDir,
     SortKey, TaggerSettings, TileCornerRadius, UpdateChannel, UpdateSettings,
 };

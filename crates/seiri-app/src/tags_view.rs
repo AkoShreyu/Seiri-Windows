@@ -147,11 +147,11 @@ pub(crate) fn render_tags_explorer(
         let selected = active_cat == cat;
         let (bg, border, fg) = match cat {
             Some(c) if selected => {
-                let (t_bg, t_border, t_fg) = chip_tint(c, p);
+                let (t_bg, t_border, t_fg) = chip_tint(c, &shell.settings.gallery, p);
                 (t_bg, t_border, t_fg)
             }
             Some(c) => {
-                let (t_bg, _, _) = chip_tint(c, p);
+                let (t_bg, _, _) = chip_tint(c, &shell.settings.gallery, p);
                 (t_bg.opacity(0.45), p.border, p.text_secondary)
             }
             None if selected => (p.selection, p.selection_border, p.accent),
@@ -243,6 +243,8 @@ pub(crate) fn render_tags_explorer(
         let rows_data = shell.tag_directory.clone();
         let p_copy = *p;
 
+        let gallery_cfg = shell.settings.gallery.clone();
+
         let list = uniform_list(
             "tags-explorer-list",
             row_count,
@@ -258,7 +260,8 @@ pub(crate) fn render_tags_explorer(
                     let mut row = h_flex().w_full().h(px(38.)).px(px(18.)).gap(px(6.));
                     for (offset, tag) in rows_data[start..end].iter().enumerate() {
                         let idx = start + offset;
-                        let (tint_bg, tint_border, tint_fg) = chip_tint(tag.category, &p);
+                        let (tint_bg, tint_border, tint_fg) =
+                            chip_tint(tag.category, &gallery_cfg, &p);
                         let tag_cat = tag.category;
                         let tag_name_search = tag.name.clone();
                         let tag_name_inc = tag.name.clone();

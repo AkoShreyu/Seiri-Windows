@@ -2,7 +2,11 @@
 //! only stores the fields it will read (`updates.channel`, `check_on_startup`,
 //! `last_checked`, `skipped_version`).
 
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::tag::TagCategory;
 
 /// Which GitHub Releases the in-app updater considers (ADR-007, PLAN.md §1.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,6 +270,16 @@ impl QuickAction {
     }
 
     #[must_use]
+    pub fn default_inspector_overflow() -> Vec<Self> {
+        let pinned = Self::default_inspector();
+        Self::ALL
+            .iter()
+            .copied()
+            .filter(|a| !pinned.contains(a))
+            .collect()
+    }
+
+    #[must_use]
     pub fn default_selection_bar() -> Vec<Self> {
         vec![
             Self::Favorite,
@@ -274,6 +288,16 @@ impl QuickAction {
             Self::ExportSidecar,
             Self::MoveToTrash,
         ]
+    }
+
+    #[must_use]
+    pub fn default_selection_bar_overflow() -> Vec<Self> {
+        let pinned = Self::default_selection_bar();
+        Self::ALL
+            .iter()
+            .copied()
+            .filter(|a| !pinned.contains(a))
+            .collect()
     }
 
     #[must_use]
@@ -336,7 +360,7 @@ pub enum SelectionIndicatorStyle {
 }
 
 impl SelectionIndicatorStyle {
-    pub const ALL: &[Self] = &[Self::Tick, Self::Outline, Self::Both];
+    pub const ALL: &[Self] = &[Self::Tick, Self::Outline, Self::Both, Self::Off];
 
     #[must_use]
     pub const fn is_enabled(self) -> bool {
@@ -417,6 +441,175 @@ impl InspectorActionBarMode {
     }
 }
 
+/// Scale mode for the media preview inside the right Inspector sidebar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InspectorPreviewScaleMode {
+    #[default]
+    Fit,
+    Fill,
+}
+
+impl InspectorPreviewScaleMode {
+    pub const ALL: &[Self] = &[Self::Fit, Self::Fill];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fit => "Fit",
+            Self::Fill => "Fill",
+        }
+    }
+}
+
+/// Fields selectable in the Inspector's compact summary metadata line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InspectorSummaryField {
+    Format,
+    Resolution,
+    Size,
+    Duration,
+    Date,
+}
+
+impl InspectorSummaryField {
+    pub const ALL: &[Self] = &[
+        Self::Format,
+        Self::Resolution,
+        Self::Size,
+        Self::Duration,
+        Self::Date,
+    ];
+
+    #[must_use]
+    pub fn defaults() -> Vec<Self> {
+        vec![Self::Format, Self::Resolution, Self::Size]
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Format => "Format",
+            Self::Resolution => "Resolution",
+            Self::Size => "Size",
+            Self::Duration => "Duration",
+            Self::Date => "Date",
+        }
+    }
+}
+
+/// Information fields selectable in the Inspector's `Details` card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InspectorDetailField {
+    Filename,
+    Path,
+    Dimensions,
+    FileSize,
+    Format,
+    Duration,
+    DateModified,
+    DateTaken,
+    TagSource,
+}
+
+impl InspectorDetailField {
+    pub const ALL: &[Self] = &[
+        Self::Filename,
+        Self::Path,
+        Self::Dimensions,
+        Self::FileSize,
+        Self::Format,
+        Self::Duration,
+        Self::DateModified,
+        Self::DateTaken,
+        Self::TagSource,
+    ];
+
+    #[must_use]
+    pub fn defaults() -> Vec<Self> {
+        Self::ALL.to_vec()
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Filename => "Filename",
+            Self::Path => "Folder / Path",
+            Self::Dimensions => "Dimensions",
+            Self::FileSize => "File Size",
+            Self::Format => "Format",
+            Self::Duration => "Duration",
+            Self::DateModified => "Date Modified",
+            Self::DateTaken => "Date Taken",
+            Self::TagSource => "Tag Source",
+        }
+    }
+}
+
+/// Background style for the bottom floating selection action bar.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum FloatingBarBg {
+    #[default]
+    DefaultSurface,
+    AccentTint,
+    TranslucentDark,
+    Custom(String),
+}
+
+impl FloatingBarBg {
+    pub const PRESETS: &[Self] = &[
+        Self::DefaultSurface,
+        Self::AccentTint,
+        Self::TranslucentDark,
+    ];
+
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::DefaultSurface => "Default Surface",
+            Self::AccentTint => "Accent Tint",
+            Self::TranslucentDark => "Translucent Dark",
+            Self::Custom(_) => "Custom",
+        }
+    }
+
+    #[must_use]
+    pub fn as_setting_str(&self) -> &str {
+        match self {
+            Self::DefaultSurface => "default-surface",
+            Self::AccentTint => "accent-tint",
+            Self::TranslucentDark => "translucent-dark",
+            Self::Custom(hex) => hex.as_str(),
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "" | "default-surface" | "default" => Self::DefaultSurface,
+            "accent-tint" | "accent" => Self::AccentTint,
+            "translucent-dark" | "translucent" => Self::TranslucentDark,
+            _ => Self::Custom(trimmed.to_string()),
+        }
+    }
+}
+
+impl Serialize for FloatingBarBg {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_setting_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for FloatingBarBg {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(Self::parse(&s))
+    }
+}
+
 const fn default_favorite_corner() -> BadgeCorner {
     BadgeCorner::TopRight
 }
@@ -425,8 +618,83 @@ const fn default_tag_count_corner() -> BadgeCorner {
     BadgeCorner::BottomLeft
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+const fn default_format_badge_corner() -> BadgeCorner {
+    BadgeCorner::BottomLeft
+}
+
+const fn default_duration_badge_corner() -> BadgeCorner {
+    BadgeCorner::BottomRight
+}
+
+const fn default_lightbox_button_corner() -> BadgeCorner {
+    BadgeCorner::BottomRight
+}
+
+const fn default_tile_corner_radius() -> u32 {
+    10
+}
+
+const fn default_inspector_preview_max_height() -> u32 {
+    240
+}
+
+fn deserialize_tile_corner_radius<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    struct RadiusVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for RadiusVisitor {
+        type Value = u32;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an integer pixel radius (0..=24) or legacy string ('none', 'small', 'medium', 'large')")
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok((v.min(24)) as u32)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(v.clamp(0, 24) as u32)
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            Ok((v.round().clamp(0.0, 24.0)) as u32)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "none" => Ok(0),
+                "small" => Ok(6),
+                "medium" => Ok(10),
+                "large" => Ok(14),
+                other => other
+                    .parse::<u32>()
+                    .map(|n| n.min(24))
+                    .map_err(|_| E::custom(format!("unknown tile_corner_radius '{other}'"))),
+            }
+        }
+    }
+
+    deserializer.deserialize_any(RadiusVisitor)
+}
+
+fn normalize_category_order(order: Vec<TagCategory>) -> Vec<TagCategory> {
+    let mut out = Vec::with_capacity(TagCategory::ALL.len());
+    for cat in order {
+        if !out.contains(&cat) {
+            out.push(cat);
+        }
+    }
+    for &cat in TagCategory::ALL {
+        if !out.contains(&cat) {
+            out.push(cat);
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GallerySettings {
     pub layout: GalleryLayoutMode,
     pub thumbnail_px: u32,
@@ -435,25 +703,57 @@ pub struct GallerySettings {
     pub sort_dir: SortDir,
     pub group_by: GroupMode,
     pub inspector_actions: Vec<QuickAction>,
+    pub inspector_action_rows: Vec<Vec<QuickAction>>,
+    pub inspector_overflow_actions: Vec<QuickAction>,
     pub selection_bar_actions: Vec<QuickAction>,
-    #[serde(default)]
+    pub selection_bar_overflow_actions: Vec<QuickAction>,
     pub when_inspector_open: InspectorActionBarMode,
-    #[serde(default)]
-    pub tile_corner_radius: TileCornerRadius,
-    #[serde(default)]
+    pub tile_corner_radius: u32,
     pub selection_style: SelectionIndicatorStyle,
-    #[serde(default)]
     pub selection_corner: BadgeCorner,
-    #[serde(default = "default_true")]
     pub show_favorite_heart: bool,
-    #[serde(default = "default_favorite_corner")]
     pub favorite_corner: BadgeCorner,
-    #[serde(default = "default_true")]
     pub show_tag_count: bool,
-    #[serde(default = "default_tag_count_corner")]
     pub tag_count_corner: BadgeCorner,
-    #[serde(default)]
+    pub show_format_badge: bool,
+    pub format_badge_corner: BadgeCorner,
+    pub show_duration_badge: bool,
+    pub duration_badge_corner: BadgeCorner,
+    pub show_lightbox_button: bool,
+    pub lightbox_button_corner: BadgeCorner,
     pub gallery_topbar_accent: bool,
+    pub inspector_preview_scale: InspectorPreviewScaleMode,
+    pub inspector_preview_max_height: u32,
+    pub inspector_summary_fields: Vec<InspectorSummaryField>,
+    pub inspector_tag_category_order: Vec<TagCategory>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tag_category_colors: BTreeMap<TagCategory, String>,
+    pub inspector_detail_fields: Vec<InspectorDetailField>,
+    pub floating_bar_bg: FloatingBarBg,
+    pub floating_bar_icon_bg: bool,
+}
+
+impl GallerySettings {
+    /// Tile corner radius clamped to `0.0..=24.0` px.
+    #[must_use]
+    pub fn tile_corner_radius_px(&self) -> f32 {
+        self.tile_corner_radius.min(24) as f32
+    }
+
+    /// Inspector preview max height clamped to `160..=520` px.
+    #[must_use]
+    pub fn inspector_preview_max_height_px(&self) -> f32 {
+        self.inspector_preview_max_height.clamp(160, 520) as f32
+    }
+
+    /// Keep legacy `inspector_actions` synchronized with flattened `inspector_action_rows`.
+    pub fn sync_inspector_actions_flat(&mut self) {
+        self.inspector_actions = self
+            .inspector_action_rows
+            .iter()
+            .flat_map(|row| row.iter().copied())
+            .collect();
+    }
 }
 
 impl Default for GallerySettings {
@@ -466,17 +766,196 @@ impl Default for GallerySettings {
             sort_dir: SortDir::Desc,
             group_by: GroupMode::None,
             inspector_actions: QuickAction::default_inspector(),
+            inspector_action_rows: vec![QuickAction::default_inspector()],
+            inspector_overflow_actions: QuickAction::default_inspector_overflow(),
             selection_bar_actions: QuickAction::default_selection_bar(),
+            selection_bar_overflow_actions: QuickAction::default_selection_bar_overflow(),
             when_inspector_open: InspectorActionBarMode::Both,
-            tile_corner_radius: TileCornerRadius::Medium,
+            tile_corner_radius: default_tile_corner_radius(),
             selection_style: SelectionIndicatorStyle::Both,
             selection_corner: BadgeCorner::TopLeft,
             show_favorite_heart: true,
-            favorite_corner: BadgeCorner::TopRight,
+            favorite_corner: default_favorite_corner(),
             show_tag_count: true,
-            tag_count_corner: BadgeCorner::BottomLeft,
+            tag_count_corner: default_tag_count_corner(),
+            show_format_badge: true,
+            format_badge_corner: default_format_badge_corner(),
+            show_duration_badge: true,
+            duration_badge_corner: default_duration_badge_corner(),
+            show_lightbox_button: true,
+            lightbox_button_corner: default_lightbox_button_corner(),
             gallery_topbar_accent: false,
+            inspector_preview_scale: InspectorPreviewScaleMode::Fit,
+            inspector_preview_max_height: default_inspector_preview_max_height(),
+            inspector_summary_fields: InspectorSummaryField::defaults(),
+            inspector_tag_category_order: TagCategory::default_inspector_order(),
+            tag_category_colors: BTreeMap::new(),
+            inspector_detail_fields: InspectorDetailField::defaults(),
+            floating_bar_bg: FloatingBarBg::DefaultSurface,
+            floating_bar_icon_bg: false,
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawGallerySettings {
+    layout: GalleryLayoutMode,
+    thumbnail_px: u32,
+    preview_width_px: u32,
+    sort_key: SortKey,
+    sort_dir: SortDir,
+    group_by: GroupMode,
+    inspector_actions: Vec<QuickAction>,
+    inspector_action_rows: Option<Vec<Vec<QuickAction>>>,
+    inspector_overflow_actions: Option<Vec<QuickAction>>,
+    selection_bar_actions: Vec<QuickAction>,
+    selection_bar_overflow_actions: Option<Vec<QuickAction>>,
+    when_inspector_open: InspectorActionBarMode,
+    #[serde(deserialize_with = "deserialize_tile_corner_radius")]
+    tile_corner_radius: u32,
+    selection_style: SelectionIndicatorStyle,
+    selection_corner: BadgeCorner,
+    #[serde(default = "default_true")]
+    show_favorite_heart: bool,
+    #[serde(default = "default_favorite_corner")]
+    favorite_corner: BadgeCorner,
+    #[serde(default = "default_true")]
+    show_tag_count: bool,
+    #[serde(default = "default_tag_count_corner")]
+    tag_count_corner: BadgeCorner,
+    #[serde(default = "default_true")]
+    show_format_badge: bool,
+    #[serde(default = "default_format_badge_corner")]
+    format_badge_corner: BadgeCorner,
+    #[serde(default = "default_true")]
+    show_duration_badge: bool,
+    #[serde(default = "default_duration_badge_corner")]
+    duration_badge_corner: BadgeCorner,
+    #[serde(default = "default_true")]
+    show_lightbox_button: bool,
+    #[serde(default = "default_lightbox_button_corner")]
+    lightbox_button_corner: BadgeCorner,
+    gallery_topbar_accent: bool,
+    inspector_preview_scale: InspectorPreviewScaleMode,
+    #[serde(default = "default_inspector_preview_max_height")]
+    inspector_preview_max_height: u32,
+    inspector_summary_fields: Vec<InspectorSummaryField>,
+    inspector_tag_category_order: Vec<TagCategory>,
+    tag_category_colors: BTreeMap<TagCategory, String>,
+    inspector_detail_fields: Vec<InspectorDetailField>,
+    floating_bar_bg: FloatingBarBg,
+    floating_bar_icon_bg: bool,
+}
+
+impl Default for RawGallerySettings {
+    fn default() -> Self {
+        let d = GallerySettings::default();
+        Self {
+            layout: d.layout,
+            thumbnail_px: d.thumbnail_px,
+            preview_width_px: d.preview_width_px,
+            sort_key: d.sort_key,
+            sort_dir: d.sort_dir,
+            group_by: d.group_by,
+            inspector_actions: d.inspector_actions,
+            inspector_action_rows: None,
+            inspector_overflow_actions: None,
+            selection_bar_actions: d.selection_bar_actions,
+            selection_bar_overflow_actions: None,
+            when_inspector_open: d.when_inspector_open,
+            tile_corner_radius: d.tile_corner_radius,
+            selection_style: d.selection_style,
+            selection_corner: d.selection_corner,
+            show_favorite_heart: d.show_favorite_heart,
+            favorite_corner: d.favorite_corner,
+            show_tag_count: d.show_tag_count,
+            tag_count_corner: d.tag_count_corner,
+            show_format_badge: d.show_format_badge,
+            format_badge_corner: d.format_badge_corner,
+            show_duration_badge: d.show_duration_badge,
+            duration_badge_corner: d.duration_badge_corner,
+            show_lightbox_button: d.show_lightbox_button,
+            lightbox_button_corner: d.lightbox_button_corner,
+            gallery_topbar_accent: d.gallery_topbar_accent,
+            inspector_preview_scale: d.inspector_preview_scale,
+            inspector_preview_max_height: d.inspector_preview_max_height,
+            inspector_summary_fields: d.inspector_summary_fields,
+            inspector_tag_category_order: d.inspector_tag_category_order,
+            tag_category_colors: d.tag_category_colors,
+            inspector_detail_fields: d.inspector_detail_fields,
+            floating_bar_bg: d.floating_bar_bg,
+            floating_bar_icon_bg: d.floating_bar_icon_bg,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for GallerySettings {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawGallerySettings::deserialize(deserializer)?;
+        let inspector_action_rows = match raw.inspector_action_rows {
+            Some(rows) => rows,
+            None => vec![raw.inspector_actions.clone()],
+        };
+        let flat_inspector: Vec<QuickAction> = inspector_action_rows
+            .iter()
+            .flat_map(|row| row.iter().copied())
+            .collect();
+        let inspector_overflow_actions = match raw.inspector_overflow_actions {
+            Some(list) => list,
+            None => QuickAction::ALL
+                .iter()
+                .copied()
+                .filter(|a| !flat_inspector.contains(a))
+                .collect(),
+        };
+        let selection_bar_overflow_actions = match raw.selection_bar_overflow_actions {
+            Some(list) => list,
+            None => QuickAction::ALL
+                .iter()
+                .copied()
+                .filter(|a| !raw.selection_bar_actions.contains(a))
+                .collect(),
+        };
+
+        Ok(Self {
+            layout: raw.layout,
+            thumbnail_px: raw.thumbnail_px,
+            preview_width_px: raw.preview_width_px,
+            sort_key: raw.sort_key,
+            sort_dir: raw.sort_dir,
+            group_by: raw.group_by,
+            inspector_actions: flat_inspector,
+            inspector_action_rows,
+            inspector_overflow_actions,
+            selection_bar_actions: raw.selection_bar_actions,
+            selection_bar_overflow_actions,
+            when_inspector_open: raw.when_inspector_open,
+            tile_corner_radius: raw.tile_corner_radius.min(24),
+            selection_style: raw.selection_style,
+            selection_corner: raw.selection_corner,
+            show_favorite_heart: raw.show_favorite_heart,
+            favorite_corner: raw.favorite_corner,
+            show_tag_count: raw.show_tag_count,
+            tag_count_corner: raw.tag_count_corner,
+            show_format_badge: raw.show_format_badge,
+            format_badge_corner: raw.format_badge_corner,
+            show_duration_badge: raw.show_duration_badge,
+            duration_badge_corner: raw.duration_badge_corner,
+            show_lightbox_button: raw.show_lightbox_button,
+            lightbox_button_corner: raw.lightbox_button_corner,
+            gallery_topbar_accent: raw.gallery_topbar_accent,
+            inspector_preview_scale: raw.inspector_preview_scale,
+            inspector_preview_max_height: raw.inspector_preview_max_height.clamp(160, 520),
+            inspector_summary_fields: raw.inspector_summary_fields,
+            inspector_tag_category_order: normalize_category_order(
+                raw.inspector_tag_category_order,
+            ),
+            tag_category_colors: raw.tag_category_colors,
+            inspector_detail_fields: raw.inspector_detail_fields,
+            floating_bar_bg: raw.floating_bar_bg,
+            floating_bar_icon_bg: raw.floating_bar_icon_bg,
+        })
     }
 }
 
@@ -781,9 +1260,39 @@ mod tests {
 
     #[test]
     fn gallery_appearance_defaults_are_backwards_compatible_and_round_trip() {
-        let legacy = Settings::from_toml("[gallery]\nthumbnail_px = 220\n").expect("parse");
+        let legacy = Settings::from_toml(
+            r#"
+            [gallery]
+            thumbnail_px = 220
+            tile_corner_radius = "large"
+            inspector_actions = ["open", "copy"]
+            selection_bar_actions = ["favorite"]
+            "#,
+        )
+        .expect("parse");
         assert_eq!(legacy.gallery.thumbnail_px, 220);
-        assert_eq!(legacy.gallery.tile_corner_radius, TileCornerRadius::Medium);
+        assert_eq!(legacy.gallery.tile_corner_radius, 14);
+        assert_eq!(
+            legacy.gallery.inspector_action_rows,
+            vec![vec![QuickAction::Open, QuickAction::Copy]]
+        );
+        assert!(!legacy.gallery.inspector_overflow_actions.is_empty());
+        assert!(
+            !legacy
+                .gallery
+                .inspector_overflow_actions
+                .contains(&QuickAction::Open)
+        );
+        assert!(
+            legacy
+                .gallery
+                .inspector_overflow_actions
+                .contains(&QuickAction::Lightbox)
+        );
+        assert_eq!(
+            legacy.gallery.selection_bar_overflow_actions.len(),
+            QuickAction::ALL.len() - 1
+        );
         assert_eq!(
             legacy.gallery.selection_style,
             SelectionIndicatorStyle::Both
@@ -793,22 +1302,105 @@ mod tests {
         assert_eq!(legacy.gallery.favorite_corner, BadgeCorner::TopRight);
         assert!(legacy.gallery.show_tag_count);
         assert_eq!(legacy.gallery.tag_count_corner, BadgeCorner::BottomLeft);
+        assert!(legacy.gallery.show_format_badge);
+        assert_eq!(legacy.gallery.format_badge_corner, BadgeCorner::BottomLeft);
+        assert!(legacy.gallery.show_duration_badge);
+        assert_eq!(
+            legacy.gallery.duration_badge_corner,
+            BadgeCorner::BottomRight
+        );
+        assert!(legacy.gallery.show_lightbox_button);
+        assert_eq!(
+            legacy.gallery.lightbox_button_corner,
+            BadgeCorner::BottomRight
+        );
         assert!(!legacy.gallery.gallery_topbar_accent);
 
+        // Verify all legacy corner radius strings map to expected pixel values.
+        for (raw, px) in [("none", 0), ("small", 6), ("medium", 10), ("large", 14)] {
+            let s = Settings::from_toml(&format!("[gallery]\ntile_corner_radius = \"{raw}\"\n"))
+                .expect(raw);
+            assert_eq!(s.gallery.tile_corner_radius, px);
+        }
+
         let mut custom = legacy;
-        custom.gallery.tile_corner_radius = TileCornerRadius::Large;
+        custom.gallery.tile_corner_radius = 20;
         custom.gallery.selection_style = SelectionIndicatorStyle::Tick;
         custom.gallery.selection_corner = BadgeCorner::BottomRight;
         custom.gallery.show_favorite_heart = false;
         custom.gallery.favorite_corner = BadgeCorner::TopLeft;
         custom.gallery.show_tag_count = true;
         custom.gallery.tag_count_corner = BadgeCorner::BottomRight;
+        custom.gallery.show_format_badge = false;
+        custom.gallery.format_badge_corner = BadgeCorner::TopRight;
+        custom.gallery.show_duration_badge = true;
+        custom.gallery.duration_badge_corner = BadgeCorner::TopLeft;
+        custom.gallery.show_lightbox_button = false;
+        custom.gallery.lightbox_button_corner = BadgeCorner::BottomLeft;
         custom.gallery.gallery_topbar_accent = true;
         custom.gallery.when_inspector_open = InspectorActionBarMode::HideFloatingBar;
+        custom.gallery.inspector_preview_scale = InspectorPreviewScaleMode::Fill;
+        custom.gallery.inspector_preview_max_height = 380;
+        custom.gallery.inspector_summary_fields =
+            vec![InspectorSummaryField::Format, InspectorSummaryField::Date];
+        custom.gallery.inspector_action_rows = vec![
+            vec![
+                QuickAction::Lightbox,
+                QuickAction::Open,
+                QuickAction::Favorite,
+            ],
+            vec![QuickAction::Copy, QuickAction::Reveal],
+        ];
+        custom.gallery.sync_inspector_actions_flat();
+        custom.gallery.inspector_overflow_actions.clear();
+        custom.gallery.selection_bar_overflow_actions.clear();
+        custom.gallery.inspector_tag_category_order = vec![
+            TagCategory::Character,
+            TagCategory::Artist,
+            TagCategory::General,
+            TagCategory::Copyright,
+            TagCategory::Meta,
+            TagCategory::Rating,
+        ];
+        custom
+            .gallery
+            .tag_category_colors
+            .insert(TagCategory::Character, "#4ADE80".to_string());
+        custom.gallery.inspector_detail_fields = vec![
+            InspectorDetailField::Filename,
+            InspectorDetailField::TagSource,
+        ];
+        custom.gallery.floating_bar_bg = FloatingBarBg::Custom("#1E293B".to_string());
+        custom.gallery.floating_bar_icon_bg = true;
 
         let serialized = custom.to_toml().expect("serialize");
         let parsed = Settings::from_toml(&serialized).expect("reparse");
         assert_eq!(parsed.gallery, custom.gallery);
+        assert!(parsed.gallery.inspector_overflow_actions.is_empty());
+        assert!(parsed.gallery.selection_bar_overflow_actions.is_empty());
         assert!(parsed.tagger.write_sidecar);
+    }
+
+    #[test]
+    fn partial_tag_category_order_normalizes_missing_categories() {
+        let parsed = Settings::from_toml(
+            r#"
+            [gallery]
+            inspector_tag_category_order = ["character", "artist", "character"]
+            "#,
+        )
+        .expect("parse");
+        assert_eq!(
+            parsed.gallery.inspector_tag_category_order.len(),
+            TagCategory::ALL.len()
+        );
+        assert_eq!(
+            parsed.gallery.inspector_tag_category_order[0],
+            TagCategory::Character
+        );
+        assert_eq!(
+            parsed.gallery.inspector_tag_category_order[1],
+            TagCategory::Artist
+        );
     }
 }
