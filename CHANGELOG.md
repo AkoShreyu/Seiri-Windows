@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0-beta.4] - 2026-12-29
 ### Fixed
 - **Video playback (`seiri-app`):** AV1 and other files MFPlay can open but not play (`E_NOTIMPL` / `0x80004001` on Play) now fall back once to a temporary H.264/AAC copy made with Seiri's FFmpeg. That copy plays in the same clipped Inspector and lightbox host. The original file is never modified and stays the item shown in the controls. A missing converter, a failed conversion, or any other playback error is still reported.
 - **Inspector video controls (`seiri-app`):** Replaced the wide Play, Mute, and Loop pills with 24px icon buttons so the time display fits the narrowest Inspector, including hour-long durations. The row wraps only when the timestamp does not fit.
