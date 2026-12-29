@@ -51,14 +51,17 @@ pub struct LibrarySnapshot {
 }
 
 /// A background reload either keeps the snapshot already on screen or publishes a new one.
-pub(crate) enum SnapshotReuse {
+///
+/// The Windows shell compares a reload with the snapshot it is already showing.
+pub enum SnapshotReuse {
     /// `next` matched `previous`, so callers should keep this allocation.
     Unchanged(Arc<LibrarySnapshot>),
+    /// `next` differed from `previous`, or there was no previous snapshot.
     Fresh(Arc<LibrarySnapshot>),
 }
 
 /// Share `previous` when a reload produced the same library contents.
-pub(crate) fn reuse_snapshot(
+pub fn reuse_snapshot(
     previous: Option<Arc<LibrarySnapshot>>,
     next: LibrarySnapshot,
 ) -> SnapshotReuse {
