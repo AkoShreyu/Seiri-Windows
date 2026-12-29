@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0-beta.5] - 2026-12-29
+
 ### Changed
 - **Settings → Appearance Redesign, Sidebar & Floating Bar Pages (`seiri-core`, `seiri-app`):**
   - Replaced **Settings → Quick Actions** with dedicated **Sidebar** (`SettingsSection::Sidebar`) and **Floating Bar** (`SettingsSection::FloatingBar`) pages immediately after **Appearance**.
