@@ -281,9 +281,12 @@ pub struct SeiriShell {
     pub(crate) settings_corner_slider_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub(crate) settings_height_slider_dragging: bool,
     pub(crate) settings_height_slider_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    pub(crate) settings_preview_corner_slider_dragging: bool,
+    pub(crate) settings_preview_corner_slider_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub(crate) settings_tag_color_cat: Option<TagCategory>,
     pub(crate) settings_tag_color_input: Entity<InputState>,
     pub(crate) settings_floating_bg_input: Entity<InputState>,
+    pub(crate) preview_doodle: Option<Arc<gpui::Image>>,
     pub(crate) tags_scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 
@@ -607,9 +610,17 @@ impl SeiriShell {
             settings_height_slider_bounds: std::rc::Rc::new(
                 std::cell::Cell::new(Bounds::default()),
             ),
+            settings_preview_corner_slider_dragging: false,
+            settings_preview_corner_slider_bounds: std::rc::Rc::new(std::cell::Cell::new(
+                Bounds::default(),
+            )),
             settings_tag_color_cat: None,
             settings_tag_color_input,
             settings_floating_bg_input,
+            preview_doodle: Some(Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::PNG,
+                include_bytes!("../resources/preview_doodle.png").to_vec(),
+            ))),
             tags_scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
             sidebar_scroll: ScrollHandle::new(),
@@ -4586,10 +4597,18 @@ impl SeiriShell {
         let item_for_ctx = item.clone();
         let gallery_focus = self.gallery_focus.clone();
 
+        let gallery_cfg = &self.settings.gallery;
+        let corner_px = gallery_cfg.tile_corner_radius_px();
+        let corner_r = px(corner_px);
+        let show_outline = selected && gallery_cfg.selection_style.shows_outline();
+        let border_px = if show_outline { 2.0 } else { 1.0 };
+        let inner_r = px((corner_px - border_px).max(0.0));
+
         let body: AnyElement = match thumb_img {
             Some(im) => img(im)
                 .size_full()
                 .object_fit(ObjectFit::Cover)
+                .rounded(inner_r)
                 .into_any_element(),
             None => div()
                 .size_full()
@@ -4604,9 +4623,6 @@ impl SeiriShell {
                 .into_any_element(),
         };
 
-        let gallery_cfg = &self.settings.gallery;
-        let corner_r = px(gallery_cfg.tile_corner_radius_px());
-        let show_outline = selected && gallery_cfg.selection_style.shows_outline();
         let any_selected = !self.current_tab().selected_ids.is_empty();
         let format_badge = item.ext.trim_start_matches('.').trim().to_ascii_uppercase();
         let format_opt = (!format_badge.is_empty()).then_some(format_badge.as_str());
@@ -4645,7 +4661,13 @@ impl SeiriShell {
             })
             .child(body)
             .when(show_outline, |d| {
-                d.child(div().absolute().inset_0().bg(p.selection.opacity(0.45)))
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(inner_r)
+                        .bg(p.selection.opacity(0.45)),
+                )
             });
 
         append_tile_corner_overlays(
@@ -5981,6 +6003,17 @@ impl Render for SeiriShell {
                             cx.notify();
                         }
                     }
+                } else if this.settings_preview_corner_slider_dragging {
+                    let b = this.settings_preview_corner_slider_bounds.get();
+                    if f32::from(b.size.width) > 1.0 {
+                        let t = ((f32::from(ev.position.x - b.left())) / f32::from(b.size.width))
+                            .clamp(0.0, 1.0);
+                        let next = (t * 24.0).round() as u32;
+                        if this.settings.gallery.inspector_preview_corner_radius != next {
+                            this.settings.gallery.inspector_preview_corner_radius = next;
+                            cx.notify();
+                        }
+                    }
                 } else if let Some(ref mut marquee) = this.marquee {
                     let bounds = this.gallery_bounds.get();
                     let cur = gpui::point(
@@ -6043,6 +6076,11 @@ impl Render for SeiriShell {
                     }
                     if this.settings_height_slider_dragging {
                         this.settings_height_slider_dragging = false;
+                        this.persist_settings();
+                        cx.notify();
+                    }
+                    if this.settings_preview_corner_slider_dragging {
+                        this.settings_preview_corner_slider_dragging = false;
                         this.persist_settings();
                         cx.notify();
                     }

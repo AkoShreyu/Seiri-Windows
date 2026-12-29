@@ -1030,6 +1030,9 @@ fn render_single_inspector(
     let item_id = item.id;
     let is_fill = shell.settings.gallery.inspector_preview_scale == InspectorPreviewScaleMode::Fill;
     let max_h = shell.settings.gallery.inspector_preview_max_height_px();
+    let corner_px = shell.settings.gallery.inspector_preview_corner_radius_px();
+    let corner_r = px(corner_px);
+    let inner_corner_r = px((corner_px - 1.0).max(0.0));
     let inner_w =
         (shell.settings.gallery.preview_width_px.clamp(240, 560) as f32 - 28.0).max(160.0);
     let slot_height = if is_fill {
@@ -1061,7 +1064,7 @@ fn render_single_inspector(
                     .w_full()
                     .h(px(slot_height))
                     .flex_shrink_0()
-                    .rounded(radius::MEDIUM)
+                    .rounded(corner_r)
                     .overflow_hidden()
                     .bg(hsla(0., 0., 0., 0.85))
                     .border(BORDER)
@@ -1149,7 +1152,7 @@ fn render_single_inspector(
             .w_full()
             .h(px(slot_height))
             .flex_shrink_0()
-            .rounded(radius::MEDIUM)
+            .rounded(corner_r)
             .overflow_hidden()
             .bg(p.tile_bg)
             .border(BORDER)
@@ -1165,6 +1168,7 @@ fn render_single_inspector(
                 Some(im) => img(im)
                     .id(("preview-anim", item_id as u64))
                     .size_full()
+                    .rounded(inner_corner_r)
                     .object_fit(if is_fill {
                         ObjectFit::Cover
                     } else {

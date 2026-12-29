@@ -638,6 +638,10 @@ const fn default_inspector_preview_max_height() -> u32 {
     240
 }
 
+const fn default_inspector_preview_corner_radius() -> u32 {
+    8
+}
+
 fn deserialize_tile_corner_radius<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<u32, D::Error> {
@@ -724,6 +728,7 @@ pub struct GallerySettings {
     pub gallery_topbar_accent: bool,
     pub inspector_preview_scale: InspectorPreviewScaleMode,
     pub inspector_preview_max_height: u32,
+    pub inspector_preview_corner_radius: u32,
     pub inspector_summary_fields: Vec<InspectorSummaryField>,
     pub inspector_tag_category_order: Vec<TagCategory>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -744,6 +749,12 @@ impl GallerySettings {
     #[must_use]
     pub fn inspector_preview_max_height_px(&self) -> f32 {
         self.inspector_preview_max_height.clamp(160, 520) as f32
+    }
+
+    /// Inspector preview corner radius clamped to `0.0..=24.0` px.
+    #[must_use]
+    pub fn inspector_preview_corner_radius_px(&self) -> f32 {
+        self.inspector_preview_corner_radius.min(24) as f32
     }
 
     /// Keep legacy `inspector_actions` synchronized with flattened `inspector_action_rows`.
@@ -787,6 +798,7 @@ impl Default for GallerySettings {
             gallery_topbar_accent: false,
             inspector_preview_scale: InspectorPreviewScaleMode::Fit,
             inspector_preview_max_height: default_inspector_preview_max_height(),
+            inspector_preview_corner_radius: default_inspector_preview_corner_radius(),
             inspector_summary_fields: InspectorSummaryField::defaults(),
             inspector_tag_category_order: TagCategory::default_inspector_order(),
             tag_category_colors: BTreeMap::new(),
@@ -840,6 +852,8 @@ struct RawGallerySettings {
     inspector_preview_scale: InspectorPreviewScaleMode,
     #[serde(default = "default_inspector_preview_max_height")]
     inspector_preview_max_height: u32,
+    #[serde(default = "default_inspector_preview_corner_radius")]
+    inspector_preview_corner_radius: u32,
     inspector_summary_fields: Vec<InspectorSummaryField>,
     inspector_tag_category_order: Vec<TagCategory>,
     tag_category_colors: BTreeMap<TagCategory, String>,
@@ -880,6 +894,7 @@ impl Default for RawGallerySettings {
             gallery_topbar_accent: d.gallery_topbar_accent,
             inspector_preview_scale: d.inspector_preview_scale,
             inspector_preview_max_height: d.inspector_preview_max_height,
+            inspector_preview_corner_radius: d.inspector_preview_corner_radius,
             inspector_summary_fields: d.inspector_summary_fields,
             inspector_tag_category_order: d.inspector_tag_category_order,
             tag_category_colors: d.tag_category_colors,
@@ -947,6 +962,7 @@ impl<'de> Deserialize<'de> for GallerySettings {
             gallery_topbar_accent: raw.gallery_topbar_accent,
             inspector_preview_scale: raw.inspector_preview_scale,
             inspector_preview_max_height: raw.inspector_preview_max_height.clamp(160, 520),
+            inspector_preview_corner_radius: raw.inspector_preview_corner_radius.min(24),
             inspector_summary_fields: raw.inspector_summary_fields,
             inspector_tag_category_order: normalize_category_order(
                 raw.inspector_tag_category_order,
@@ -1314,6 +1330,7 @@ mod tests {
             legacy.gallery.lightbox_button_corner,
             BadgeCorner::BottomRight
         );
+        assert_eq!(legacy.gallery.inspector_preview_corner_radius, 8);
         assert!(!legacy.gallery.gallery_topbar_accent);
 
         // Verify all legacy corner radius strings map to expected pixel values.
@@ -1341,6 +1358,7 @@ mod tests {
         custom.gallery.when_inspector_open = InspectorActionBarMode::HideFloatingBar;
         custom.gallery.inspector_preview_scale = InspectorPreviewScaleMode::Fill;
         custom.gallery.inspector_preview_max_height = 380;
+        custom.gallery.inspector_preview_corner_radius = 16;
         custom.gallery.inspector_summary_fields =
             vec![InspectorSummaryField::Format, InspectorSummaryField::Date];
         custom.gallery.inspector_action_rows = vec![
