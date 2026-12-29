@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -39,7 +40,11 @@ use crate::state::{
 };
 
 /// Snapshot of library data returned from a background query.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Gallery rows stay immutable after publication. Smart albums are behind a
+/// lock so every tab that shares this snapshot can refresh them without
+/// copying the media rows.
+#[derive(Debug)]
 pub struct LibrarySnapshot {
     pub groups: Vec<Group<MediaItem>>,
     pub total_matching: usize,
@@ -47,7 +52,110 @@ pub struct LibrarySnapshot {
     pub folder_stats: HashMap<i64, FolderStats>,
     pub counts: LibraryCounts,
     pub folder_roots: HashMap<i64, PathBuf>,
-    pub smart_albums: Vec<SmartAlbumSummary>,
+    /// Saved smart albums for this library. Shared by every `Arc` clone.
+    pub smart_albums: RwLock<Vec<SmartAlbumSummary>>,
+}
+
+impl Clone for LibrarySnapshot {
+    fn clone(&self) -> Self {
+        Self {
+            groups: self.groups.clone(),
+            total_matching: self.total_matching,
+            folders: self.folders.clone(),
+            folder_stats: self.folder_stats.clone(),
+            counts: self.counts,
+            folder_roots: self.folder_roots.clone(),
+            smart_albums: RwLock::new(self.smart_albums()),
+        }
+    }
+}
+
+impl PartialEq for LibrarySnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.groups == other.groups
+            && self.total_matching == other.total_matching
+            && self.folders == other.folders
+            && self.folder_stats == other.folder_stats
+            && self.counts == other.counts
+            && self.folder_roots == other.folder_roots
+            && self.smart_albums_eq(other)
+    }
+}
+
+impl LibrarySnapshot {
+    /// Empty snapshot used before the first library query finishes.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            groups: Vec::new(),
+            total_matching: 0,
+            folders: Vec::new(),
+            folder_stats: HashMap::new(),
+            counts: LibraryCounts::default(),
+            folder_roots: HashMap::new(),
+            smart_albums: RwLock::new(Vec::new()),
+        }
+    }
+
+    /// Saved albums currently attached to this snapshot.
+    ///
+    /// The returned list is a copy. Gallery rows are not copied.
+    #[must_use]
+    pub fn smart_albums(&self) -> Vec<SmartAlbumSummary> {
+        self.smart_albums
+            .read()
+            .expect("smart albums lock poisoned")
+            .clone()
+    }
+
+    /// Replace saved albums in place.
+    ///
+    /// Every `Arc` clone of this snapshot observes the new list. Media rows
+    /// stay where they are. Call [`share_smart_albums`] to cover galleries
+    /// that do not share this allocation.
+    pub fn set_smart_albums(&self, albums: Vec<SmartAlbumSummary>) {
+        let mut guard = self
+            .smart_albums
+            .write()
+            .expect("smart albums lock poisoned");
+        if *guard == albums {
+            return;
+        }
+        *guard = albums;
+    }
+
+    fn smart_albums_eq(&self, other: &Self) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        let left = self
+            .smart_albums
+            .read()
+            .expect("smart albums lock poisoned");
+        let right = other
+            .smart_albums
+            .read()
+            .expect("smart albums lock poisoned");
+        *left == *right
+    }
+}
+
+/// Write `albums` into each distinct snapshot.
+///
+/// Clones of one `Arc` are updated once, so tabs that share a gallery see the
+/// new albums without copying that gallery's media rows.
+pub fn share_smart_albums<'a>(
+    snapshots: impl IntoIterator<Item = &'a Arc<LibrarySnapshot>>,
+    albums: &[SmartAlbumSummary],
+) {
+    let mut seen: Vec<&Arc<LibrarySnapshot>> = Vec::new();
+    for snapshot in snapshots {
+        if seen.iter().any(|previous| Arc::ptr_eq(previous, snapshot)) {
+            continue;
+        }
+        seen.push(snapshot);
+        snapshot.set_smart_albums(albums.to_vec());
+    }
 }
 
 /// A background reload either keeps the snapshot already on screen or publishes a new one.
@@ -357,7 +465,7 @@ pub fn query_snapshot(
         folder_stats,
         counts,
         folder_roots,
-        smart_albums,
+        smart_albums: RwLock::new(smart_albums),
     })
 }
 
@@ -1983,9 +2091,9 @@ mod tests {
         settings.library.roots = roots;
         let tab = TabState::new(1, NavSection::AllMedia, seiri_core::GalleryLayoutMode::Grid);
         let qsnap = query_snapshot(&db_path, &settings, &tab).unwrap();
-        assert_eq!(qsnap.smart_albums.len(), 1);
-        assert_eq!(qsnap.smart_albums[0].album.id, sa.id);
-        assert_eq!(qsnap.smart_albums[0].item_count, 1);
+        assert_eq!(qsnap.smart_albums().len(), 1);
+        assert_eq!(qsnap.smart_albums()[0].album.id, sa.id);
+        assert_eq!(qsnap.smart_albums()[0].item_count, 1);
 
         // Suggested list excludes tags already saved as a Smart Album
         let (_, suggested_after) = load_smart_albums_bundle(&db_path).unwrap();
@@ -2237,14 +2345,57 @@ mod tests {
     }
 
     fn empty_snapshot() -> LibrarySnapshot {
-        LibrarySnapshot {
-            groups: Vec::new(),
-            total_matching: 0,
-            folders: Vec::new(),
-            folder_stats: HashMap::new(),
-            counts: LibraryCounts::default(),
-            folder_roots: HashMap::new(),
-            smart_albums: Vec::new(),
+        LibrarySnapshot::empty()
+    }
+
+    fn sample_album(id: i64) -> SmartAlbumSummary {
+        SmartAlbumSummary {
+            album: seiri_db::SmartAlbumRecord {
+                id,
+                name: "Favorites".to_string(),
+                query: SmartAlbumQuery::default(),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+            },
+            item_count: 3,
+            preview: None,
+        }
+    }
+
+    #[test]
+    fn shared_arc_sees_smart_album_refresh_without_copying_groups() {
+        let mut snapshot = empty_snapshot();
+        snapshot.groups.push(Group {
+            key: "all".to_string(),
+            items: Vec::new(),
+        });
+        let rows = snapshot.groups.as_ptr();
+        let current = Arc::new(snapshot);
+        let other_tab = Arc::clone(&current);
+        let separate_query = Arc::new(empty_snapshot());
+        let album = sample_album(7);
+
+        share_smart_albums(
+            [&current, &other_tab, &separate_query],
+            std::slice::from_ref(&album),
+        );
+
+        assert!(Arc::ptr_eq(&current, &other_tab));
+        assert_eq!(current.groups.as_ptr(), rows);
+        assert_eq!(other_tab.smart_albums()[0].album.id, 7);
+        assert_eq!(separate_query.smart_albums()[0].album.id, 7);
+        assert!(separate_query.groups.is_empty());
+
+        let mut reloaded = empty_snapshot();
+        reloaded.groups.push(Group {
+            key: "all".to_string(),
+            items: Vec::new(),
+        });
+        reloaded.set_smart_albums(vec![album]);
+        match reuse_snapshot(Some(Arc::clone(&current)), reloaded) {
+            SnapshotReuse::Unchanged(kept) => assert!(Arc::ptr_eq(&current, &kept)),
+            SnapshotReuse::Fresh(_) => {
+                panic!("album refresh already applied should not rebuild the gallery")
+            }
         }
     }
 

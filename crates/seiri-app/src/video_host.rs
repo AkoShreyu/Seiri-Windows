@@ -1584,11 +1584,12 @@ fn tick_player_sta(hwnd: HWND) {
             p.pending_start = 0;
             #[expect(unsafe_code, reason = "Start MFPlay once media item finishes opening")]
             // SAFETY: STA COM call. The result is handled after this borrow ends.
-            play_now = Some(unsafe {
+            let started = unsafe {
                 let _ = p.mp.SetVolume(p.volume);
                 let _ = p.mp.SetMute(p.muted);
                 p.mp.Play()
-            });
+            };
+            play_now = Some(started);
         } else if p.pending_start > 0 {
             p.pending_start -= 1;
         }

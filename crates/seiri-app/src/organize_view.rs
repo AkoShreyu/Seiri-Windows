@@ -206,7 +206,7 @@ impl SeiriShell {
                                 shell.organize_ui.review_target = Some((kind, ix.min(len - 1)));
                             }
                         }
-                        shell.snapshot.smart_albums = snap.smart_albums.clone();
+                        shell.publish_smart_albums(&snap.smart_albums);
                         shell.organize_ui.snapshot = snap;
                         if matches!(shell.current_tab().section, NavSection::Organize)
                             && shell.organize_ui.review_target.is_some()

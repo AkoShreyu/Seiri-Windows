@@ -36,7 +36,7 @@ impl SeiriShell {
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 if let Ok((albums, suggested)) = res {
-                    shell.snapshot.smart_albums = albums.clone();
+                    shell.publish_smart_albums(&albums);
                     shell.organize_ui.snapshot.smart_albums = albums;
                     shell.organize_ui.snapshot.suggested_albums = suggested;
                     cx.notify();

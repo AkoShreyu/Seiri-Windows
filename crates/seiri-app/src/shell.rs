@@ -18,7 +18,7 @@ use seiri_core::{
     Settings, TagCategory, TagSource,
 };
 use seiri_db::{
-    CaptionKind, FolderDirectoryTree, FolderRecord, LibraryCounts, MediaCaptionRecord,
+    CaptionKind, FolderDirectoryTree, FolderRecord, MediaCaptionRecord, SmartAlbumSummary,
     TagExplorerRow, TagLink, TagSuggestion,
 };
 use seiri_media::{
@@ -53,7 +53,8 @@ use seiri_app::library::{
     load_item_inspector, normalize_root_key, open_media_file, query_snapshot, read_media_sidecar,
     reconcile_roots_with_folders, remove_folder_from_db, remove_item_tag,
     rescan_roots_with_progress, reuse_snapshot, reveal_media_file, save_item_caption_or_transcript,
-    set_items_rating, set_media_favorite, suggest_query_tags, sync_sidecars_for_media_ids,
+    set_items_rating, set_media_favorite, share_smart_albums, suggest_query_tags,
+    sync_sidecars_for_media_ids,
 };
 use seiri_app::query_ux::{
     QueryValidation, SearchChipPolarity, SearchTagChip, extract_tag_draft, remove_search_chip,
@@ -521,15 +522,7 @@ impl SeiriShell {
             folders_expanded: true,
             smart_albums_expanded: true,
             preview_open: true,
-            snapshot: Arc::new(LibrarySnapshot {
-                groups: Vec::new(),
-                total_matching: 0,
-                folders: Vec::new(),
-                folder_stats: HashMap::new(),
-                counts: LibraryCounts::default(),
-                folder_roots: std::collections::HashMap::new(),
-                smart_albums: Vec::new(),
-            }),
+            snapshot: Arc::new(LibrarySnapshot::empty()),
             visible_items: Vec::new(),
             thumb_cache,
             scanning: false,
@@ -674,6 +667,17 @@ impl SeiriShell {
             }
         })
         .detach();
+    }
+
+    /// Refresh smart albums on the visible gallery and every cached tab.
+    ///
+    /// Tabs that already share a snapshot are updated once. Media rows stay put.
+    pub(crate) fn publish_smart_albums(&self, albums: &[SmartAlbumSummary]) {
+        share_smart_albums(
+            std::iter::once(&self.snapshot)
+                .chain(self.tab_galleries.values().map(|cached| &cached.snapshot)),
+            albums,
+        );
     }
 
     fn publish_snapshot(&mut self, snap: Arc<LibrarySnapshot>) {
@@ -3976,7 +3980,8 @@ impl SeiriShell {
             }
         }
 
-        if !self.snapshot.smart_albums.is_empty() {
+        let smart_albums = self.snapshot.smart_albums();
+        if !smart_albums.is_empty() {
             list = list.child(div().h(px(1.)).my(px(6.)).mx(px(4.)).bg(p.divider));
             if !collapsed {
                 let expanded = self.smart_albums_expanded;
@@ -4009,7 +4014,7 @@ impl SeiriShell {
             if self.smart_albums_expanded || collapsed {
                 let hover_bg = p.hover;
                 let pressed_bg = p.pressed;
-                for summary in &self.snapshot.smart_albums {
+                for summary in &smart_albums {
                     let summary_click = summary.clone();
                     let name_s: SharedString = summary.album.name.clone().into();
                     let count_n = summary.item_count;
