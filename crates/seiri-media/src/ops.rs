@@ -301,7 +301,110 @@ pub struct Launch {
     pub args: Vec<String>,
 }
 
+/// Which program should reveal a filesystem folder.
+///
+/// Used by the Windows reveal path. Linux tests cover the decision logic.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderHandler {
+    /// Stock Windows Explorer. Select the file with the shell, not `explorer.exe /select`.
+    WindowsExplorer,
+    /// RustyFiles (installed app or the Store `rustyfiles-open.exe` launcher).
+    RustyFiles { executable: String },
+    /// Some other default folder handler. Open the folder through the shell.
+    Other { executable: String },
+}
+
+/// First executable token of a registry shell command.
+///
+/// Quoted paths keep their spaces. The rest of the command (`"%1"`, `/idlist`) is ignored.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[must_use]
+pub fn command_executable(command: &str) -> Option<String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let token = if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"').unwrap_or(rest.len());
+        &rest[..end]
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    };
+    let token = token.trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+fn program_file_name(path: &str) -> &str {
+    // Registry commands are Windows paths. `Path::file_name` only splits on `\`
+    // when this code runs on Windows, so tests and any non-Windows caller would
+    // treat `C:\Windows\explorer.exe` as a third-party program.
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_rustyfiles_executable(path: &str) -> bool {
+    let name = program_file_name(path);
+    name.eq_ignore_ascii_case("rustyfiles.exe") || name.eq_ignore_ascii_case("rustyfiles-open.exe")
+}
+
+fn is_explorer_program(program: &str) -> bool {
+    let name = program_file_name(program);
+    name.eq_ignore_ascii_case("explorer") || name.eq_ignore_ascii_case("explorer.exe")
+}
+
+/// Pick a reveal target from the effective `Folder` / `Directory` shell commands.
+///
+/// `directory` is preferred for filesystem folders. RustyFiles wins if any of the
+/// three commands names it, so reveal never starts `explorer.exe` first.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[must_use]
+pub fn classify_folder_commands(
+    open: Option<&str>,
+    explore: Option<&str>,
+    directory: Option<&str>,
+) -> FolderHandler {
+    for command in [directory, open, explore].into_iter().flatten() {
+        if let Some(executable) = command_executable(command)
+            && is_rustyfiles_executable(&executable)
+        {
+            return FolderHandler::RustyFiles { executable };
+        }
+    }
+    match directory.or(open).or(explore).and_then(command_executable) {
+        Some(executable) if is_explorer_program(&executable) => FolderHandler::WindowsExplorer,
+        Some(executable) => FolderHandler::Other { executable },
+        None => FolderHandler::WindowsExplorer,
+    }
+}
+
+/// One argv element RustyFiles understands (`/select,<path>`).
+///
+/// The path is not passed through `cmd.exe`. Verbatim `\\?\` prefixes are removed
+/// so both the app and the Store launcher receive a normal path.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[must_use]
+pub fn reveal_select_arg(path: &Path) -> String {
+    format!("/select,{}", seiri_core::display_path(path))
+}
+
+/// Whether a finished process should be reported as a reveal failure.
+///
+/// `explorer.exe` returns exit code 1 after a successful `/select` launch.
+#[must_use]
+pub fn command_exit_is_error(program: &str, code: Option<i32>) -> bool {
+    match code {
+        Some(0) => false,
+        Some(1) if is_explorer_program(program) => false,
+        _ => true,
+    }
+}
+
 /// Command that shows `path` in the system file manager.
+///
+/// On Windows, [`reveal_path`] does not run this. It picks RustyFiles, another
+/// folder handler, or Explorer itself. This helper remains for callers that
+/// want the raw `explorer /select` invocation.
 #[must_use]
 pub fn reveal_launch(path: &Path) -> Launch {
     #[cfg(windows)]
@@ -352,13 +455,13 @@ pub fn open_launch(path: &Path) -> Launch {
 /// Returns an I/O error when the program cannot start, or a message when it exits non-zero.
 pub fn run_launch(launch: &Launch) -> Result<(), MediaError> {
     let status = Command::new(&launch.program).args(&launch.args).status()?;
-    if status.success() {
-        Ok(())
-    } else {
+    if command_exit_is_error(&launch.program, status.code()) {
         Err(MediaError::message(format!(
             "{} exited {status}",
             launch.program
         )))
+    } else {
+        Ok(())
     }
 }
 
@@ -688,6 +791,75 @@ mod tests {
         assert_eq!(&dib[48..56], &top_down[0..8]);
         assert!(build_dib_v3_bgra(0, 2, &[]).is_err());
         assert!(build_dib_v3_bgra(2, 2, &[0; 4]).is_err());
+    }
+
+    #[test]
+    fn folder_handler_detects_rustyfiles_explorer_and_other_managers() {
+        assert_eq!(
+            classify_folder_commands(None, None, None),
+            FolderHandler::WindowsExplorer
+        );
+        assert_eq!(
+            classify_folder_commands(Some(r"C:\Windows\explorer.exe"), None, None),
+            FolderHandler::WindowsExplorer
+        );
+        assert_eq!(
+            classify_folder_commands(
+                Some(r#"C:\Windows\explorer.exe /idlist,%I,%L"#),
+                None,
+                Some(r#"%SystemRoot%\explorer.exe"#),
+            ),
+            FolderHandler::WindowsExplorer
+        );
+        let rusty = r#""C:\Program Files\RustyFiles\rustyfiles.exe" "%1""#;
+        assert_eq!(
+            classify_folder_commands(Some(rusty), Some(rusty), Some(rusty)),
+            FolderHandler::RustyFiles {
+                executable: r"C:\Program Files\RustyFiles\rustyfiles.exe".to_string(),
+            }
+        );
+        let store = r#""C:\Users\A\AppData\Local\rustyfiles\store\rustyfiles-open.exe" "%1""#;
+        assert_eq!(
+            classify_folder_commands(Some(r"C:\Windows\explorer.exe"), None, Some(store)),
+            FolderHandler::RustyFiles {
+                executable: r"C:\Users\A\AppData\Local\rustyfiles\store\rustyfiles-open.exe"
+                    .to_string(),
+            }
+        );
+        assert_eq!(
+            classify_folder_commands(
+                Some(r"C:\Windows\explorer.exe"),
+                None,
+                Some(r#""D:\Tools\Total Commander\TOTALCMD64.EXE" "%1""#),
+            ),
+            FolderHandler::Other {
+                executable: r"D:\Tools\Total Commander\TOTALCMD64.EXE".to_string(),
+            }
+        );
+        assert_eq!(command_executable(""), None);
+        assert_eq!(command_executable("   "), None);
+    }
+
+    #[test]
+    fn reveal_select_arg_keeps_spaces_unicode_unc_and_strips_verbatim() {
+        assert_eq!(
+            reveal_select_arg(Path::new(r"C:\Users\A B\clip.mp4")),
+            r"/select,C:\Users\A B\clip.mp4"
+        );
+        assert_eq!(
+            reveal_select_arg(Path::new(r"\\?\C:\Users\A B\動画.mp4")),
+            r"/select,C:\Users\A B\動画.mp4"
+        );
+        assert_eq!(
+            reveal_select_arg(Path::new(r"\\?\UNC\nas\media\a b.mp4")),
+            r"/select,\\nas\media\a b.mp4"
+        );
+        assert!(!command_exit_is_error("explorer", Some(0)));
+        assert!(!command_exit_is_error("explorer.exe", Some(1)));
+        assert!(!command_exit_is_error(r"C:\Windows\explorer.exe", Some(1)));
+        assert!(command_exit_is_error("explorer", Some(2)));
+        assert!(command_exit_is_error("xdg-open", Some(1)));
+        assert!(command_exit_is_error("explorer", None));
     }
 
     #[test]

@@ -131,6 +131,7 @@ pub(crate) fn render_preview_pane(
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.preview_open = false;
                                     video_host::hide_immediate();
+                                    video_host::cancel_fallback();
                                     cx.notify();
                                 })),
                         ),
@@ -250,7 +251,14 @@ fn render_overview_inspector(shell: &SeiriShell, p: &Palette) -> AnyElement {
                                 }),
                         ),
                 )
-                .child(
+                .child(if shell.gallery_loading && tab.section.is_gallery() {
+                    div()
+                        .pt(px(2.))
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child("Loading library…")
+                        .into_any_element()
+                } else {
                     v_flex()
                         .pt(px(2.))
                         .child(stat_row("Total items", format_count(total)))
@@ -275,8 +283,9 @@ fn render_overview_inspector(shell: &SeiriShell, p: &Palette) -> AnyElement {
                                         .text_color(p.text)
                                         .child(format_bytes(total_bytes)),
                                 ),
-                        ),
-                ),
+                        )
+                        .into_any_element()
+                }),
         )
         .child(
             div()
@@ -1010,10 +1019,34 @@ fn render_single_inspector(
                     .bg(hsla(0., 0., 0., 0.85))
                     .border(BORDER)
                     .border_color(p.border)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        video_host::toggle();
-                        this.ensure_video_poll(cx);
-                    }))
+                    .on_click({
+                        let slot_path = abs.clone();
+                        let slot_owner = owner;
+                        cx.listener(move |this, _, window, cx| {
+                            let snap = video_host::snapshot();
+                            let matches = slot_path
+                                .as_ref()
+                                .is_some_and(|path| snap.active_path.as_ref() == Some(path));
+                            if matches && snap.converting {
+                                this.ensure_video_poll(cx);
+                                return;
+                            }
+                            if matches && snap.error.is_none() {
+                                video_host::toggle();
+                            } else if let Some(path) = slot_path.as_ref()
+                                && slot_owner != 0
+                                && let Some((rect, clip)) = video_host::clipped_screen_rects(
+                                    this.preview_video_bounds.get(),
+                                    window,
+                                )
+                            {
+                                video_host::play_or_attach(slot_owner, path, rect, clip);
+                            } else {
+                                video_host::toggle();
+                            }
+                            this.ensure_video_poll(cx);
+                        })
+                    })
                     .child(
                         canvas(
                             |_, _, _| {},
@@ -1905,6 +1938,8 @@ pub(crate) fn render_video_controls(
 ) -> AnyElement {
     let active_matches = media_path.is_some_and(|m| snap.active_path.as_deref() == Some(m));
     let playing = active_matches && snap.playing;
+    let snap_converting = snap.converting;
+    let snap_error_free = snap.error.is_none();
     let pos = if active_matches { snap.position } else { 0.0 };
     let dur = if active_matches { snap.duration } else { 0.0 };
     let frac = if dur > 0.01 {
@@ -1964,19 +1999,28 @@ pub(crate) fn render_video_controls(
         )
         .child(
             h_flex()
-                .gap(px(6.))
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .gap(px(4.))
                 .items_center()
-                .child(action_pill(
+                .child(video_icon_btn(
                     "vid-play-pause",
-                    if playing { "Pause" } else { "Play" },
                     if playing {
                         IconName::Pause
                     } else {
                         IconName::Play
                     },
+                    if playing { "Pause" } else { "Play" },
+                    false,
                     p,
                     cx.listener(move |this, _, _, cx| {
-                        if active_matches {
+                        let converting_this = active_matches && snap_converting;
+                        if converting_this {
+                            this.ensure_video_poll(cx);
+                            return;
+                        }
+                        if active_matches && snap_error_free {
                             video_host::toggle();
                         } else if let (Some(path), Some((rect, clip))) =
                             (path_owned.as_ref(), rect_opt)
@@ -1988,20 +2032,27 @@ pub(crate) fn render_video_controls(
                         cx.notify();
                     }),
                 ))
-                .child(div().text_xs().text_color(p.text_secondary).child(format!(
-                    "{} / {}",
-                    format_duration((pos * 1000.0) as i64),
-                    format_duration((dur * 1000.0) as i64)
-                )))
-                .child(div().flex_1())
-                .child(action_pill(
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(px(11.))
+                        .text_color(p.text_secondary)
+                        .child(format!(
+                            "{} / {}",
+                            format_duration((pos * 1000.0) as i64),
+                            format_duration((dur * 1000.0) as i64)
+                        )),
+                )
+                .child(video_icon_btn(
                     "vid-mute",
-                    if snap.muted { "Unmute" } else { "Mute" },
                     if snap.muted {
                         IconName::VolumeX
                     } else {
                         IconName::Volume2
                     },
+                    if snap.muted { "Unmute" } else { "Mute" },
+                    false,
                     p,
                     cx.listener(|_, _, _, cx| {
                         let s = video_host::snapshot();
@@ -2009,14 +2060,15 @@ pub(crate) fn render_video_controls(
                         cx.notify();
                     }),
                 ))
-                .child(action_pill(
+                .child(video_icon_btn(
                     "vid-loop",
-                    if snap.loop_enabled {
-                        "Loop: On"
-                    } else {
-                        "Loop: Off"
-                    },
                     IconName::Repeat,
+                    if snap.loop_enabled {
+                        "Loop on"
+                    } else {
+                        "Loop off"
+                    },
+                    snap.loop_enabled,
                     p,
                     cx.listener(|_, _, _, cx| {
                         let s = video_host::snapshot();
@@ -2025,35 +2077,50 @@ pub(crate) fn render_video_controls(
                     }),
                 )),
         )
-        .when_some(snap.error.as_ref(), |d, err| {
-            d.child(div().text_xs().text_color(p.danger).child(err.clone()))
+        .when(active_matches && snap.converting, |d| {
+            d.child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child("Converting for playback…"),
+            )
         })
+        .when_some(
+            snap.error.as_ref().filter(|_| !snap.converting),
+            |d, err| d.child(div().text_xs().text_color(p.danger).child(err.clone())),
+        )
         .into_any_element()
 }
 
-pub(crate) fn action_pill(
+fn video_icon_btn(
     id: &'static str,
-    label: &'static str,
     icon_name: IconName,
+    label: &'static str,
+    active: bool,
     p: &Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let tip: gpui::SharedString = label.into();
+    let hover = p.pressed;
     h_flex()
         .id(id)
-        .h(px(26.))
-        .px(px(8.))
-        .gap(px(4.))
+        .role(Role::Button)
+        .aria_label(tip.clone())
+        .size(px(24.))
+        .flex_shrink_0()
+        .justify_center()
         .items_center()
         .rounded(radius::SMALL)
         .border(BORDER)
-        .border_color(p.border)
-        .bg(p.hover.opacity(0.6))
-        .text_xs()
-        .text_color(p.text)
+        .border_color(if active { p.selection_border } else { p.border })
+        .bg(if active { p.selection } else { p.hover })
         .cursor_pointer()
-        .hover(|s| s.bg(p.hover))
-        .active(|s| s.bg(p.pressed))
-        .child(Icon::new(icon_name).size(icon::XS).text_color(p.accent))
-        .child(label)
+        .hover(move |s| s.bg(if active { p.selection } else { hover }))
+        .tooltip(move |_, cx| seiri_ui::tooltip::text(tip.clone(), cx))
+        .child(Icon::new(icon_name).size(icon::SM).text_color(if active {
+            p.accent
+        } else {
+            p.text
+        }))
         .on_click(on_click)
 }

@@ -62,7 +62,7 @@ pub use thumb::{
     ThumbDisk, ThumbDone, ThumbKey, ThumbOutcome, ThumbPool, ThumbRequest, ThumbnailSource,
     build_ffmpeg_scene_args, decode_cached_thumb, decode_preview_frames, decode_thumbnail,
     decode_thumbnail_checked, encode_rgba_png_to_path, extract_video_keyframes, find_ffmpeg_path,
-    is_legacy_poster, parse_ffmpeg_duration_secs, record_thumb,
+    h264_playback_args, is_legacy_poster, parse_ffmpeg_duration_secs, record_thumb,
 };
 pub use walk::{Walked, WalkedFile, walk_backend, walk_under, walk_under_with_progress};
 pub use watch::{DEFAULT_DEBOUNCE, LibraryWatcher};

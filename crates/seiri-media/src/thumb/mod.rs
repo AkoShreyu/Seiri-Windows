@@ -13,7 +13,7 @@ pub(crate) use decode::probe_duration_ffmpeg;
 pub use decode::{
     DEFAULT_EDGE_PX, DecodedFrame, DecodedThumb, RgbaThumb, build_ffmpeg_scene_args,
     decode_preview_frames, decode_thumbnail, decode_thumbnail_checked, encode_rgba_png_to_path,
-    extract_video_keyframes, find_ffmpeg_path, parse_ffmpeg_duration_secs,
+    extract_video_keyframes, find_ffmpeg_path, h264_playback_args, parse_ffmpeg_duration_secs,
 };
 pub use disk::{DiskStats, ThumbDisk, ThumbKey, decode_cached_thumb, is_legacy_poster};
 pub use pool::{

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Bounds, Pixels, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, E_NOTIMPL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateRectRgn, CreateSolidBrush, DeleteObject, FillRect, HBRUSH, HRGN, InvalidateRect,
     SetWindowRgn,
@@ -21,8 +21,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Media::MediaFoundation::{
     IMFPMediaPlayer, IMFPMediaPlayerCallback, IMFPMediaPlayerCallback_Impl, MF_VERSION,
     MFP_EVENT_HEADER, MFP_EVENT_TYPE_ERROR, MFP_EVENT_TYPE_MEDIAITEM_CREATED,
-    MFP_EVENT_TYPE_MEDIAITEM_SET, MFP_MEDIAPLAYER_STATE_PLAYING, MFP_MEDIAPLAYER_STATE_STOPPED,
-    MFP_OPTION_NO_REMOTE_DESKTOP_OPTIMIZATION, MFP_POSITIONTYPE_100NS, MFSTARTUP_FULL,
+    MFP_EVENT_TYPE_MEDIAITEM_SET, MFP_EVENT_TYPE_PLAY, MFP_MEDIAPLAYER_STATE_PLAYING,
+    MFP_MEDIAPLAYER_STATE_STOPPED, MFP_OPTION_NO_REMOTE_DESKTOP_OPTIMIZATION,
+    MFP_POSITIONTYPE_100NS, MFSTARTUP_FULL,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -52,6 +53,8 @@ pub struct VideoSnapshot {
     pub muted: bool,
     pub loop_enabled: bool,
     pub error: Option<String>,
+    /// MFPlay refused this file (`E_NOTIMPL`, usually AV1). A temporary H.264 copy is being made.
+    pub converting: bool,
 }
 
 impl Default for VideoSnapshot {
@@ -65,6 +68,7 @@ impl Default for VideoSnapshot {
             muted: false,
             loop_enabled: true,
             error: None,
+            converting: false,
         }
     }
 }
@@ -97,6 +101,20 @@ enum VideoCmd {
     SetLoop(bool),
     Hide,
     ReleaseIfMatching(Vec<PathBuf>, mpsc::Sender<()>),
+    /// Stop an in-flight H.264 conversion without closing a player that is already open.
+    CancelFallback,
+    /// MFPlay reported `E_NOTIMPL` for the player created with `serial`.
+    Unsupported {
+        serial: u64,
+    },
+    FallbackReady {
+        epoch: u64,
+        identity: PathBuf,
+        temp: PathBuf,
+    },
+    FallbackFailed {
+        epoch: u64,
+    },
 }
 
 struct StaRuntime {
@@ -109,6 +127,7 @@ static SNAPSHOT: OnceLock<Arc<Mutex<VideoSnapshot>>> = OnceLock::new();
 static SHOWN_HWND: AtomicIsize = AtomicIsize::new(0);
 static SHOWN_OWNER: AtomicIsize = AtomicIsize::new(0);
 static VIDEO_EPOCH: AtomicU64 = AtomicU64::new(0);
+static TRANSCODE_GEN: AtomicU64 = AtomicU64::new(0);
 static SHUTDOWN_SENT: AtomicBool = AtomicBool::new(false);
 
 fn shared_snapshot() -> &'static Arc<Mutex<VideoSnapshot>> {
@@ -187,26 +206,28 @@ fn ensure_runtime() -> &'static StaRuntime {
     })
 }
 
-fn send_cmd(cmd: VideoCmd) {
+fn send_cmd(cmd: VideoCmd) -> bool {
     if SHUTDOWN_SENT.load(Ordering::SeqCst) {
-        return;
+        return false;
     }
     let rt = ensure_runtime();
-    if rt.tx.send(cmd).is_ok() {
-        let hwnd_raw = rt.cmd_hwnd.load(Ordering::SeqCst);
-        if hwnd_raw != 0 {
-            #[expect(unsafe_code, reason = "PostMessageW wakes the STA message loop")]
-            // SAFETY: `hwnd_raw` is a valid HWND created on `seiri-video-sta` with `WM_APP_CMD`.
-            unsafe {
-                let _ = PostMessageW(
-                    Some(HWND(hwnd_raw as *mut _)),
-                    WM_APP_CMD,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
+    if rt.tx.send(cmd).is_err() {
+        return false;
+    }
+    let hwnd_raw = rt.cmd_hwnd.load(Ordering::SeqCst);
+    if hwnd_raw != 0 {
+        #[expect(unsafe_code, reason = "PostMessageW wakes the STA message loop")]
+        // SAFETY: `hwnd_raw` is a valid HWND created on `seiri-video-sta` with `WM_APP_CMD`.
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd_raw as *mut _)),
+                WM_APP_CMD,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     }
+    true
 }
 
 pub fn play_or_attach(owner: isize, path: &Path, rect: [i32; 4], clip: Option<[i32; 4]>) {
@@ -304,8 +325,17 @@ pub fn release_paths(paths: &[PathBuf]) {
     let _ = done_rx.recv_timeout(Duration::from_millis(500));
 }
 
+/// Stop an H.264 fallback that is no longer the video on screen. A playing file stays paused.
+pub fn cancel_fallback() {
+    if !snapshot().converting {
+        return;
+    }
+    send_cmd(VideoCmd::CancelFallback);
+}
+
 pub fn shutdown() {
     SHUTDOWN_SENT.store(true, Ordering::SeqCst);
+    cancel_transcode();
     let hwnd_raw = SHOWN_HWND.load(Ordering::SeqCst);
     if hwnd_raw != 0 {
         #[expect(unsafe_code, reason = "Hide and signal STA loop exit on shutdown")]
@@ -348,6 +378,7 @@ mod cb_impl {
     pub(super) struct PlayerCallback {
         pub(super) path: PathBuf,
         pub(super) hwnd_raw: isize,
+        pub(super) serial: u64,
     }
 
     impl IMFPMediaPlayerCallback_Impl for PlayerCallback_Impl {
@@ -357,39 +388,58 @@ mod cb_impl {
             }
             // SAFETY: MFPlay supplies a valid `MFP_EVENT_HEADER` pointer for the duration of this call.
             let ev = unsafe { &*peventheader };
-            let is_err = ev.eEventType == MFP_EVENT_TYPE_ERROR || ev.hrEvent.is_err();
-            if is_err
-                && matches!(
-                    ev.eEventType,
-                    MFP_EVENT_TYPE_ERROR
-                        | MFP_EVENT_TYPE_MEDIAITEM_CREATED
-                        | MFP_EVENT_TYPE_MEDIAITEM_SET
-                )
-            {
-                let msg = super::format_mf_video_error(ev.hrEvent);
-                if let Ok(mut snap) = super::shared_snapshot().lock()
-                    && snap.active_path.as_ref() == Some(&self.path)
-                {
-                    snap.playing = false;
-                    snap.error = Some(msg);
-                }
+            let watched = matches!(
+                ev.eEventType,
+                MFP_EVENT_TYPE_ERROR
+                    | MFP_EVENT_TYPE_MEDIAITEM_CREATED
+                    | MFP_EVENT_TYPE_MEDIAITEM_SET
+                    | MFP_EVENT_TYPE_PLAY
+            );
+            if !watched || !ev.hrEvent.is_err() {
+                return;
+            }
+            // AV1 (and some AAC profiles) open, then Play completes with E_NOTIMPL.
+            // Ask the STA thread to transcode once. Do not surface that as a hard error yet.
+            if super::hresult_not_implemented(ev.hrEvent) {
+                super::send_cmd(super::VideoCmd::Unsupported {
+                    serial: self.serial,
+                });
                 if self.hwnd_raw != 0 {
                     // SAFETY: `hwnd_raw` is the live `seiri-video-sta` host window.
                     unsafe {
                         let _ = ShowWindowAsync(HWND(self.hwnd_raw as *mut _), SW_HIDE);
-                        let _ = PostMessageW(
-                            Some(HWND(self.hwnd_raw as *mut _)),
-                            WM_APP_CMD,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
                     }
+                }
+                return;
+            }
+            let msg = super::format_mf_video_error(ev.hrEvent);
+            if let Ok(mut snap) = super::shared_snapshot().lock()
+                && snap.active_path.as_ref() == Some(&self.path)
+            {
+                snap.playing = false;
+                snap.converting = false;
+                snap.error = Some(msg);
+            }
+            if self.hwnd_raw != 0 {
+                // SAFETY: `hwnd_raw` is the live `seiri-video-sta` host window.
+                unsafe {
+                    let _ = ShowWindowAsync(HWND(self.hwnd_raw as *mut _), SW_HIDE);
+                    let _ = PostMessageW(
+                        Some(HWND(self.hwnd_raw as *mut _)),
+                        WM_APP_CMD,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
                 }
             }
         }
     }
 }
 use cb_impl::PlayerCallback;
+
+fn hresult_not_implemented(hr: HRESULT) -> bool {
+    hr == E_NOTIMPL
+}
 
 fn format_mf_video_error(hr: HRESULT) -> String {
     let code = hr.0 as u32;
@@ -412,6 +462,25 @@ struct StaState {
     last_owner: isize,
     last_rect: [i32; 4],
     last_clip: Option<[i32; 4]>,
+    /// Generation of the H.264 fallback started for this open. `0` means none.
+    convert_epoch: u64,
+    /// This open already tried FFmpeg. A second `E_NOTIMPL` is reported as an error.
+    fallback_attempted: bool,
+    converting: bool,
+    /// Modal, scroll, or leaving the item hid the overlay. Keep converting, but do not show it.
+    overlay_hidden: bool,
+    /// Bumped whenever the MFPlay player is replaced so late callbacks are ignored.
+    player_serial: u64,
+    fallback_place: Option<FallbackPlace>,
+    temp_playback: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct FallbackPlace {
+    owner: isize,
+    rect: [i32; 4],
+    clip: Option<[i32; 4]>,
+    identity: PathBuf,
 }
 
 thread_local! {
@@ -507,6 +576,13 @@ fn sta_thread_main(rx: mpsc::Receiver<VideoCmd>, hwnd_tx: mpsc::SyncSender<isize
                 last_owner: 0,
                 last_rect: [0; 4],
                 last_clip: None,
+                convert_epoch: 0,
+                fallback_attempted: false,
+                converting: false,
+                overlay_hidden: false,
+                player_serial: 0,
+                fallback_place: None,
+                temp_playback: None,
             });
         });
         let _ = hwnd_tx.send(hwnd.0 as isize);
@@ -523,6 +599,7 @@ fn sta_thread_main(rx: mpsc::Receiver<VideoCmd>, hwnd_tx: mpsc::SyncSender<isize
         }
 
         shutdown_player_sta();
+        discard_temp_playback();
         let _ = DestroyWindow(hwnd);
         SHOWN_HWND.store(0, Ordering::SeqCst);
         CoUninitialize();
@@ -702,8 +779,393 @@ fn hide_host_sta(hwnd: HWND) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenResult {
+    Opened,
+    Transcoding,
+    Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartMode {
+    Play,
+    Paused,
+}
+
+struct TranscodeJob {
+    epoch: u64,
+    child: Mutex<Option<std::process::Child>>,
+    temp: PathBuf,
+}
+
+static TRANSCODE: Mutex<Option<Arc<TranscodeJob>>> = Mutex::new(None);
+
+fn reap_transcode_child(job: &TranscodeJob) {
+    let child = job.child.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(mut child) = child {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn cancel_transcode() {
+    let job = TRANSCODE.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(job) = job {
+        reap_transcode_child(&job);
+        let _ = std::fs::remove_file(&job.temp);
+    }
+}
+
+fn transcode_is_current(job: &TranscodeJob) -> bool {
+    if SHUTDOWN_SENT.load(Ordering::SeqCst) {
+        return false;
+    }
+    TRANSCODE
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|current| current.epoch == job.epoch))
+        .unwrap_or(false)
+}
+
+fn release_transcode_slot(job: &TranscodeJob) {
+    if let Ok(mut slot) = TRANSCODE.lock()
+        && slot
+            .as_ref()
+            .is_some_and(|current| current.epoch == job.epoch)
+    {
+        slot.take();
+    }
+}
+
+fn replace_transcode_job(job: Arc<TranscodeJob>) {
+    let previous = TRANSCODE.lock().ok().and_then(|mut slot| slot.replace(job));
+    if let Some(previous) = previous {
+        reap_transcode_child(&previous);
+        let _ = std::fs::remove_file(&previous.temp);
+    }
+}
+
+fn discard_temp_playback() {
+    let path = STA_STATE.with(|state| {
+        state
+            .borrow_mut()
+            .as_mut()
+            .and_then(|st| st.temp_playback.take())
+    });
+    if let Some(path) = path {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn note_playback_error(message: String) {
+    if let Ok(mut snap) = shared_snapshot().lock() {
+        snap.playing = false;
+        snap.converting = false;
+        snap.error = Some(message);
+    }
+    STA_STATE.with(|state| {
+        if let Some(st) = state.borrow_mut().as_mut() {
+            st.converting = false;
+        }
+    });
+}
+
+fn playback_geometry() -> Option<(PathBuf, isize, [i32; 4], Option<[i32; 4]>)> {
+    STA_STATE.with(|state| {
+        let st = state.borrow();
+        let st = st.as_ref()?;
+        if let Some(player) = st.player.as_ref() {
+            return Some((player.path.clone(), st.owner, st.last_rect, st.last_clip));
+        }
+        let place = st.fallback_place.as_ref()?;
+        Some((place.identity.clone(), place.owner, place.rect, place.clip))
+    })
+}
+
+/// MFPlay cannot play this file. Convert it once, off this thread, and keep the original path as the UI identity.
+fn start_transcode(
+    hwnd: HWND,
+    identity: PathBuf,
+    owner: isize,
+    rect: [i32; 4],
+    clip: Option<[i32; 4]>,
+) {
+    let already = STA_STATE.with(|state| {
+        state
+            .borrow()
+            .as_ref()
+            .is_some_and(|st| st.fallback_attempted)
+    });
+    if already {
+        let converting =
+            STA_STATE.with(|state| state.borrow().as_ref().is_some_and(|st| st.converting));
+        if !converting {
+            discard_temp_playback();
+            note_playback_error(format_mf_video_error(E_NOTIMPL));
+            hide_host_sta(hwnd);
+        }
+        return;
+    }
+    let epoch = TRANSCODE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    STA_STATE.with(|state| {
+        if let Some(st) = state.borrow_mut().as_mut() {
+            st.convert_epoch = epoch;
+            st.fallback_attempted = true;
+            st.converting = true;
+            st.fallback_place = Some(FallbackPlace {
+                owner,
+                rect,
+                clip,
+                identity: identity.clone(),
+            });
+        }
+    });
+    shutdown_player_sta();
+    discard_temp_playback();
+    hide_host_sta(hwnd);
+    if let Ok(mut snap) = shared_snapshot().lock() {
+        snap.active_path = Some(identity.clone());
+        snap.playing = false;
+        snap.position = 0.0;
+        snap.duration = 0.0;
+        snap.error = None;
+        snap.converting = true;
+    }
+    let Some(ffmpeg) = seiri_media::find_ffmpeg_path(None) else {
+        note_playback_error("FFmpeg is not installed — click Open to play externally".to_string());
+        hide_host_sta(hwnd);
+        return;
+    };
+    let temp =
+        std::env::temp_dir().join(format!("seiri-playback-{}-{epoch}.mp4", std::process::id()));
+    let job = Arc::new(TranscodeJob {
+        epoch,
+        child: Mutex::new(None),
+        temp: temp.clone(),
+    });
+    replace_transcode_job(Arc::clone(&job));
+    let _ = std::thread::Builder::new()
+        .name("seiri-video-transcode".to_string())
+        .spawn(move || transcode_worker(job, ffmpeg, identity, temp));
+}
+
+fn transcode_worker(job: Arc<TranscodeJob>, ffmpeg: PathBuf, identity: PathBuf, temp: PathBuf) {
+    let mut cmd = std::process::Command::new(&ffmpeg);
+    cmd.args(seiri_media::h264_playback_args(&identity, &temp));
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(_) => {
+            let _ = std::fs::remove_file(&temp);
+            if transcode_is_current(&job) {
+                let _ = send_cmd(VideoCmd::FallbackFailed { epoch: job.epoch });
+            }
+            release_transcode_slot(&job);
+            return;
+        }
+    };
+    if let Ok(mut slot) = job.child.lock() {
+        *slot = Some(child);
+    }
+    loop {
+        if !transcode_is_current(&job) {
+            reap_transcode_child(&job);
+            let _ = std::fs::remove_file(&temp);
+            return;
+        }
+        let polled = job.child.lock().ok().and_then(|mut slot| {
+            let child = slot.as_mut()?;
+            Some(child.try_wait())
+        });
+        match polled {
+            Some(Ok(None)) => std::thread::sleep(Duration::from_millis(40)),
+            Some(Ok(Some(status))) => {
+                if !transcode_is_current(&job) {
+                    let _ = std::fs::remove_file(&temp);
+                    return;
+                }
+                if status.success() && temp.is_file() {
+                    let sent = send_cmd(VideoCmd::FallbackReady {
+                        epoch: job.epoch,
+                        identity,
+                        temp: temp.clone(),
+                    });
+                    if !sent {
+                        let _ = std::fs::remove_file(&temp);
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&temp);
+                    if transcode_is_current(&job) {
+                        let _ = send_cmd(VideoCmd::FallbackFailed { epoch: job.epoch });
+                    }
+                }
+                reap_transcode_child(&job);
+                release_transcode_slot(&job);
+                return;
+            }
+            Some(Err(_)) | None => {
+                reap_transcode_child(&job);
+                let _ = std::fs::remove_file(&temp);
+                if transcode_is_current(&job) {
+                    let _ = send_cmd(VideoCmd::FallbackFailed { epoch: job.epoch });
+                }
+                release_transcode_slot(&job);
+                return;
+            }
+        }
+    }
+}
+
+fn start_transcode_from_state(hwnd: HWND) {
+    let Some((identity, owner, rect, clip)) = playback_geometry() else {
+        note_playback_error(format_mf_video_error(E_NOTIMPL));
+        hide_host_sta(hwnd);
+        return;
+    };
+    start_transcode(hwnd, identity, owner, rect, clip);
+}
+
+fn play_result_is_unsupported(result: windows::core::Result<()>, hwnd: HWND) -> bool {
+    match result {
+        Ok(()) => false,
+        Err(err) if hresult_not_implemented(err.code()) => {
+            start_transcode_from_state(hwnd);
+            true
+        }
+        Err(err) => {
+            note_playback_error(format_mf_video_error(err.code()));
+            hide_host_sta(hwnd);
+            true
+        }
+    }
+}
+
+fn open_player(
+    hwnd: HWND,
+    identity: PathBuf,
+    source: &Path,
+    owner: isize,
+    rect: [i32; 4],
+    clip: Option<[i32; 4]>,
+    start: StartMode,
+) -> OpenResult {
+    let Some(create) = load_mfp_create() else {
+        if let Ok(mut snap) = shared_snapshot().lock() {
+            snap.active_path = Some(identity);
+            snap.playing = false;
+            snap.converting = false;
+            snap.error = Some("Media Foundation unavailable".to_string());
+        }
+        return OpenResult::Failed;
+    };
+    let clean_path = seiri_core::strip_verbatim_path(source);
+    let wide = wide_null(&clean_path);
+    let serial = STA_STATE.with(|state| {
+        state
+            .borrow_mut()
+            .as_mut()
+            .map(|st| {
+                st.player_serial = st.player_serial.wrapping_add(1).max(1);
+                st.player_serial
+            })
+            .unwrap_or(1)
+    });
+    let cb: IMFPMediaPlayerCallback = PlayerCallback {
+        path: identity.clone(),
+        hwnd_raw: hwnd.0 as isize,
+        serial,
+    }
+    .into();
+    let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+    #[expect(unsafe_code, reason = "Create MFPlay player bound to host HWND")]
+    // SAFETY: `wide` is null-terminated UTF-16, `cb` is valid COM callback, `hwnd` is alive on this STA thread.
+    let hr = unsafe {
+        create(
+            PCWSTR(wide.as_ptr()),
+            BOOL(0),
+            MFP_OPTION_NO_REMOTE_DESKTOP_OPTIMIZATION.0 as u32,
+            cb.as_raw(),
+            hwnd,
+            &mut raw,
+        )
+    };
+    if hresult_not_implemented(hr) {
+        if !raw.is_null() {
+            #[expect(
+                unsafe_code,
+                reason = "Release a player MFPlay returned with E_NOTIMPL"
+            )]
+            // SAFETY: a non-null `raw` from MFPCreateMediaPlayer is an owned IMFPMediaPlayer.
+            unsafe {
+                let mp = IMFPMediaPlayer::from_raw(raw);
+                let _ = mp.Shutdown();
+            }
+        }
+        start_transcode(hwnd, identity, owner, rect, clip);
+        return OpenResult::Transcoding;
+    }
+    if hr.is_err() || raw.is_null() {
+        if let Ok(mut snap) = shared_snapshot().lock() {
+            snap.active_path = Some(identity);
+            snap.playing = false;
+            snap.converting = false;
+            snap.error = Some(format_mf_video_error(hr));
+        }
+        hide_host_sta(hwnd);
+        return OpenResult::Failed;
+    }
+    #[expect(
+        unsafe_code,
+        reason = "Take ownership of created IMFPMediaPlayer COM ptr"
+    )]
+    // SAFETY: `MFPCreateMediaPlayer` succeeded and wrote non-null `raw`.
+    let mp = unsafe { IMFPMediaPlayer::from_raw(raw) };
+    let (vol, mutd, looping) = shared_snapshot()
+        .lock()
+        .map(|s| (s.volume, s.muted, s.loop_enabled))
+        .unwrap_or((1.0, false, true));
+    let autoplay = start == StartMode::Play;
+    STA_STATE.with(|state| {
+        if let Some(st) = state.borrow_mut().as_mut() {
+            st.owner = owner;
+            st.converting = false;
+            st.player = Some(ActivePlayer {
+                path: identity.clone(),
+                mp,
+                _cb: cb,
+                want_playing: autoplay,
+                pending_start: if autoplay { 200 } else { 0 },
+                asked_at: autoplay.then_some((true, Instant::now())),
+                volume: vol,
+                muted: mutd,
+                loop_enabled: looping,
+            });
+        }
+    });
+    if let Ok(mut snap) = shared_snapshot().lock() {
+        snap.active_path = Some(identity);
+        snap.playing = autoplay;
+        snap.converting = false;
+        snap.position = 0.0;
+        snap.error = None;
+    }
+    OpenResult::Opened
+}
+
 fn shutdown_player_sta() {
-    let player = STA_STATE.with(|s| s.borrow_mut().as_mut().and_then(|st| st.player.take()));
+    let player = STA_STATE.with(|s| {
+        let mut slot = s.borrow_mut();
+        let Some(st) = slot.as_mut() else {
+            return None;
+        };
+        st.player_serial = st.player_serial.wrapping_add(1);
+        st.player.take()
+    });
     if let Some(p) = player {
         #[expect(unsafe_code, reason = "Shutdown IMFPMediaPlayer cleanly on STA thread")]
         // SAFETY: `p.mp` is owned and used solely on `seiri-video-sta`.
@@ -728,6 +1190,7 @@ fn handle_cmd(cmd: VideoCmd) {
                 hide_host_sta(hwnd);
                 return;
             }
+            cancel_transcode();
             let same = STA_STATE.with(|s| {
                 s.borrow()
                     .as_ref()
@@ -736,79 +1199,38 @@ fn handle_cmd(cmd: VideoCmd) {
             });
             if !same {
                 shutdown_player_sta();
-                let Some(create) = load_mfp_create() else {
-                    if let Ok(mut snap) = shared_snapshot().lock() {
-                        snap.active_path = Some(path);
-                        snap.playing = false;
-                        snap.error = Some("Media Foundation unavailable".to_string());
-                    }
-                    return;
-                };
-                let clean_path = seiri_core::strip_verbatim_path(&path);
-                let wide = wide_null(&clean_path);
-                let cb: IMFPMediaPlayerCallback = PlayerCallback {
-                    path: path.clone(),
-                    hwnd_raw: hwnd.0 as isize,
-                }
-                .into();
-                let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
-                #[expect(unsafe_code, reason = "Create MFPlay player bound to host HWND")]
-                // SAFETY: `wide` is null-terminated UTF-16, `cb` is valid COM callback, `hwnd` is alive on this STA thread.
-                let hr = unsafe {
-                    create(
-                        PCWSTR(wide.as_ptr()),
-                        BOOL(0),
-                        MFP_OPTION_NO_REMOTE_DESKTOP_OPTIMIZATION.0 as u32,
-                        cb.as_raw(),
-                        hwnd,
-                        &mut raw,
-                    )
-                };
-                if hr.is_err() || raw.is_null() {
-                    if let Ok(mut snap) = shared_snapshot().lock() {
-                        snap.active_path = Some(path);
-                        snap.playing = false;
-                        snap.error = Some(format_mf_video_error(hr));
-                    }
-                    hide_host_sta(hwnd);
-                    return;
-                }
-                #[expect(
-                    unsafe_code,
-                    reason = "Take ownership of created IMFPMediaPlayer COM ptr"
-                )]
-                // SAFETY: `MFPCreateMediaPlayer` succeeded and wrote non-null `raw`.
-                let mp = unsafe { IMFPMediaPlayer::from_raw(raw) };
-                let (vol, mutd, looping) = shared_snapshot()
-                    .lock()
-                    .map(|s| (s.volume, s.muted, s.loop_enabled))
-                    .unwrap_or((1.0, false, true));
-                STA_STATE.with(|s| {
-                    if let Some(st) = s.borrow_mut().as_mut() {
+                discard_temp_playback();
+                STA_STATE.with(|state| {
+                    if let Some(st) = state.borrow_mut().as_mut() {
+                        st.converting = false;
+                        st.fallback_attempted = false;
+                        st.convert_epoch = 0;
+                        st.fallback_place = None;
+                        st.overlay_hidden = false;
                         st.owner = owner;
-                        st.player = Some(ActivePlayer {
-                            path: path.clone(),
-                            mp,
-                            _cb: cb,
-                            want_playing: true,
-                            pending_start: 200,
-                            asked_at: Some((true, Instant::now())),
-                            volume: vol,
-                            muted: mutd,
-                            loop_enabled: looping,
-                        });
                     }
                 });
                 if let Ok(mut snap) = shared_snapshot().lock() {
-                    snap.active_path = Some(path);
-                    snap.playing = true;
-                    snap.position = 0.0;
+                    snap.converting = false;
                     snap.error = None;
+                }
+                if open_player(
+                    hwnd,
+                    path.clone(),
+                    &path,
+                    owner,
+                    rect,
+                    clip,
+                    StartMode::Play,
+                ) != OpenResult::Opened
+                {
+                    return;
                 }
             } else {
                 STA_STATE.with(|s| {
                     if let Some(st) = s.borrow_mut().as_mut() {
                         st.owner = owner;
+                        st.overlay_hidden = false;
                         if let Some(p) = st.player.as_mut() {
                             p.want_playing = true;
                             p.asked_at = Some((true, Instant::now()));
@@ -826,6 +1248,26 @@ fn handle_cmd(cmd: VideoCmd) {
             tick_player_sta(hwnd);
         }
         VideoCmd::Reposition { owner, rect, clip } => {
+            let converting = STA_STATE.with(|state| {
+                let mut slot = state.borrow_mut();
+                let Some(st) = slot.as_mut() else {
+                    return false;
+                };
+                st.overlay_hidden = false;
+                st.owner = owner;
+                if !st.converting {
+                    return false;
+                }
+                if let Some(place) = st.fallback_place.as_mut() {
+                    place.owner = owner;
+                    place.rect = rect;
+                    place.clip = clip;
+                }
+                true
+            });
+            if converting {
+                return;
+            }
             let has_player = STA_STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     st.owner = owner;
@@ -864,20 +1306,27 @@ fn handle_cmd(cmd: VideoCmd) {
             if let Some((mp, next, vol, muted)) = info {
                 #[expect(unsafe_code, reason = "Play or pause IMFPMediaPlayer on STA thread")]
                 // SAFETY: STA COM call.
-                unsafe {
+                let failed = unsafe {
                     if next {
                         let _ = mp.SetVolume(vol);
                         let _ = mp.SetMute(muted);
-                        if mp.GetMediaItem().is_ok() {
-                            let _ = mp.Play();
-                            let _ = mp.UpdateVideo();
-                        }
+                        let failed = if mp.GetMediaItem().is_ok() {
+                            let failed = play_result_is_unsupported(mp.Play(), hwnd);
+                            if !failed {
+                                let _ = mp.UpdateVideo();
+                            }
+                            failed
+                        } else {
+                            false
+                        };
                         let _ = SetTimer(Some(hwnd), PLAY_TIMER, 30, None);
+                        failed
                     } else {
                         let _ = mp.Pause();
+                        false
                     }
-                }
-                if let Ok(mut snap) = shared_snapshot().lock() {
+                };
+                if !failed && let Ok(mut snap) = shared_snapshot().lock() {
                     snap.playing = next;
                 }
             }
@@ -936,10 +1385,127 @@ fn handle_cmd(cmd: VideoCmd) {
                 }
             });
         }
+        VideoCmd::CancelFallback => {
+            let converting =
+                STA_STATE.with(|state| state.borrow().as_ref().is_some_and(|st| st.converting));
+            if !converting {
+                return;
+            }
+            cancel_transcode();
+            STA_STATE.with(|state| {
+                if let Some(st) = state.borrow_mut().as_mut() {
+                    st.converting = false;
+                    st.fallback_attempted = false;
+                    st.convert_epoch = 0;
+                    st.fallback_place = None;
+                }
+            });
+            discard_temp_playback();
+            if let Ok(mut snap) = shared_snapshot().lock() {
+                snap.active_path = None;
+                snap.playing = false;
+                snap.converting = false;
+                snap.error = None;
+            }
+        }
+        VideoCmd::Unsupported { serial } => {
+            let current = STA_STATE.with(|state| {
+                state
+                    .borrow()
+                    .as_ref()
+                    .map(|st| st.player_serial)
+                    .unwrap_or(0)
+            });
+            if serial == current {
+                start_transcode_from_state(hwnd);
+            }
+        }
+        VideoCmd::FallbackReady {
+            epoch,
+            identity,
+            temp,
+        } => {
+            let accept = !SHUTDOWN_SENT.load(Ordering::SeqCst)
+                && STA_STATE.with(|state| {
+                    state
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|st| st.converting && st.convert_epoch == epoch)
+                });
+            if !accept {
+                let _ = std::fs::remove_file(&temp);
+                return;
+            }
+            let place = STA_STATE.with(|state| {
+                state.borrow().as_ref().and_then(|st| {
+                    st.fallback_place
+                        .as_ref()
+                        .filter(|place| place.identity == identity)
+                        .cloned()
+                })
+            });
+            let Some(place) = place else {
+                let _ = std::fs::remove_file(&temp);
+                return;
+            };
+            let show = !STA_STATE
+                .with(|state| state.borrow().as_ref().is_some_and(|st| st.overlay_hidden))
+                && owner_visible(place.owner);
+            let mode = if show {
+                StartMode::Play
+            } else {
+                StartMode::Paused
+            };
+            STA_STATE.with(|state| {
+                if let Some(st) = state.borrow_mut().as_mut() {
+                    st.temp_playback = Some(temp.clone());
+                    st.converting = false;
+                }
+            });
+            if open_player(
+                hwnd,
+                identity,
+                &temp,
+                place.owner,
+                place.rect,
+                place.clip,
+                mode,
+            ) != OpenResult::Opened
+            {
+                discard_temp_playback();
+                return;
+            }
+            if show {
+                let _ = position_host(hwnd, place.owner, place.rect, place.clip);
+                #[expect(unsafe_code, reason = "Start playback poll after H.264 fallback")]
+                // SAFETY: valid STA HWND.
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), PLAY_TIMER, 30, None);
+                }
+                tick_player_sta(hwnd);
+            }
+        }
+        VideoCmd::FallbackFailed { epoch } => {
+            let accept = !SHUTDOWN_SENT.load(Ordering::SeqCst)
+                && STA_STATE.with(|state| {
+                    state
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|st| st.converting && st.convert_epoch == epoch)
+                });
+            if !accept {
+                return;
+            }
+            note_playback_error(
+                "Could not convert this video for playback — click Open to play externally"
+                    .to_string(),
+            );
+            hide_host_sta(hwnd);
+        }
         VideoCmd::Hide => {
             STA_STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
-                    st.owner = 0;
+                    st.overlay_hidden = true;
                     if let Some(p) = st.player.as_mut() {
                         p.want_playing = false;
                         #[expect(unsafe_code, reason = "Pause MFPlay on overlay hide")]
@@ -957,17 +1523,34 @@ fn handle_cmd(cmd: VideoCmd) {
         }
         VideoCmd::ReleaseIfMatching(paths, done) => {
             let hit = STA_STATE.with(|s| {
-                s.borrow()
-                    .as_ref()
-                    .and_then(|st| st.player.as_ref())
-                    .is_some_and(|p| paths.iter().any(|target| p.path.starts_with(target)))
+                s.borrow().as_ref().is_some_and(|st| {
+                    let identity = st
+                        .player
+                        .as_ref()
+                        .map(|player| &player.path)
+                        .or_else(|| st.fallback_place.as_ref().map(|place| &place.identity));
+                    identity.is_some_and(|path| paths.iter().any(|target| path.starts_with(target)))
+                })
             });
             if hit {
+                cancel_transcode();
+                STA_STATE.with(|s| {
+                    if let Some(st) = s.borrow_mut().as_mut() {
+                        st.converting = false;
+                        st.fallback_attempted = false;
+                        st.convert_epoch = 0;
+                        st.fallback_place = None;
+                        st.overlay_hidden = true;
+                    }
+                });
                 shutdown_player_sta();
+                discard_temp_playback();
                 hide_host_sta(hwnd);
                 if let Ok(mut snap) = shared_snapshot().lock() {
                     snap.active_path = None;
                     snap.playing = false;
+                    snap.converting = false;
+                    snap.error = None;
                 }
             }
             let _ = done.send(());
@@ -985,6 +1568,7 @@ fn tick_player_sta(hwnd: HWND) {
         }
         return;
     }
+    let mut play_now = None;
     let info = STA_STATE.with(|s| {
         let mut b = s.borrow_mut();
         let st = b.as_mut()?;
@@ -999,18 +1583,29 @@ fn tick_player_sta(hwnd: HWND) {
         if p.want_playing && ready && p.pending_start > 0 {
             p.pending_start = 0;
             #[expect(unsafe_code, reason = "Start MFPlay once media item finishes opening")]
-            // SAFETY: STA COM call.
-            unsafe {
+            // SAFETY: STA COM call. The result is handled after this borrow ends.
+            play_now = Some(unsafe {
                 let _ = p.mp.SetVolume(p.volume);
                 let _ = p.mp.SetMute(p.muted);
-                let _ = p.mp.Play();
-                let _ = p.mp.UpdateVideo();
-            }
+                p.mp.Play()
+            });
         } else if p.pending_start > 0 {
             p.pending_start -= 1;
         }
         Some((p.mp.clone(), p.want_playing, p.loop_enabled, p.asked_at))
     });
+    if let Some(result) = play_now {
+        if play_result_is_unsupported(result, hwnd) {
+            return;
+        }
+        if let Some((mp, _, _, _)) = &info {
+            #[expect(unsafe_code, reason = "Repaint the first MFPlay frame")]
+            // SAFETY: STA COM call on the player that just started.
+            unsafe {
+                let _ = mp.UpdateVideo();
+            }
+        }
+    }
 
     let Some((mp, want_playing, loop_enabled, asked_at)) = info else {
         #[expect(unsafe_code, reason = "Stop poll timer when no player active")]
@@ -1047,7 +1642,10 @@ fn tick_player_sta(hwnd: HWND) {
         {
             let zero = PROPVARIANT::from(0i64);
             let _ = mp.SetPosition(&MFP_POSITIONTYPE_100NS, &zero);
-            let _ = mp.Play();
+            let replay = mp.Play();
+            if play_result_is_unsupported(replay, hwnd) {
+                return;
+            }
         } else if state == Some(MFP_MEDIAPLAYER_STATE_STOPPED) && !loop_enabled && want_playing {
             STA_STATE.with(|s| {
                 if let Some(p) = s.borrow_mut().as_mut().and_then(|st| st.player.as_mut()) {

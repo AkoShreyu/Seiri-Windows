@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -38,7 +39,7 @@ use crate::state::{
 };
 
 /// Snapshot of library data returned from a background query.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LibrarySnapshot {
     pub groups: Vec<Group<MediaItem>>,
     pub total_matching: usize,
@@ -47,6 +48,27 @@ pub struct LibrarySnapshot {
     pub counts: LibraryCounts,
     pub folder_roots: HashMap<i64, PathBuf>,
     pub smart_albums: Vec<SmartAlbumSummary>,
+}
+
+/// A background reload either keeps the snapshot already on screen or publishes a new one.
+pub(crate) enum SnapshotReuse {
+    /// `next` matched `previous`, so callers should keep this allocation.
+    Unchanged(Arc<LibrarySnapshot>),
+    Fresh(Arc<LibrarySnapshot>),
+}
+
+/// Share `previous` when a reload produced the same library contents.
+pub(crate) fn reuse_snapshot(
+    previous: Option<Arc<LibrarySnapshot>>,
+    next: LibrarySnapshot,
+) -> SnapshotReuse {
+    if let Some(prev) = previous
+        && prev.as_ref() == &next
+    {
+        SnapshotReuse::Unchanged(prev)
+    } else {
+        SnapshotReuse::Fresh(Arc::new(next))
+    }
 }
 
 /// Active watchers for all configured library roots.
@@ -2209,5 +2231,43 @@ mod tests {
         assert!(body.contains("1girl"), "expected 1girl in sidecar: {body}");
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn empty_snapshot() -> LibrarySnapshot {
+        LibrarySnapshot {
+            groups: Vec::new(),
+            total_matching: 0,
+            folders: Vec::new(),
+            folder_stats: HashMap::new(),
+            counts: LibraryCounts::default(),
+            folder_roots: HashMap::new(),
+            smart_albums: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn unchanged_reload_keeps_the_previous_snapshot_allocation() {
+        let previous = Arc::new(empty_snapshot());
+        let same = empty_snapshot();
+        match reuse_snapshot(Some(Arc::clone(&previous)), same) {
+            SnapshotReuse::Unchanged(kept) => assert!(Arc::ptr_eq(&previous, &kept)),
+            SnapshotReuse::Fresh(_) => {
+                panic!("equal snapshot should reuse the previous allocation")
+            }
+        }
+
+        let mut changed = empty_snapshot();
+        changed.total_matching = 1;
+        match reuse_snapshot(Some(previous), changed) {
+            SnapshotReuse::Fresh(fresh) => assert_eq!(fresh.total_matching, 1),
+            SnapshotReuse::Unchanged(_) => {
+                panic!("different snapshot should publish a new allocation")
+            }
+        }
+
+        match reuse_snapshot(None, empty_snapshot()) {
+            SnapshotReuse::Fresh(fresh) => assert_eq!(fresh.total_matching, 0),
+            SnapshotReuse::Unchanged(_) => panic!("first load has nothing to reuse"),
+        }
     }
 }

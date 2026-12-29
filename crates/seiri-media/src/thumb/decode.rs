@@ -265,6 +265,47 @@ pub fn find_ffmpeg_path(data_dir: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+/// Arguments that remux one video into H.264 + AAC so MFPlay can open it.
+///
+/// MFPlay returns `E_NOTIMPL` from `Play` for AV1 (and for xHE-AAC in the same
+/// file). The optional audio map (`0:a:0?`) keeps video-only files working.
+/// The original file is only an input.
+#[must_use]
+pub fn h264_playback_args(input: &Path, output: &Path) -> Vec<std::ffi::OsString> {
+    let input = seiri_core::strip_verbatim_path(input);
+    let output = seiri_core::strip_verbatim_path(output);
+    ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .chain(std::iter::once(input.into_os_string()))
+        .chain(
+            [
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0?",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "23",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-profile:a",
+                "aac_low",
+                "-movflags",
+                "+faststart",
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+        )
+        .chain(std::iter::once(output.into_os_string()))
+        .collect()
+}
+
 /// Build the `ffmpeg` CLI arguments for scene-change keyframe extraction.
 #[must_use]
 pub fn build_ffmpeg_scene_args(
@@ -587,6 +628,31 @@ mod tests {
     use super::*;
     use image::{ImageBuffer, ImageFormat, Rgb};
     use std::io::Cursor;
+
+    #[test]
+    fn h264_playback_args_match_the_mfplay_fallback_and_strip_verbatim_paths() {
+        let args = h264_playback_args(
+            Path::new(r"\\?\C:\Users\A B\動画.mp4"),
+            Path::new(r"\\?\C:\Temp\out.mp4"),
+        );
+        let text: Vec<String> = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(text.windows(2).any(|pair| pair == ["-c:v", "libx264"]));
+        assert!(text.windows(2).any(|pair| pair == ["-c:a", "aac"]));
+        assert!(
+            text.windows(2)
+                .any(|pair| pair == ["-profile:a", "aac_low"])
+        );
+        assert!(text.windows(2).any(|pair| pair == ["-map", "0:v:0"]));
+        assert!(text.windows(2).any(|pair| pair == ["-map", "0:a:0?"]));
+        assert!(text.iter().any(|arg| arg == "ultrafast"));
+        assert!(text.iter().any(|arg| arg == "+faststart"));
+        assert!(text.iter().any(|arg| arg == r"C:\Users\A B\動画.mp4"));
+        assert_eq!(text.last().map(String::as_str), Some(r"C:\Temp\out.mp4"));
+        assert!(!text.iter().any(|arg| arg.starts_with(r"\\?\")));
+    }
 
     #[test]
     fn fit_preserves_aspect_inside_the_edge() {

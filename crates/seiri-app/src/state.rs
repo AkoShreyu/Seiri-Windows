@@ -229,6 +229,43 @@ impl TabState {
     }
 }
 
+/// Inputs that change the gallery rows a tab shows. Two tabs with the same key
+/// can share one loaded snapshot. [`SortKey::Random`] includes the tab seed;
+/// other sorts ignore it so a new tab can reuse an already-loaded gallery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GalleryQueryKey {
+    pub section: NavSection,
+    pub filters: QuickFilters,
+    pub search_chips: Vec<SearchTagChip>,
+    pub search_text: String,
+    pub sort_key: SortKey,
+    pub sort_dir: SortDir,
+    pub group_by: GroupMode,
+    pub similar_to: Option<(i64, String)>,
+    pub random_seed: u64,
+}
+
+impl GalleryQueryKey {
+    #[must_use]
+    pub fn from_tab(tab: &TabState) -> Self {
+        Self {
+            section: tab.section.clone(),
+            filters: tab.filters,
+            search_chips: tab.search_chips.clone(),
+            search_text: tab.search_text.clone(),
+            sort_key: tab.sort_key,
+            sort_dir: tab.sort_dir,
+            group_by: tab.group_by,
+            similar_to: tab.similar_to.clone(),
+            random_seed: if tab.sort_key == SortKey::Random {
+                tab.random_seed
+            } else {
+                0
+            },
+        }
+    }
+}
+
 /// Build a structured [`QueryExpr`] combining sidebar destination, quick filters,
 /// and the user's query string.
 #[must_use]
@@ -522,6 +559,23 @@ pub fn format_bytes(bytes: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gallery_query_key_reuses_non_random_sorts_and_keeps_random_seeds() {
+        let mut a = TabState::new(1, NavSection::AllMedia, GalleryLayoutMode::Grid);
+        let mut b = TabState::new(2, NavSection::AllMedia, GalleryLayoutMode::River);
+        assert_ne!(a.random_seed, b.random_seed);
+        assert_eq!(GalleryQueryKey::from_tab(&a), GalleryQueryKey::from_tab(&b));
+        a.sort_key = SortKey::Random;
+        b.sort_key = SortKey::Random;
+        assert_ne!(GalleryQueryKey::from_tab(&a), GalleryQueryKey::from_tab(&b));
+        b.section = NavSection::Favorites;
+        a.section = NavSection::Favorites;
+        a.random_seed = b.random_seed;
+        assert_eq!(GalleryQueryKey::from_tab(&a), GalleryQueryKey::from_tab(&b));
+        a.search_text = "cat".to_string();
+        assert_ne!(GalleryQueryKey::from_tab(&a), GalleryQueryKey::from_tab(&b));
+    }
 
     #[test]
     fn query_builder_combines_favorites_quick_filters_and_text() {

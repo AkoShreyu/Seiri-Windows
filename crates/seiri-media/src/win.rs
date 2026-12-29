@@ -30,14 +30,18 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_HDROP;
+use windows::Win32::System::Registry::{
+    HKEY_CLASSES_ROOT, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW,
+};
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
 use windows::Win32::UI::Shell::{
     FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-    FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IShellItem, IShellItemImageFactory,
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_HMONITOR, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC,
-    SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHELLEXECUTEINFOW_0, SIIGBF,
+    FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, ILClone, ILFindLastID, ILFree,
+    ILRemoveLastID, IShellItem, IShellItemImageFactory, SEE_MASK_FLAG_NO_UI, SEE_MASK_HMONITOR,
+    SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SHCreateItemFromParsingName, SHELLEXECUTEINFOW,
+    SHELLEXECUTEINFOW_0, SHOpenFolderAndSelectItems, SHParseDisplayName, SIIGBF,
     SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -409,8 +413,146 @@ fn recycle_on_sta(paths: &[PathBuf]) -> Result<(), MediaError> {
 }
 
 pub fn reveal_in_explorer(path: &Path) -> Result<(), MediaError> {
-    let launch = crate::ops::reveal_launch(path);
-    crate::ops::run_launch(&launch)
+    let clean = seiri_core::strip_verbatim_path(path);
+    if !clean.exists() {
+        return Err(MediaError::message(format!(
+            "cannot reveal missing path: {}",
+            clean.display()
+        )));
+    }
+    let open = reg_default_value(r"Folder\shell\open\command");
+    let explore = reg_default_value(r"Folder\shell\explore\command");
+    let directory = reg_default_value(r"Directory\shell\open\command");
+    match crate::ops::classify_folder_commands(
+        open.as_deref(),
+        explore.as_deref(),
+        directory.as_deref(),
+    ) {
+        crate::ops::FolderHandler::RustyFiles { executable } => {
+            launch_rustyfiles(Path::new(&executable), &clean)
+        }
+        crate::ops::FolderHandler::Other { .. } => shell_open_folder(&containing_folder(&clean)),
+        crate::ops::FolderHandler::WindowsExplorer => select_with_explorer(&clean),
+    }
+}
+
+fn containing_folder(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(path)
+            .to_path_buf()
+    }
+}
+
+fn reg_default_value(subkey: &str) -> Option<String> {
+    let key = wide_path(Path::new(subkey));
+    let mut buf = vec![0u16; 2048];
+    let mut len = (buf.len() * 2) as u32;
+    // SAFETY: `key` is NUL-terminated UTF-16. `buf` is writable and `len` is its byte size.
+    // A null value name reads the key's default string, expanding REG_EXPAND_SZ.
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CLASSES_ROOT,
+            PCWSTR(key.as_ptr()),
+            PCWSTR::null(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut len),
+        )
+        .ok()
+        .is_ok()
+    };
+    if !ok {
+        return None;
+    }
+    let end = buf.iter().position(|&unit| unit == 0).unwrap_or(buf.len());
+    let text = String::from_utf16_lossy(&buf[..end]);
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn launch_rustyfiles(executable: &Path, path: &Path) -> Result<(), MediaError> {
+    std::process::Command::new(executable)
+        .arg(crate::ops::reveal_select_arg(path))
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| {
+            MediaError::message(format!("failed to launch {}: {err}", executable.display()))
+        })
+}
+
+fn shell_open_folder(folder: &Path) -> Result<(), MediaError> {
+    let folder_w = wide_path(folder);
+    // SAFETY: COM is initialized for this thread. `folder_w` stays alive for the call.
+    // SEE_MASK_NOASYNC waits until the handler starts, not until that process exits.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpVerb: PCWSTR::null(),
+            lpFile: PCWSTR(folder_w.as_ptr()),
+            lpParameters: PCWSTR::null(),
+            lpDirectory: PCWSTR::null(),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        ShellExecuteExW(&mut info).map_err(|err| {
+            MediaError::message(format!("failed to open folder {}: {err}", folder.display()))
+        })?;
+    }
+    Ok(())
+}
+
+fn select_with_explorer(path: &Path) -> Result<(), MediaError> {
+    if shell_select_items(path).is_ok() {
+        return Ok(());
+    }
+    // Do not wait. explorer.exe returns exit code 1 even when the folder opened.
+    std::process::Command::new("explorer")
+        .arg(crate::ops::reveal_select_arg(path))
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| MediaError::message(format!("failed to launch explorer: {err}")))
+}
+
+fn shell_select_items(path: &Path) -> Result<(), MediaError> {
+    // SAFETY: PIDLs from SHParseDisplayName and ILClone are freed with ILFree on every path.
+    // ILFindLastID borrows the full PIDL and is not freed on its own.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let wide = wide_path(path);
+        let mut full = std::ptr::null_mut();
+        SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut full, 0, None)
+            .map_err(|err| MediaError::message(format!("shell path: {err}")))?;
+        if full.is_null() {
+            return Err(MediaError::message("shell did not return an item id"));
+        }
+        let folder = ILClone(full);
+        if folder.is_null() {
+            ILFree(Some(full));
+            return Err(MediaError::message("shell could not clone the item id"));
+        }
+        let result = if ILRemoveLastID(Some(folder)).as_bool() {
+            let child = ILFindLastID(full);
+            if child.is_null() {
+                Err(MediaError::message("shell item has no name"))
+            } else {
+                SHOpenFolderAndSelectItems(folder, Some(&[child as *const _]), 0)
+                    .map_err(|err| MediaError::message(format!("select in explorer: {err}")))
+            }
+        } else {
+            SHOpenFolderAndSelectItems(full, None, 0)
+                .map_err(|err| MediaError::message(format!("open in explorer: {err}")))
+        };
+        ILFree(Some(folder));
+        ILFree(Some(full));
+        result
+    }
 }
 
 /// Normalize a path so Win32 shell handlers (such as Windows Photos) receive a

@@ -46,13 +46,13 @@ use seiri_app::gallery_layout::{
     collect_corner_overlays, format_duration,
 };
 use seiri_app::library::{
-    InspectorData, LibrarySnapshot, WatcherPool, abs_path_for, add_manual_tags,
+    InspectorData, LibrarySnapshot, SnapshotReuse, WatcherPool, abs_path_for, add_manual_tags,
     batch_remove_all_tags, batch_remove_manual_tags, check_media_embedding, copy_media_paths,
     copy_paths_as_text, delete_item_caption_or_transcript, delete_media_items,
     ensure_clip_embedding_for_item, export_media_sidecar, load_common_tags, load_folder_trees,
     load_item_inspector, normalize_root_key, open_media_file, query_snapshot, read_media_sidecar,
     reconcile_roots_with_folders, remove_folder_from_db, remove_item_tag,
-    rescan_roots_with_progress, reveal_media_file, save_item_caption_or_transcript,
+    rescan_roots_with_progress, reuse_snapshot, reveal_media_file, save_item_caption_or_transcript,
     set_items_rating, set_media_favorite, suggest_query_tags, sync_sidecars_for_media_ids,
 };
 use seiri_app::query_ux::{
@@ -60,8 +60,8 @@ use seiri_app::query_ux::{
     serialize_search_chips, set_search_chip_polarity, upsert_search_chip, validate_query,
 };
 use seiri_app::state::{
-    FileTypeFilter, GroupMode, NavSection, QuickFilters, RatingFilter, SortDir, SortKey, TabState,
-    TaggedFilter, format_count,
+    FileTypeFilter, GalleryQueryKey, GroupMode, NavSection, QuickFilters, RatingFilter, SortDir,
+    SortKey, TabState, TaggedFilter, format_count,
 };
 use seiri_app::thumb_cache::rgba_to_bgra;
 
@@ -193,6 +193,19 @@ pub(crate) struct MarqueeState {
 
 fn input_context_menu(_: &Entity<InputState>, _: Point<Pixels>, _: &mut Window, _: &mut App) {}
 
+struct TabGalleryCache {
+    key: GalleryQueryKey,
+    snapshot: Arc<LibrarySnapshot>,
+}
+
+fn visible_items_from(snapshot: &LibrarySnapshot) -> Vec<MediaItem> {
+    snapshot
+        .groups
+        .iter()
+        .flat_map(|group| group.items.iter().cloned())
+        .collect()
+}
+
 pub struct SeiriShell {
     pub(crate) db_path: PathBuf,
     pub(crate) settings: Settings,
@@ -205,7 +218,7 @@ pub struct SeiriShell {
     pub(crate) smart_albums_expanded: bool,
     pub(crate) preview_open: bool,
 
-    pub(crate) snapshot: LibrarySnapshot,
+    pub(crate) snapshot: Arc<LibrarySnapshot>,
     pub(crate) visible_items: Vec<MediaItem>,
     pub(crate) thumb_cache: Option<Entity<GpuThumbCache>>,
     pub(crate) scanning: bool,
@@ -279,6 +292,10 @@ pub struct SeiriShell {
     pub(crate) organize_ui: OrganizeUiState,
     pub(crate) bridge_ui: BridgeUiState,
     video_poll_active: bool,
+    tab_galleries: HashMap<u64, TabGalleryCache>,
+    tab_load_token: HashMap<u64, u64>,
+    next_load_token: u64,
+    pub(crate) gallery_loading: bool,
 
     search_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     slider_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -504,7 +521,7 @@ impl SeiriShell {
             folders_expanded: true,
             smart_albums_expanded: true,
             preview_open: true,
-            snapshot: LibrarySnapshot {
+            snapshot: Arc::new(LibrarySnapshot {
                 groups: Vec::new(),
                 total_matching: 0,
                 folders: Vec::new(),
@@ -512,7 +529,7 @@ impl SeiriShell {
                 counts: LibraryCounts::default(),
                 folder_roots: std::collections::HashMap::new(),
                 smart_albums: Vec::new(),
-            },
+            }),
             visible_items: Vec::new(),
             thumb_cache,
             scanning: false,
@@ -587,6 +604,10 @@ impl SeiriShell {
             organize_ui,
             bridge_ui,
             video_poll_active: false,
+            tab_galleries: HashMap::new(),
+            tab_load_token: HashMap::new(),
+            next_load_token: 0,
+            gallery_loading: true,
             search_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             slider_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             slider_dragging: false,
@@ -655,59 +676,155 @@ impl SeiriShell {
         .detach();
     }
 
+    fn publish_snapshot(&mut self, snap: Arc<LibrarySnapshot>) {
+        if !self.gallery_loading && Arc::ptr_eq(&self.snapshot, &snap) {
+            return;
+        }
+        self.visible_items = visible_items_from(&snap);
+        self.snapshot = snap;
+        self.layout_epoch = self.layout_epoch.wrapping_add(1).max(1);
+    }
+
+    fn begin_gallery_loading(&mut self) {
+        self.gallery_loading = true;
+        self.visible_items.clear();
+        self.layout_epoch = self.layout_epoch.wrapping_add(1).max(1);
+    }
+
+    /// Show a tab's cached gallery immediately when the query still matches.
+    ///
+    /// Returns without copying when this tab is already showing that snapshot.
+    fn restore_tab_gallery(&mut self, tab_id: u64, key: &GalleryQueryKey) -> bool {
+        let snapshot = {
+            let Some(cached) = self.tab_galleries.get(&tab_id) else {
+                return false;
+            };
+            if &cached.key != key {
+                return false;
+            }
+            if self.current_tab().id == tab_id
+                && !self.gallery_loading
+                && Arc::ptr_eq(&self.snapshot, &cached.snapshot)
+            {
+                return true;
+            }
+            Arc::clone(&cached.snapshot)
+        };
+        self.publish_snapshot(snapshot);
+        self.gallery_loading = false;
+        true
+    }
+
+    fn reuse_equivalent_gallery(&mut self, tab_id: u64, key: &GalleryQueryKey) -> bool {
+        let Some(snapshot) = self
+            .tab_galleries
+            .values()
+            .find(|cached| &cached.key == key)
+            .map(|cached| Arc::clone(&cached.snapshot))
+        else {
+            return false;
+        };
+        self.tab_galleries.insert(
+            tab_id,
+            TabGalleryCache {
+                key: key.clone(),
+                snapshot: Arc::clone(&snapshot),
+            },
+        );
+        self.publish_snapshot(snapshot);
+        self.gallery_loading = false;
+        true
+    }
+
+    fn load_token_is_current(&self, tab_id: u64, token: u64, key: &GalleryQueryKey) -> bool {
+        self.tab_load_token.get(&tab_id) == Some(&token)
+            && self
+                .tabs
+                .iter()
+                .any(|tab| tab.id == tab_id && &GalleryQueryKey::from_tab(tab) == key)
+    }
+
     pub(crate) fn reload_active_tab(&mut self, cx: &mut Context<Self>) {
         let db_path = self.db_path.clone();
         let settings = self.settings.clone();
         let tab = self.current_tab().clone();
+        let tab_id = tab.id;
+        let key = GalleryQueryKey::from_tab(&tab);
+        self.next_load_token = self.next_load_token.wrapping_add(1).max(1);
+        let token = self.next_load_token;
+        self.tab_load_token.insert(tab_id, token);
+        if key.section.is_gallery()
+            && !self.restore_tab_gallery(tab_id, &key)
+            && !self.reuse_equivalent_gallery(tab_id, &key)
+        {
+            self.begin_gallery_loading();
+        }
+        let previous = if key.section.is_gallery() {
+            self.tab_galleries
+                .get(&tab_id)
+                .and_then(|cached| (&cached.key == &key).then(|| Arc::clone(&cached.snapshot)))
+        } else {
+            None
+        };
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { query_snapshot(&db_path, &settings, &tab) })
+                .background_spawn(async move {
+                    query_snapshot(&db_path, &settings, &tab)
+                        .map(|snap| reuse_snapshot(previous, snap))
+                })
                 .await;
             let _ = this.update(cx, |shell, cx| {
+                if !shell.load_token_is_current(tab_id, token, &key) {
+                    return;
+                }
                 match result {
-                    Ok(snap) => {
+                    Ok(loaded) => {
+                        let unchanged = matches!(loaded, SnapshotReuse::Unchanged(_));
+                        let snap = match loaded {
+                            SnapshotReuse::Unchanged(snap) | SnapshotReuse::Fresh(snap) => snap,
+                        };
+                        let is_active = shell.current_tab().id == tab_id;
+                        if key.section.is_gallery() {
+                            shell.tab_galleries.insert(
+                                tab_id,
+                                TabGalleryCache {
+                                    key: key.clone(),
+                                    snapshot: Arc::clone(&snap),
+                                },
+                            );
+                        }
+                        if !is_active {
+                            return;
+                        }
+                        let already_showing = unchanged
+                            && !shell.gallery_loading
+                            && Arc::ptr_eq(&shell.snapshot, &snap);
+                        if already_showing {
+                            shell.gallery_loading = false;
+                            shell.refresh_folder_trees_if_needed(&snap, cx);
+                            tags_view::ensure_tags_loaded(shell, cx);
+                            shell.refresh_preview_sidecar(cx);
+                            if matches!(shell.current_tab().section, NavSection::Tagging) {
+                                shell.refresh_tagging_dashboard(cx);
+                            }
+                            if matches!(shell.current_tab().section, NavSection::Organize) {
+                                shell.refresh_organize_snapshot(cx);
+                            }
+                            return;
+                        }
                         if reconcile_roots_with_folders(
                             &mut shell.settings.library.roots,
                             &snap.folders,
                         ) {
                             shell.persist_settings();
                         }
-                        let need_trees = shell.folder_trees_dirty
-                            || snap
-                                .folders
-                                .iter()
-                                .any(|f| !shell.folder_trees.contains_key(&f.id));
-                        let visible: Vec<MediaItem> = snap
-                            .groups
-                            .iter()
-                            .flat_map(|g| g.items.iter().cloned())
-                            .collect();
                         let watcher_errs = shell.watchers.sync_roots(&shell.db_path, &snap.folders);
                         if let Some(first_err) = watcher_errs.first() {
                             shell.status_notice = Some(format!("Watcher error: {first_err}"));
                         }
-                        if need_trees {
-                            shell.folder_trees_dirty = false;
-                            let folders_for_tree = snap.folders.clone();
-                            let db_for_tree = shell.db_path.clone();
-                            cx.spawn(async move |this, cx| {
-                                let trees = cx
-                                    .background_spawn(async move {
-                                        load_folder_trees(&db_for_tree, &folders_for_tree)
-                                    })
-                                    .await;
-                                if let Ok(trees) = trees {
-                                    let _ = this.update(cx, |shell, cx| {
-                                        shell.folder_trees = trees;
-                                        cx.notify();
-                                    });
-                                }
-                            })
-                            .detach();
-                        }
-                        shell.visible_items = visible;
-                        shell.snapshot = snap;
-                        shell.layout_epoch = shell.layout_epoch.wrapping_add(1).max(1);
+                        shell.refresh_folder_trees_if_needed(&snap, cx);
+                        shell.publish_snapshot(snap);
+                        shell.gallery_loading = false;
                         if let Some(ref cache) = shell.thumb_cache {
                             cache.update(cx, |c, cx| c.bump_generation(cx));
                         }
@@ -721,11 +838,40 @@ impl SeiriShell {
                         }
                     }
                     Err(err) => {
-                        shell.status_notice = Some(format!("Database error: {err}"));
+                        if shell.current_tab().id == tab_id {
+                            shell.gallery_loading = false;
+                            shell.status_notice = Some(format!("Database error: {err}"));
+                        }
                     }
                 }
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    fn refresh_folder_trees_if_needed(&mut self, snap: &LibrarySnapshot, cx: &mut Context<Self>) {
+        let need_trees = self.folder_trees_dirty
+            || snap
+                .folders
+                .iter()
+                .any(|folder| !self.folder_trees.contains_key(&folder.id));
+        if !need_trees {
+            return;
+        }
+        self.folder_trees_dirty = false;
+        let folders_for_tree = snap.folders.clone();
+        let db_for_tree = self.db_path.clone();
+        cx.spawn(async move |this, cx| {
+            let trees = cx
+                .background_spawn(async move { load_folder_trees(&db_for_tree, &folders_for_tree) })
+                .await;
+            if let Ok(trees) = trees {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.folder_trees = trees;
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
@@ -1519,7 +1665,10 @@ impl SeiriShell {
         if self.tabs.len() <= 1 || idx >= self.tabs.len() {
             return;
         }
+        let closed_id = self.tabs[idx].id;
         self.tabs.remove(idx);
+        self.tab_galleries.remove(&closed_id);
+        self.tab_load_token.remove(&closed_id);
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         } else if idx < self.active_tab {
@@ -1710,6 +1859,7 @@ impl SeiriShell {
             self.preview_caption_lang = None;
             self.drop_preview_image(cx);
             video_host::hide_immediate();
+            video_host::cancel_fallback();
             return;
         }
         if sel_count > 1 {
@@ -1719,6 +1869,7 @@ impl SeiriShell {
             self.preview_caption_lang = None;
             self.drop_preview_image(cx);
             video_host::hide_immediate();
+            video_host::cancel_fallback();
             let mut ids: Vec<i64> = self.current_tab().selected_ids.iter().copied().collect();
             ids.sort_unstable();
             let expected_ids = ids.clone();
@@ -1748,6 +1899,7 @@ impl SeiriShell {
             self.preview_inspector = None;
             self.drop_preview_image(cx);
             video_host::hide_immediate();
+            video_host::cancel_fallback();
             return;
         };
         let Some(path) = abs_path_for(&item, &self.snapshot.folder_roots) else {
@@ -1755,6 +1907,7 @@ impl SeiriShell {
             self.preview_inspector = None;
             self.drop_preview_image(cx);
             video_host::hide_immediate();
+            video_host::cancel_fallback();
             return;
         };
         let media_id = item.id;
@@ -1995,12 +2148,14 @@ impl SeiriShell {
             #[derive(PartialEq, Eq)]
             struct VideoPollKey {
                 playing: bool,
+                converting: bool,
                 pos_tenth: i64,
                 dur_tenth: i64,
                 error: Option<String>,
                 active_path: Option<PathBuf>,
             }
             let mut last_state: Option<VideoPollKey> = None;
+            let mut idle_reads = 0u8;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(60))
@@ -2008,6 +2163,7 @@ impl SeiriShell {
                 let snap = video_host::snapshot();
                 let cur_state = VideoPollKey {
                     playing: snap.playing,
+                    converting: snap.converting,
                     pos_tenth: (snap.position * 10.0).round() as i64,
                     dur_tenth: (snap.duration * 10.0).round() as i64,
                     error: snap.error.clone(),
@@ -2017,16 +2173,23 @@ impl SeiriShell {
                 if changed {
                     last_state = Some(cur_state);
                 }
+                let keep_going = if snap.playing || snap.converting {
+                    idle_reads = 0;
+                    true
+                } else if snap.error.is_some() {
+                    false
+                } else {
+                    idle_reads = idle_reads.saturating_add(1);
+                    idle_reads < 3
+                };
                 let Ok(keep_going) = this.update(cx, |shell, cx| {
                     if changed {
                         cx.notify();
                     }
-                    if !snap.playing {
+                    if !keep_going {
                         shell.video_poll_active = false;
-                        false
-                    } else {
-                        true
                     }
+                    keep_going
                 }) else {
                     break;
                 };
@@ -2066,6 +2229,7 @@ impl SeiriShell {
                 return;
             }
             video_host::hide_immediate();
+            video_host::cancel_fallback();
             return;
         }
 
@@ -2083,6 +2247,7 @@ impl SeiriShell {
                     video_host::reposition(owner, rect, clip);
                 } else {
                     video_host::hide_immediate();
+                    video_host::cancel_fallback();
                 }
             } else if f32::from(geom.slot.size.width) >= 8.0 {
                 video_host::hide_immediate();
@@ -2091,6 +2256,7 @@ impl SeiriShell {
         }
 
         video_host::hide_immediate();
+        video_host::cancel_fallback();
     }
 
     fn refresh_preview_tag_suggestions(&mut self, query: &str, cx: &mut Context<Self>) {
@@ -4605,6 +4771,21 @@ impl SeiriShell {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.gallery_loading {
+            return v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(space::SM)
+                .p(px(32.))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(p.text_secondary)
+                        .child("Loading library…"),
+                )
+                .into_any_element();
+        }
         self.ensure_gallery_layout();
         let body = if self.visible_items.is_empty() {
             let has_roots = !self.settings.library.roots.is_empty();
@@ -5293,7 +5474,9 @@ impl SeiriShell {
     }
 
     fn render_statusbar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let left_text = if self.current_tab().section.is_gallery() {
+        let left_text = if self.gallery_loading && self.current_tab().section.is_gallery() {
+            "Loading library…".to_string()
+        } else if self.current_tab().section.is_gallery() {
             let total = self.snapshot.total_matching;
             let selected_count = self.current_tab().selected_ids.len();
             if selected_count > 0 {

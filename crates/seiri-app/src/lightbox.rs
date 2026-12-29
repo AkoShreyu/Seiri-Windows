@@ -229,10 +229,33 @@ pub(crate) fn render_lightbox(
                     .rounded(radius::MEDIUM)
                     .overflow_hidden()
                     .bg(hsla(0., 0., 0., 0.92))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        video_host::toggle();
-                        this.ensure_video_poll(cx);
-                    }))
+                    .on_click({
+                        let slot_path = abs.clone();
+                        let slot_owner = owner;
+                        cx.listener(move |this, _, window, cx| {
+                            let snap = video_host::snapshot();
+                            let matches = slot_path
+                                .as_ref()
+                                .is_some_and(|path| snap.active_path.as_ref() == Some(path));
+                            if matches && snap.converting {
+                                this.ensure_video_poll(cx);
+                                return;
+                            }
+                            if matches && snap.error.is_none() {
+                                video_host::toggle();
+                            } else if let Some(path) = slot_path.as_ref()
+                                && slot_owner != 0
+                                && let Some(lb) = this.lightbox.as_ref()
+                                && let Some((rect, clip)) =
+                                    video_host::clipped_screen_rects(lb.video_bounds.get(), window)
+                            {
+                                video_host::play_or_attach(slot_owner, path, rect, clip);
+                            } else {
+                                video_host::toggle();
+                            }
+                            this.ensure_video_poll(cx);
+                        })
+                    })
                     .child(
                         canvas(
                             |_, _, _| {},

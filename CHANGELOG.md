@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Video playback (`seiri-app`):** AV1 and other files MFPlay can open but not play (`E_NOTIMPL` / `0x80004001` on Play) now fall back once to a temporary H.264/AAC copy made with Seiri's FFmpeg. That copy plays in the same clipped Inspector and lightbox host. The original file is never modified and stays the item shown in the controls. A missing converter, a failed conversion, or any other playback error is still reported.
+- **Inspector video controls (`seiri-app`):** Replaced the wide Play, Mute, and Loop pills with 24px icon buttons so the time display fits the narrowest Inspector, including hour-long durations. The row wraps only when the timestamp does not fit.
+- **Gallery tab switch (`seiri-app`):** Cached each tab's loaded media and ignored stale queries, so opening or returning to a tab no longer flashes the empty-filter state or zero Inspector counts. Tabs with the same query share one snapshot, and a background refresh does not rebuild the grid when that gallery is already on screen. A genuinely empty library still shows that empty state after loading finishes.
+- **Reveal in Explorer (`seiri-media`):** When RustyFiles is the default folder handler, reveal launches it directly with the file selected and does not start Windows Explorer. Other file managers open the containing folder through the shell. Stock Explorer still selects the file. `explorer.exe` exit code 1 is not reported as a failure.
+
 ## [0.3.0-beta.3] - 2026-12-28
 
 ### Fixed
