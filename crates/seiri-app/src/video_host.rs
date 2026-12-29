@@ -870,7 +870,9 @@ fn note_playback_error(message: String) {
     });
 }
 
-fn playback_geometry() -> Option<(PathBuf, isize, [i32; 4], Option<[i32; 4]>)> {
+type PlaybackGeometry = (PathBuf, isize, [i32; 4], Option<[i32; 4]>);
+
+fn playback_geometry() -> Option<PlaybackGeometry> {
     STA_STATE.with(|state| {
         let st = state.borrow();
         let st = st.as_ref()?;
@@ -1160,9 +1162,7 @@ fn open_player(
 fn shutdown_player_sta() {
     let player = STA_STATE.with(|s| {
         let mut slot = s.borrow_mut();
-        let Some(st) = slot.as_mut() else {
-            return None;
-        };
+        let st = slot.as_mut()?;
         st.player_serial = st.player_serial.wrapping_add(1);
         st.player.take()
     });

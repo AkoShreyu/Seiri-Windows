@@ -766,7 +766,7 @@ impl SeiriShell {
         let previous = if key.section.is_gallery() {
             self.tab_galleries
                 .get(&tab_id)
-                .and_then(|cached| (&cached.key == &key).then(|| Arc::clone(&cached.snapshot)))
+                .and_then(|cached| (cached.key == key).then(|| Arc::clone(&cached.snapshot)))
         } else {
             None
         };
