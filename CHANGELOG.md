@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0-beta.6] - 2026-12-30
+
 ### Fixed
 - **Lightbox Video Navigation Buttons (`seiri-app`):** Added `64 px` horizontal inset around the Lightbox video stage and vertically centered `lb-prev` / `lb-next` so the Back and Next buttons sit strictly outside the owned Win32 video HWND and remain visible and clickable during playback.
 - **Inspector Video Scroll Clipping (`seiri-app`):** Replaced `SetWindowRgn`-only clipping in `video_host.rs` with an owned `WS_POPUP | WS_CLIPCHILDREN` clip container sized strictly to the visible rect hosting the `MFPlay` player as a `WS_CHILD` window offset negatively inside it (ADR-013). Intersected slot bounds with `window.content_mask()`, captured `preview-scroll` bounds, and the window viewport, and tracked scroll offset deltas so scrolled-off videos hide immediately and never escape window bounds.
