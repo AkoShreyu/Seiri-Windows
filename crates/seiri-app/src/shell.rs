@@ -316,6 +316,9 @@ pub struct SeiriShell {
     pub(crate) preview_add_tag_open: bool,
     pub(crate) preview_resizing: bool,
     pub(crate) preview_video_bounds: std::rc::Rc<std::cell::Cell<video_host::VideoSlotBounds>>,
+    pub(crate) preview_scroll_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    pub(crate) preview_video_scroll_y: std::rc::Rc<std::cell::Cell<f32>>,
+    pub(crate) similar_seed_items: HashMap<i64, MediaItem>,
     pub(crate) preview_tag_input: Entity<InputState>,
     pub(crate) preview_tag_category: TagCategory,
     pub(crate) preview_tag_suggestions: Vec<TagSuggestion>,
@@ -650,6 +653,9 @@ impl SeiriShell {
             preview_video_bounds: std::rc::Rc::new(std::cell::Cell::new(
                 video_host::VideoSlotBounds::default(),
             )),
+            preview_scroll_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            preview_video_scroll_y: std::rc::Rc::new(std::cell::Cell::new(0.0)),
+            similar_seed_items: HashMap::new(),
             preview_tag_input,
             preview_tag_category: TagCategory::General,
             preview_tag_suggestions: Vec::new(),
@@ -1250,6 +1256,34 @@ impl SeiriShell {
         if self.lightbox.is_some() {
             self.close_lightbox(window, cx);
         }
+        if !self.similar_seed_items.contains_key(&media_id) {
+            if let Some(item) = self
+                .visible_items
+                .iter()
+                .find(|i| i.id == media_id)
+                .cloned()
+            {
+                self.similar_seed_items.insert(media_id, item);
+            } else {
+                let db_path = self.db_path.clone();
+                cx.spawn(async move |this, cx| {
+                    let loaded = cx
+                        .background_spawn(async move {
+                            seiri_db::LibraryDb::open(&db_path)
+                                .ok()
+                                .and_then(|db| db.media_by_id(media_id).ok().flatten())
+                        })
+                        .await;
+                    if let Some(item) = loaded {
+                        let _ = this.update(cx, |shell, cx| {
+                            shell.similar_seed_items.insert(media_id, item);
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
         let idx = self.active_tab;
         self.tabs[idx].section = NavSection::AllMedia;
         self.tabs[idx].selected_ids.clear();
@@ -1628,6 +1662,7 @@ impl SeiriShell {
     }
 
     pub(crate) fn trigger_find_similar(&mut self, item: &MediaItem, cx: &mut Context<Self>) {
+        self.similar_seed_items.insert(item.id, item.clone());
         let db_path = self.db_path.clone();
         let data_dir = seiri_app::data_directory();
         let media_id = item.id;
@@ -2282,8 +2317,12 @@ impl SeiriShell {
         }
 
         if let Some(ref lb) = self.lightbox {
-            if let Some(item) = self.visible_items.iter().find(|i| i.id == lb.item_id)
-                && item.kind == MediaKind::Video
+            let lb_item = self
+                .visible_items
+                .iter()
+                .find(|i| i.id == lb.item_id)
+                .unwrap_or(&lb.item);
+            if lb_item.kind == MediaKind::Video
                 && let Some(ref path) = lb.path
             {
                 let geom = lb.video_bounds.get();
@@ -2312,7 +2351,13 @@ impl SeiriShell {
             && item.kind == MediaKind::Video
             && let Some(path) = abs_path_for(item, &self.snapshot.folder_roots)
         {
-            let geom = self.preview_video_bounds.get();
+            let mut geom = self.preview_video_bounds.get();
+            let cur_scroll_y = f32::from(self.preview_scroll.offset().y);
+            geom.slot.origin.y += px(cur_scroll_y - self.preview_video_scroll_y.get());
+            let sb = self.preview_scroll_bounds.get();
+            if f32::from(sb.size.width) > 0.0 && f32::from(sb.size.height) > 0.0 {
+                geom.mask = geom.mask.intersect(&sb);
+            }
             if let Some((rect, clip)) = video_host::clipped_screen_rects(geom, window) {
                 let snap = video_host::snapshot();
                 if snap.active_path.as_ref() == Some(&path) {
@@ -2568,19 +2613,37 @@ impl SeiriShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(item) = self.visible_items.iter().find(|i| i.id == item_id).cloned() else {
+        let in_visible = self.visible_items.iter().find(|i| i.id == item_id).cloned();
+        let Some(item) = in_visible
+            .clone()
+            .or_else(|| self.similar_seed_items.get(&item_id).cloned())
+        else {
             return;
         };
-        if let Some(old_lb) = self.lightbox.take()
-            && let Some(old_img) = old_lb.image
-        {
-            cx.defer(move |cx| cx.drop_image(old_img, None));
+        let mut prev_stage_bounds = None;
+        let mut prev_drawer_open = None;
+        if let Some(old_lb) = self.lightbox.take() {
+            prev_stage_bounds = Some(old_lb.stage_bounds.get());
+            prev_drawer_open = Some(old_lb.drawer_open);
+            if let Some(old_img) = old_lb.image {
+                cx.defer(move |cx| cx.drop_image(old_img, None));
+            }
         }
         let abs = abs_path_for(&item, &self.snapshot.folder_roots);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        self.lightbox = Some(LightboxState::new(&item, abs.clone(), focus));
-        self.select_item(item_id, false, false, cx);
+        let had_known_dims =
+            item.width.is_some_and(|w| w > 0) && item.height.is_some_and(|h| h > 0);
+        self.lightbox = Some(LightboxState::new(
+            &item,
+            abs.clone(),
+            focus,
+            prev_stage_bounds,
+            prev_drawer_open,
+        ));
+        if in_visible.is_some() {
+            self.select_item(item_id, false, false, cx);
+        }
 
         if item.kind != MediaKind::Video
             && let Some(path) = abs
@@ -2612,9 +2675,23 @@ impl SeiriShell {
                                 if let Some(old) = lb.image.replace(render_img) {
                                     cx.defer(move |cx| cx.drop_image(old, None));
                                 }
-                                lb.dims = (first_size.width.0 as f32, first_size.height.0 as f32);
-                                lb.zoom_initialized = false;
-                                lb.recompute_fit();
+                                let old_dims = lb.dims;
+                                let new_dims =
+                                    (first_size.width.0 as f32, first_size.height.0 as f32);
+                                let old_aspect = old_dims.0 / old_dims.1.max(1.0);
+                                let new_aspect = new_dims.0 / new_dims.1.max(1.0);
+                                let aspect_changed = (old_aspect - new_aspect).abs() > 0.02;
+                                lb.dims = new_dims;
+                                if lb.zoom_initialized && had_known_dims && !aspect_changed {
+                                    // Preserve the rendered pixel box size when swapping to the
+                                    // decoded (possibly 2560-capped) texture so there is no flash.
+                                    let scale_keep = (old_dims.0 / new_dims.0.max(1.0)).max(0.01);
+                                    lb.zoom *= scale_keep;
+                                    lb.recompute_fit();
+                                } else {
+                                    lb.zoom_initialized = false;
+                                    lb.recompute_fit();
+                                }
                                 cx.notify();
                             } else {
                                 cx.defer(move |cx| cx.drop_image(render_img, None));
@@ -2640,13 +2717,17 @@ impl SeiriShell {
         if self.visible_items.is_empty() {
             return;
         }
-        let cur_ix = self
-            .visible_items
-            .iter()
-            .position(|i| i.id == current_id)
-            .unwrap_or(0) as isize;
         let len = self.visible_items.len() as isize;
-        let next_ix = ((cur_ix + delta).rem_euclid(len)) as usize;
+        let next_ix = match self.visible_items.iter().position(|i| i.id == current_id) {
+            Some(cur_ix) => ((cur_ix as isize + delta).rem_euclid(len)) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    (len - 1) as usize
+                }
+            }
+        };
         let next_id = self.visible_items[next_ix].id;
         self.open_lightbox_for(next_id, window, cx);
     }
@@ -4360,13 +4441,27 @@ impl SeiriShell {
                     .bg(bar_bg.opacity(0.85))
                     .border_b(BORDER)
                     .border_color(bar_border)
-                    .when_some(similar_chip, |d, (_, name)| {
+                    .when_some(similar_chip, |d, (seed_id, name)| {
+                        let seed_item =
+                            self.similar_seed_items.get(&seed_id).cloned().or_else(|| {
+                                self.visible_items.iter().find(|i| i.id == seed_id).cloned()
+                            });
+                        let seed_thumb = seed_item.as_ref().and_then(|item| {
+                            let abs = abs_path_for(item, &self.snapshot.folder_roots);
+                            self.thumb_cache.as_ref().and_then(|cache| {
+                                cache.update(cx, |c, cx| {
+                                    c.get_or_request(item, abs.as_deref(), 128, cx)
+                                })
+                            })
+                        });
+                        let can_open = seed_item.is_some();
                         d.child(
                             h_flex()
                                 .id("chip-similar")
-                                .h(px(24.))
-                                .px(px(8.))
-                                .gap(px(5.))
+                                .h(px(28.))
+                                .pl(px(3.))
+                                .pr(px(6.))
+                                .gap(px(6.))
                                 .items_center()
                                 .rounded(radius::SMALL)
                                 .bg(p.selection)
@@ -4374,14 +4469,77 @@ impl SeiriShell {
                                 .border_color(p.selection_border)
                                 .text_xs()
                                 .text_color(p.accent)
-                                .cursor_pointer()
-                                .child(Icon::new(IconName::Sparkles).size(icon::XS))
-                                .child(format!("Similar to {name}"))
-                                .child(Icon::new(IconName::X).size(icon::XS))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.current_tab_mut().similar_to = None;
-                                    this.reload_active_tab(cx);
-                                })),
+                                .child(
+                                    div()
+                                        .id("chip-similar-thumb")
+                                        .size(px(22.))
+                                        .flex_shrink_0()
+                                        .rounded(px(3.))
+                                        .overflow_hidden()
+                                        .bg(p.tile_bg)
+                                        .border(BORDER)
+                                        .border_color(p.selection_border.opacity(0.65))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(can_open, |d| {
+                                            d.role(Role::Button)
+                                                .aria_label("Open reference image in Lightbox")
+                                                .cursor_pointer()
+                                                .hover(|s| s.border_color(p.accent))
+                                                .tooltip(|_, cx| {
+                                                    seiri_ui::tooltip::label(
+                                                        "Open reference image in Lightbox",
+                                                        cx,
+                                                    )
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_lightbox_for(seed_id, window, cx);
+                                                    },
+                                                ))
+                                        })
+                                        .child(match seed_thumb {
+                                            Some(im) => img(im)
+                                                .size_full()
+                                                .rounded(px(2.))
+                                                .object_fit(ObjectFit::Cover)
+                                                .into_any_element(),
+                                            None => Icon::new(IconName::Sparkles)
+                                                .size(icon::XS)
+                                                .text_color(p.accent)
+                                                .into_any_element(),
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .max_w(px(260.))
+                                        .truncate()
+                                        .child(format!("Similar to {name}")),
+                                )
+                                .child(
+                                    div()
+                                        .id("chip-similar-clear")
+                                        .role(Role::Button)
+                                        .aria_label("Clear similarity filter")
+                                        .size(px(18.))
+                                        .flex_shrink_0()
+                                        .rounded(px(3.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(p.hover))
+                                        .tooltip(|_, cx| {
+                                            seiri_ui::tooltip::label("Clear similarity filter", cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.current_tab_mut().similar_to = None;
+                                            this.reload_active_tab(cx);
+                                        }))
+                                        .child(Icon::new(IconName::X).size(icon::XS)),
+                                ),
                         )
                     });
 

@@ -54,8 +54,20 @@ pub(crate) fn register_keybindings(cx: &mut gpui::App) {
     ]);
 }
 
+/// Pure helper that computes initial `(fit_zoom, centered_offset)` only once the Lightbox
+/// stage has been measured with non-trivial bounds, preventing a flash at a fallback 320×240 size.
+fn compute_fit_if_measured(dims: (f32, f32), stage_size: (f32, f32)) -> Option<(f32, (f32, f32))> {
+    if stage_size.0 <= 1.0 || stage_size.1 <= 1.0 {
+        return None;
+    }
+    let fit = fit_zoom(dims, stage_size);
+    let offset = clamp_offset((0.0, 0.0), (dims.0 * fit, dims.1 * fit), stage_size);
+    Some((fit, offset))
+}
+
 pub(crate) struct LightboxState {
     pub item_id: i64,
+    pub item: MediaItem,
     pub path: Option<PathBuf>,
     pub image: Option<Arc<RenderImage>>,
     pub dims: (f32, f32),
@@ -71,11 +83,21 @@ pub(crate) struct LightboxState {
 }
 
 impl LightboxState {
-    pub fn new(item: &MediaItem, path: Option<PathBuf>, focus: FocusHandle) -> Self {
+    pub fn new(
+        item: &MediaItem,
+        path: Option<PathBuf>,
+        focus: FocusHandle,
+        prev_stage_bounds: Option<Bounds<Pixels>>,
+        prev_drawer_open: Option<bool>,
+    ) -> Self {
         let w = item.width.filter(|&v| v > 0).unwrap_or(1280) as f32;
         let h = item.height.filter(|&v| v > 0).unwrap_or(720) as f32;
-        Self {
+        let stage_bounds = prev_stage_bounds
+            .filter(|b| f32::from(b.size.width) > 1.0 && f32::from(b.size.height) > 1.0)
+            .unwrap_or_default();
+        let mut st = Self {
             item_id: item.id,
+            item: item.clone(),
             path,
             image: None,
             dims: (w, h),
@@ -84,27 +106,25 @@ impl LightboxState {
             offset: (0.0, 0.0),
             zoom_initialized: false,
             panning: None,
-            drawer_open: true,
-            stage_bounds: Rc::new(Cell::new(Bounds::default())),
+            drawer_open: prev_drawer_open.unwrap_or(true),
+            stage_bounds: Rc::new(Cell::new(stage_bounds)),
             video_bounds: Rc::new(Cell::new(video_host::VideoSlotBounds::default())),
             focus,
-        }
+        };
+        st.recompute_fit();
+        st
     }
 
     pub fn recompute_fit(&mut self) {
         let b = self.stage_bounds.get();
-        let area = (
-            f32::from(b.size.width).max(320.0),
-            f32::from(b.size.height).max(240.0),
-        );
-        self.fit = fit_zoom(self.dims, area);
+        let area = (f32::from(b.size.width), f32::from(b.size.height));
+        let Some((fit, offset)) = compute_fit_if_measured(self.dims, area) else {
+            return;
+        };
+        self.fit = fit;
         if !self.zoom_initialized {
-            self.zoom = self.fit;
-            self.offset = clamp_offset(
-                (0.0, 0.0),
-                (self.dims.0 * self.zoom, self.dims.1 * self.zoom),
-                area,
-            );
+            self.zoom = fit;
+            self.offset = offset;
             self.zoom_initialized = true;
         }
     }
@@ -182,17 +202,8 @@ pub(crate) fn render_lightbox(
     lb.recompute_fit();
 
     let item_id = lb.item_id;
-    let item = shell
-        .visible_items
-        .iter()
-        .find(|i| i.id == item_id)
-        .cloned()?;
-    let index = shell
-        .visible_items
-        .iter()
-        .position(|i| i.id == item_id)
-        .unwrap_or(0);
-    let total = shell.visible_items.len();
+    let fallback_item = lb.item.clone();
+    let zoom_initialized = lb.zoom_initialized;
     let zoom_pct = (lb.zoom * 100.0).round() as i32;
     let drawer_open = lb.drawer_open;
     let stage_bounds_cell = lb.stage_bounds.clone();
@@ -200,14 +211,32 @@ pub(crate) fn render_lightbox(
     let dims = lb.dims;
     let zoom = lb.zoom;
     let offset = lb.offset;
-    let abs = abs_path_for(&item, &shell.snapshot.folder_roots);
+    let lb_image = lb.image.clone();
     let lb_focus = lb.focus.clone();
 
-    let fallback_thumb = lb.image.clone().or_else(|| {
-        shell.thumb_cache.as_ref().and_then(|cache| {
-            cache.update(cx, |c, cx| c.get_or_request(&item, abs.as_deref(), 512, cx))
+    let item = shell
+        .visible_items
+        .iter()
+        .find(|i| i.id == item_id)
+        .cloned()
+        .unwrap_or(fallback_item);
+    let index_opt = shell.visible_items.iter().position(|i| i.id == item_id);
+    let total = shell.visible_items.len();
+    let abs = abs_path_for(&item, &shell.snapshot.folder_roots);
+
+    let fallback_thumb = lb_image
+        .or_else(|| {
+            shell
+                .preview_image
+                .as_ref()
+                .filter(|(id, _)| *id == item_id)
+                .map(|(_, im)| Arc::clone(im))
         })
-    });
+        .or_else(|| {
+            shell.thumb_cache.as_ref().and_then(|cache| {
+                cache.update(cx, |c, cx| c.get_or_request(&item, abs.as_deref(), 512, cx))
+            })
+        });
 
     let stage_content: AnyElement = if item.kind == MediaKind::Video {
         let owner = video_host::owner_hwnd(window).unwrap_or(0);
@@ -218,7 +247,8 @@ pub(crate) fn render_lightbox(
             .flex_1()
             .min_w_0()
             .h_full()
-            .p(px(16.))
+            .py(px(16.))
+            .px(px(64.))
             .gap(px(10.))
             .child(
                 div()
@@ -330,31 +360,72 @@ pub(crate) fn render_lightbox(
                 }),
             )
             .when_some(fallback_thumb, |d, im| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(px(offset.0))
-                        .top(px(offset.1))
-                        .w(px(shown_w))
-                        .h(px(shown_h))
-                        .child(
-                            img(im)
-                                .id(("lb-anim", item_id as u64))
-                                .size_full()
-                                .object_fit(ObjectFit::Contain),
-                        ),
-                )
+                if zoom_initialized {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(px(offset.0))
+                            .top(px(offset.1))
+                            .w(px(shown_w))
+                            .h(px(shown_h))
+                            .child(
+                                img(im)
+                                    .id(("lb-anim", item_id as u64))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    )
+                } else {
+                    d.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                img(im)
+                                    .id(("lb-anim", item_id as u64))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    )
+                }
             })
-            .child(
+            .child({
+                let weak = cx.entity().downgrade();
                 canvas(
-                    move |bounds, _, _| {
-                        stage_bounds_cell.set(bounds);
+                    move |bounds, window, _| {
+                        let prev = stage_bounds_cell.replace(bounds);
+                        let became_valid = (f32::from(prev.size.width) <= 1.0
+                            || f32::from(prev.size.height) <= 1.0)
+                            && f32::from(bounds.size.width) > 1.0
+                            && f32::from(bounds.size.height) > 1.0;
+                        let resized = (f32::from(prev.size.width) - f32::from(bounds.size.width))
+                            .abs()
+                            > 1.5
+                            || (f32::from(prev.size.height) - f32::from(bounds.size.height)).abs()
+                                > 1.5;
+                        if became_valid || resized {
+                            let weak = weak.clone();
+                            window.on_next_frame(move |_, cx| {
+                                let _ = weak.update(cx, |shell, cx| {
+                                    if let Some(ref mut lb) = shell.lightbox {
+                                        if became_valid {
+                                            lb.zoom_initialized = false;
+                                        }
+                                        lb.recompute_fit();
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
                     },
                     |_, _, _, _| {},
                 )
                 .absolute()
-                .inset_0(),
-            )
+                .inset_0()
+            })
             .into_any_element()
     };
 
@@ -398,313 +469,324 @@ pub(crate) fn render_lightbox(
         .map(|(_, d)| d.clone())
         .unwrap_or_default();
 
-    let overlay = v_flex()
-        .id("seiri-lightbox")
-        .absolute()
-        .inset_0()
-        .key_context("SeiriLightbox")
-        .track_focus(&lb_focus)
-        .bg(hsla(0., 0., 0.04, 0.94))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_action(cx.listener(|this, _: &LightboxPrev, window, cx| {
-            this.step_lightbox(-1, window, cx);
-        }))
-        .on_action(cx.listener(|this, _: &LightboxNext, window, cx| {
-            this.step_lightbox(1, window, cx);
-        }))
-        .on_action(cx.listener(|this, _: &LightboxFit, _, cx| {
-            if let Some(ref mut lb) = this.lightbox {
-                lb.set_fit();
-                cx.notify();
-            }
-        }))
-        .on_action(cx.listener(|this, _: &LightboxActualSize, _, cx| {
-            if let Some(ref mut lb) = this.lightbox {
-                lb.set_actual_size();
-                cx.notify();
-            }
-        }))
-        .on_action(cx.listener(|this, _: &LightboxZoomIn, _, cx| {
-            if let Some(ref mut lb) = this.lightbox {
-                lb.step_center_zoom(1.0);
-                cx.notify();
-            }
-        }))
-        .on_action(cx.listener(|this, _: &LightboxZoomOut, _, cx| {
-            if let Some(ref mut lb) = this.lightbox {
-                lb.step_center_zoom(-1.0);
-                cx.notify();
-            }
-        }))
-        .on_action(cx.listener(|this, _: &LightboxToggleDrawer, _, cx| {
-            if let Some(ref mut lb) = this.lightbox {
-                lb.drawer_open = !lb.drawer_open;
-                cx.notify();
-            }
-        }))
-        .on_action(cx.listener(|this, _: &LightboxClose, window, cx| {
-            this.close_lightbox(window, cx);
-        }))
-        .child(
-            // Minimal overlay top bar with icon-only actions
-            {
-                type LbClick = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>;
-                let lb_icon_btn = |id: &'static str,
-                                   label: &'static str,
-                                   icon_name: IconName,
-                                   active: bool,
-                                   on_click: LbClick| {
+    let overlay =
+        v_flex()
+            .id("seiri-lightbox")
+            .absolute()
+            .inset_0()
+            .key_context("SeiriLightbox")
+            .track_focus(&lb_focus)
+            .bg(hsla(0., 0., 0.04, 0.94))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_action(cx.listener(|this, _: &LightboxPrev, window, cx| {
+                this.step_lightbox(-1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &LightboxNext, window, cx| {
+                this.step_lightbox(1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &LightboxFit, _, cx| {
+                if let Some(ref mut lb) = this.lightbox {
+                    lb.set_fit();
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &LightboxActualSize, _, cx| {
+                if let Some(ref mut lb) = this.lightbox {
+                    lb.set_actual_size();
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &LightboxZoomIn, _, cx| {
+                if let Some(ref mut lb) = this.lightbox {
+                    lb.step_center_zoom(1.0);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &LightboxZoomOut, _, cx| {
+                if let Some(ref mut lb) = this.lightbox {
+                    lb.step_center_zoom(-1.0);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &LightboxToggleDrawer, _, cx| {
+                if let Some(ref mut lb) = this.lightbox {
+                    lb.drawer_open = !lb.drawer_open;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &LightboxClose, window, cx| {
+                this.close_lightbox(window, cx);
+            }))
+            .child(
+                // Minimal overlay top bar with icon-only actions
+                {
+                    type LbClick = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>;
+                    let lb_icon_btn = |id: &'static str,
+                                       label: &'static str,
+                                       icon_name: IconName,
+                                       active: bool,
+                                       on_click: LbClick| {
+                        h_flex()
+                            .id(id)
+                            .role(Role::Button)
+                            .aria_label(label)
+                            .size(px(30.))
+                            .justify_center()
+                            .items_center()
+                            .rounded(radius::SMALL)
+                            .border(BORDER)
+                            .border_color(if active {
+                                p.selection_border
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .when(active, |d| d.bg(p.selection))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover))
+                            .active(|s| s.bg(p.pressed))
+                            .tooltip(move |_, cx| seiri_ui::tooltip::label(label, cx))
+                            .child(Icon::new(icon_name).size(icon::SM).text_color(if active {
+                                p.accent
+                            } else {
+                                p.text
+                            }))
+                            .on_click(move |ev, window, cx| on_click(ev, window, cx))
+                    };
+
+                    let fav = item.is_favorite;
+                    let abs_open = abs.clone();
+                    let abs_copy = abs.clone();
+
                     h_flex()
-                        .id(id)
-                        .role(Role::Button)
-                        .aria_label(label)
-                        .size(px(30.))
-                        .justify_center()
+                        .h(px(46.))
+                        .px(px(14.))
+                        .gap(px(8.))
                         .items_center()
-                        .rounded(radius::SMALL)
-                        .border(BORDER)
-                        .border_color(if active {
-                            p.selection_border
-                        } else {
-                            gpui::transparent_black()
+                        .bg(p.card_bg.opacity(0.92))
+                        .border_b(BORDER)
+                        .border_color(p.divider)
+                        .child(
+                            div()
+                                .max_w(px(320.))
+                                .truncate()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child(item.file_name.clone()),
+                        )
+                        .child(div().text_xs().text_color(p.text_secondary).child(
+                            match index_opt {
+                                Some(index) => format!(
+                                    "{} / {} • {}×{} • {}%",
+                                    index + 1,
+                                    total,
+                                    dims.0 as i32,
+                                    dims.1 as i32,
+                                    zoom_pct
+                                ),
+                                None => format!(
+                                    "Reference • {}×{} • {}%",
+                                    dims.0 as i32, dims.1 as i32, zoom_pct
+                                ),
+                            },
+                        ))
+                        .child(div().flex_1())
+                        .when(item.kind != MediaKind::Video, |d| {
+                            d.child(lb_icon_btn(
+                                "lb-zoom-out",
+                                "Zoom out (-)",
+                                IconName::ZoomOut,
+                                false,
+                                Box::new(cx.listener(|this, _, _, cx| {
+                                    if let Some(ref mut lb) = this.lightbox {
+                                        lb.step_center_zoom(-1.0);
+                                        cx.notify();
+                                    }
+                                })),
+                            ))
+                            .child(lb_icon_btn(
+                                "lb-zoom-in",
+                                "Zoom in (+)",
+                                IconName::ZoomIn,
+                                false,
+                                Box::new(cx.listener(|this, _, _, cx| {
+                                    if let Some(ref mut lb) = this.lightbox {
+                                        lb.step_center_zoom(1.0);
+                                        cx.notify();
+                                    }
+                                })),
+                            ))
+                            .child(lb_icon_btn(
+                                "lb-fit",
+                                "Fit to window (0 / F)",
+                                IconName::Minimize2,
+                                false,
+                                Box::new(cx.listener(|this, _, _, cx| {
+                                    if let Some(ref mut lb) = this.lightbox {
+                                        lb.set_fit();
+                                        cx.notify();
+                                    }
+                                })),
+                            ))
+                            .child(lb_icon_btn(
+                                "lb-1x1",
+                                "Actual size 1:1 (1)",
+                                IconName::Maximize,
+                                false,
+                                Box::new(cx.listener(|this, _, _, cx| {
+                                    if let Some(ref mut lb) = this.lightbox {
+                                        lb.set_actual_size();
+                                        cx.notify();
+                                    }
+                                })),
+                            ))
+                            .child(div().w(px(1.)).h(px(18.)).mx(px(2.)).bg(p.divider))
                         })
-                        .when(active, |d| d.bg(p.selection))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(p.hover))
-                        .active(|s| s.bg(p.pressed))
-                        .tooltip(move |_, cx| seiri_ui::tooltip::label(label, cx))
-                        .child(Icon::new(icon_name).size(icon::SM).text_color(if active {
-                            p.accent
-                        } else {
-                            p.text
-                        }))
-                        .on_click(move |ev, window, cx| on_click(ev, window, cx))
-                };
-
-                let fav = item.is_favorite;
-                let abs_open = abs.clone();
-                let abs_copy = abs.clone();
-
+                        .child(lb_icon_btn(
+                            "lb-fav-btn",
+                            if fav { "Unfavorite" } else { "Favorite" },
+                            IconName::Heart,
+                            fav,
+                            Box::new(cx.listener(move |this, _, _, cx| {
+                                this.toggle_favorite(item_id, !fav, cx);
+                            })),
+                        ))
+                        .when_some(abs_copy, |d, copy_p| {
+                            let copy_label = if item.kind == MediaKind::Image {
+                                "Copy image"
+                            } else {
+                                "Copy file"
+                            };
+                            d.child(lb_icon_btn(
+                                "lb-copy-btn",
+                                copy_label,
+                                IconName::Copy,
+                                false,
+                                Box::new(cx.listener(move |this, _, _, cx| {
+                                    this.run_copy_paths(vec![copy_p.clone()], cx);
+                                })),
+                            ))
+                        })
+                        .when_some(abs_open, |d, open_p| {
+                            d.child(lb_icon_btn(
+                                "lb-open-btn",
+                                "Open in default app",
+                                IconName::ExternalLink,
+                                false,
+                                Box::new(cx.listener(move |this, _, _, cx| {
+                                    this.run_open_path(open_p.clone(), cx);
+                                })),
+                            ))
+                        })
+                        .child(div().w(px(1.)).h(px(18.)).mx(px(2.)).bg(p.divider))
+                        .child(lb_icon_btn(
+                            "lb-drawer-btn",
+                            if drawer_open {
+                                "Hide info drawer (I)"
+                            } else {
+                                "Show info drawer (I)"
+                            },
+                            IconName::PanelRight,
+                            drawer_open,
+                            Box::new(cx.listener(|this, _, _, cx| {
+                                if let Some(ref mut lb) = this.lightbox {
+                                    lb.drawer_open = !lb.drawer_open;
+                                    cx.notify();
+                                }
+                            })),
+                        ))
+                        .child(lb_icon_btn(
+                            "lb-close-btn",
+                            "Close (Esc)",
+                            IconName::X,
+                            false,
+                            Box::new(cx.listener(|this, _, window, cx| {
+                                this.close_lightbox(window, cx);
+                            })),
+                        ))
+                },
+            )
+            .child(
                 h_flex()
-                    .h(px(46.))
-                    .px(px(14.))
-                    .gap(px(8.))
-                    .items_center()
-                    .bg(p.card_bg.opacity(0.92))
-                    .border_b(BORDER)
-                    .border_color(p.divider)
+                    .flex_1()
+                    .min_h_0()
+                    .items_stretch()
                     .child(
                         div()
-                            .max_w(px(320.))
-                            .truncate()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(p.text)
-                            .child(item.file_name.clone()),
-                    )
-                    .child(div().text_xs().text_color(p.text_secondary).child(format!(
-                        "{} / {} • {}×{} • {}%",
-                        index + 1,
-                        total,
-                        dims.0 as i32,
-                        dims.1 as i32,
-                        zoom_pct
-                    )))
-                    .child(div().flex_1())
-                    .when(item.kind != MediaKind::Video, |d| {
-                        d.child(lb_icon_btn(
-                            "lb-zoom-out",
-                            "Zoom out (-)",
-                            IconName::ZoomOut,
-                            false,
-                            Box::new(cx.listener(|this, _, _, cx| {
-                                if let Some(ref mut lb) = this.lightbox {
-                                    lb.step_center_zoom(-1.0);
-                                    cx.notify();
-                                }
-                            })),
-                        ))
-                        .child(lb_icon_btn(
-                            "lb-zoom-in",
-                            "Zoom in (+)",
-                            IconName::ZoomIn,
-                            false,
-                            Box::new(cx.listener(|this, _, _, cx| {
-                                if let Some(ref mut lb) = this.lightbox {
-                                    lb.step_center_zoom(1.0);
-                                    cx.notify();
-                                }
-                            })),
-                        ))
-                        .child(lb_icon_btn(
-                            "lb-fit",
-                            "Fit to window (0 / F)",
-                            IconName::Minimize2,
-                            false,
-                            Box::new(cx.listener(|this, _, _, cx| {
-                                if let Some(ref mut lb) = this.lightbox {
-                                    lb.set_fit();
-                                    cx.notify();
-                                }
-                            })),
-                        ))
-                        .child(lb_icon_btn(
-                            "lb-1x1",
-                            "Actual size 1:1 (1)",
-                            IconName::Maximize,
-                            false,
-                            Box::new(cx.listener(|this, _, _, cx| {
-                                if let Some(ref mut lb) = this.lightbox {
-                                    lb.set_actual_size();
-                                    cx.notify();
-                                }
-                            })),
-                        ))
-                        .child(div().w(px(1.)).h(px(18.)).mx(px(2.)).bg(p.divider))
-                    })
-                    .child(lb_icon_btn(
-                        "lb-fav-btn",
-                        if fav { "Unfavorite" } else { "Favorite" },
-                        IconName::Heart,
-                        fav,
-                        Box::new(cx.listener(move |this, _, _, cx| {
-                            this.toggle_favorite(item_id, !fav, cx);
-                        })),
-                    ))
-                    .when_some(abs_copy, |d, copy_p| {
-                        let copy_label = if item.kind == MediaKind::Image {
-                            "Copy image"
-                        } else {
-                            "Copy file"
-                        };
-                        d.child(lb_icon_btn(
-                            "lb-copy-btn",
-                            copy_label,
-                            IconName::Copy,
-                            false,
-                            Box::new(cx.listener(move |this, _, _, cx| {
-                                this.run_copy_paths(vec![copy_p.clone()], cx);
-                            })),
-                        ))
-                    })
-                    .when_some(abs_open, |d, open_p| {
-                        d.child(lb_icon_btn(
-                            "lb-open-btn",
-                            "Open in default app",
-                            IconName::ExternalLink,
-                            false,
-                            Box::new(cx.listener(move |this, _, _, cx| {
-                                this.run_open_path(open_p.clone(), cx);
-                            })),
-                        ))
-                    })
-                    .child(div().w(px(1.)).h(px(18.)).mx(px(2.)).bg(p.divider))
-                    .child(lb_icon_btn(
-                        "lb-drawer-btn",
-                        if drawer_open {
-                            "Hide info drawer (I)"
-                        } else {
-                            "Show info drawer (I)"
-                        },
-                        IconName::PanelRight,
-                        drawer_open,
-                        Box::new(cx.listener(|this, _, _, cx| {
-                            if let Some(ref mut lb) = this.lightbox {
-                                lb.drawer_open = !lb.drawer_open;
-                                cx.notify();
-                            }
-                        })),
-                    ))
-                    .child(lb_icon_btn(
-                        "lb-close-btn",
-                        "Close (Esc)",
-                        IconName::X,
-                        false,
-                        Box::new(cx.listener(|this, _, window, cx| {
-                            this.close_lightbox(window, cx);
-                        })),
-                    ))
-            },
-        )
-        .child(
-            h_flex()
-                .flex_1()
-                .min_h_0()
-                .items_stretch()
-                .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .flex()
-                        .child(stage_content)
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(14.))
-                                .top(gpui::relative(0.5))
-                                .child(nav_btn(
-                                    "lb-prev",
-                                    "Previous item",
-                                    "Previous item (Left / PageUp)",
-                                    IconName::ChevronLeft,
-                                    -1,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .right(px(14.))
-                                .top(gpui::relative(0.5))
-                                .child(nav_btn(
-                                    "lb-next",
-                                    "Next item",
-                                    "Next item (Right / PageDown)",
-                                    IconName::ChevronRight,
-                                    1,
-                                )),
-                        ),
-                )
-                .when(drawer_open, |d| {
-                    d.child(
-                        v_flex()
-                            .id("lb-drawer-scroll")
-                            .w(px(320.))
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
                             .h_full()
-                            .min_h_0()
-                            .p(px(12.))
-                            .gap(space::SM)
-                            .bg(p.card_bg.opacity(0.92))
-                            .border_l(BORDER)
-                            .border_color(p.divider)
-                            .overflow_y_scroll()
+                            .flex()
+                            .child(stage_content)
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(p.text_secondary)
-                                    .child(format!(
-                                        "{} • {} • {}",
-                                        item.ext.trim_start_matches('.').to_ascii_uppercase(),
-                                        match (item.width, item.height) {
-                                            (Some(w), Some(h)) => format!("{w}×{h}"),
-                                            _ => "—".to_string(),
-                                        },
-                                        format_bytes(item.byte_size),
+                                    .absolute()
+                                    .left(px(14.))
+                                    .top(gpui::relative(0.5))
+                                    .mt(px(-18.))
+                                    .child(nav_btn(
+                                        "lb-prev",
+                                        "Previous item",
+                                        "Previous item (Left / PageUp)",
+                                        IconName::ChevronLeft,
+                                        -1,
                                     )),
                             )
-                            .child(render_tags_section(
-                                shell,
-                                vec![item_id],
-                                Some(item.rating.as_deref()),
-                                &inspector.tags,
-                                p,
-                                cx,
-                            )),
+                            .child(
+                                div()
+                                    .absolute()
+                                    .right(px(14.))
+                                    .top(gpui::relative(0.5))
+                                    .mt(px(-18.))
+                                    .child(nav_btn(
+                                        "lb-next",
+                                        "Next item",
+                                        "Next item (Right / PageDown)",
+                                        IconName::ChevronRight,
+                                        1,
+                                    )),
+                            ),
                     )
-                }),
-        );
+                    .when(drawer_open, |d| {
+                        d.child(
+                            v_flex()
+                                .id("lb-drawer-scroll")
+                                .w(px(320.))
+                                .h_full()
+                                .min_h_0()
+                                .p(px(12.))
+                                .gap(space::SM)
+                                .bg(p.card_bg.opacity(0.92))
+                                .border_l(BORDER)
+                                .border_color(p.divider)
+                                .overflow_y_scroll()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(p.text_secondary)
+                                        .child(format!(
+                                            "{} • {} • {}",
+                                            item.ext.trim_start_matches('.').to_ascii_uppercase(),
+                                            match (item.width, item.height) {
+                                                (Some(w), Some(h)) => format!("{w}×{h}"),
+                                                _ => "—".to_string(),
+                                            },
+                                            format_bytes(item.byte_size),
+                                        )),
+                                )
+                                .child(render_tags_section(
+                                    shell,
+                                    vec![item_id],
+                                    Some(item.rating.as_deref()),
+                                    &inspector.tags,
+                                    p,
+                                    cx,
+                                )),
+                        )
+                    }),
+            );
 
     Some(overlay.into_any_element())
 }
@@ -716,4 +798,22 @@ fn lb_video_bounds(shell: &SeiriShell) -> video_host::VideoSlotBounds {
         .map_or_else(video_host::VideoSlotBounds::default, |lb| {
             lb.video_bounds.get()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_fit_waits_for_measured_stage_bounds() {
+        assert_eq!(compute_fit_if_measured((1920.0, 1080.0), (0.0, 0.0)), None);
+        assert_eq!(
+            compute_fit_if_measured((1920.0, 1080.0), (1.0, 800.0)),
+            None
+        );
+
+        let (fit, off) = compute_fit_if_measured((2000.0, 1000.0), (1000.0, 800.0)).unwrap();
+        assert!((fit - 0.5).abs() < 1e-6);
+        assert_eq!(off, (0.0, 150.0));
+    }
 }

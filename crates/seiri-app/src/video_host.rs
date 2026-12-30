@@ -15,8 +15,7 @@ use gpui::{Bounds, Pixels, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{COLORREF, E_NOTIMPL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgn, CreateSolidBrush, DeleteObject, FillRect, HBRUSH, HRGN, InvalidateRect,
-    SetWindowRgn,
+    CreateSolidBrush, DeleteObject, FillRect, HBRUSH, InvalidateRect,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFPMediaPlayer, IMFPMediaPlayerCallback, IMFPMediaPlayerCallback_Impl, MF_VERSION,
@@ -33,8 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOP, IsIconic, IsWindow, KillTimer, MSG, PostMessageW, RegisterClassW, SW_HIDE,
     SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, TranslateMessage,
-    WINDOW_EX_STYLE, WM_APP, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_SIZE, WM_TIMER, WNDCLASSW,
-    WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WINDOW_EX_STYLE, WM_APP, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{BOOL, HRESULT, Interface, PCWSTR, implement, s, w};
 
@@ -151,44 +150,79 @@ pub fn owner_hwnd(window: &Window) -> Option<isize> {
     }
 }
 
-/// Convert GPUI window-relative `Bounds<Pixels>` to physical screen `[left, top, right, bottom]`.
-#[must_use]
-pub fn screen_rect(bounds: Bounds<Pixels>, window: &Window) -> Option<[i32; 4]> {
-    screen_rect_min(bounds, window, 8.0)
+/// Pure rectangle intersection in `[left, top, right, bottom]` form.
+fn intersect_rect_f32(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
+    let l = a[0].max(b[0]);
+    let t = a[1].max(b[1]);
+    let r = a[2].min(b[2]);
+    let bot = a[3].min(b[3]);
+    (r > l && bot > t).then_some([l, t, r, bot])
 }
 
-fn screen_rect_min(bounds: Bounds<Pixels>, window: &Window, min_px: f32) -> Option<[i32; 4]> {
-    let w = f32::from(bounds.size.width);
-    let h = f32::from(bounds.size.height);
+/// Convert logical window-relative `[left, top, right, bottom]` to physical screen coords.
+fn logical_to_screen_rect(
+    rect: [f32; 4],
+    origin: [f32; 2],
+    scale: f32,
+    min_px: f32,
+) -> Option<[i32; 4]> {
+    let w = rect[2] - rect[0];
+    let h = rect[3] - rect[1];
     if w < min_px || h < min_px {
         return None;
     }
-    let scale = window.scale_factor();
-    let origin = window.bounds().origin;
-    let left = ((f32::from(origin.x) + f32::from(bounds.origin.x)) * scale).round() as i32;
-    let top = ((f32::from(origin.y) + f32::from(bounds.origin.y)) * scale).round() as i32;
-    let right = ((f32::from(origin.x) + f32::from(bounds.origin.x) + w) * scale).round() as i32;
-    let bottom = ((f32::from(origin.y) + f32::from(bounds.origin.y) + h) * scale).round() as i32;
+    let left = ((origin[0] + rect[0]) * scale).round() as i32;
+    let top = ((origin[1] + rect[1]) * scale).round() as i32;
+    let right = ((origin[0] + rect[2]) * scale).round() as i32;
+    let bottom = ((origin[1] + rect[3]) * scale).round() as i32;
     (right > left && bottom > top).then_some([left, top, right, bottom])
 }
 
+/// Pure helper computing `(full_slot_screen_rect, optional_visible_clip_rect)`.
+/// Returns `None` if the slot or mask is empty, or if the visible region is clipped away.
+fn compute_clipped_screen_rects(
+    slot: [f32; 4],
+    mask: [f32; 4],
+    viewport: [f32; 4],
+    origin: [f32; 2],
+    scale: f32,
+) -> Option<([i32; 4], Option<[i32; 4]>)> {
+    let slot_rect = logical_to_screen_rect(slot, origin, scale, 8.0)?;
+    if mask[2] <= mask[0] || mask[3] <= mask[1] {
+        return None;
+    }
+    let effective_mask = intersect_rect_f32(mask, viewport)?;
+    let visible = intersect_rect_f32(slot, effective_mask)?;
+    let clip_rect = logical_to_screen_rect(visible, origin, scale, 4.0)?;
+    let clip_opt = (clip_rect != slot_rect).then_some(clip_rect);
+    Some((slot_rect, clip_opt))
+}
+
 /// Convert captured slot + content-mask bounds into `(full_slot_rect, visible_clip_rect)`.
-/// Returns `None` if the slot has not been laid out or is clipped completely out of view.
+/// Intersects with both `geom.mask` and the window viewport so the overlay can never escape
+/// window bounds. Returns `None` if the slot is unmeasured or clipped out of view.
 #[must_use]
 pub fn clipped_screen_rects(
     geom: VideoSlotBounds,
     window: &Window,
 ) -> Option<([i32; 4], Option<[i32; 4]>)> {
-    let slot_rect = screen_rect(geom.slot, window)?;
-    let mask_w = f32::from(geom.mask.size.width);
-    let mask_h = f32::from(geom.mask.size.height);
-    if mask_w <= 0.0 || mask_h <= 0.0 {
-        return Some((slot_rect, None));
-    }
-    let visible = geom.slot.intersect(&geom.mask);
-    let clip_rect = screen_rect_min(visible, window, 4.0)?;
-    let clip_opt = (clip_rect != slot_rect).then_some(clip_rect);
-    Some((slot_rect, clip_opt))
+    let vp = window.viewport_size();
+    let origin = window.bounds().origin;
+    let to_arr = |b: Bounds<Pixels>| {
+        [
+            f32::from(b.origin.x),
+            f32::from(b.origin.y),
+            f32::from(b.origin.x) + f32::from(b.size.width),
+            f32::from(b.origin.y) + f32::from(b.size.height),
+        ]
+    };
+    compute_clipped_screen_rects(
+        to_arr(geom.slot),
+        to_arr(geom.mask),
+        [0.0, 0.0, f32::from(vp.width), f32::from(vp.height)],
+        [f32::from(origin.x), f32::from(origin.y)],
+        window.scale_factor(),
+    )
 }
 
 fn ensure_runtime() -> &'static StaRuntime {
@@ -455,7 +489,11 @@ fn format_mf_video_error(hr: HRESULT) -> String {
 }
 
 struct StaState {
+    /// Outer borderless clip container (`WS_POPUP | WS_CLIPCHILDREN`) sized strictly to `clip_rect`.
     hwnd: HWND,
+    /// Inner video child (`WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN`) sized to the full unscaled slot
+    /// and offset negatively inside `hwnd` so hardware-accelerated MFPlay frames cannot escape bounds.
+    video_hwnd: HWND,
     owner: isize,
     player: Option<ActivePlayer>,
     last_visible: bool,
@@ -549,6 +587,14 @@ fn sta_thread_main(rx: mpsc::Receiver<VideoCmd>, hwnd_tx: mpsc::SyncSender<isize
             ..Default::default()
         };
         RegisterClassW(&wc);
+        let child_class = w!("SeiriVideoChildWindow");
+        let child_wc = WNDCLASSW {
+            lpfnWndProc: Some(sta_wndproc),
+            hInstance: inst.into(),
+            lpszClassName: child_class,
+            ..Default::default()
+        };
+        RegisterClassW(&child_wc);
         let Ok(hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE(WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0),
             class,
@@ -566,10 +612,29 @@ fn sta_thread_main(rx: mpsc::Receiver<VideoCmd>, hwnd_tx: mpsc::SyncSender<isize
             let _ = hwnd_tx.send(0);
             return;
         };
+        let Ok(video_hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            child_class,
+            w!(""),
+            WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+            0,
+            0,
+            16,
+            16,
+            Some(hwnd),
+            None,
+            Some(inst.into()),
+            None,
+        ) else {
+            let _ = DestroyWindow(hwnd);
+            let _ = hwnd_tx.send(0);
+            return;
+        };
         SHOWN_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
         STA_STATE.with(|s| {
             *s.borrow_mut() = Some(StaState {
                 hwnd,
+                video_hwnd,
                 owner: 0,
                 player: None,
                 last_visible: false,
@@ -627,58 +692,50 @@ fn owner_visible(owner: isize) -> bool {
     }
 }
 
-fn normalize_local_clip(rect: [i32; 4], clip: Option<[i32; 4]>) -> Option<[i32; 4]> {
-    let c = clip?;
-    if c == rect {
+/// Compute `(outer_clip_rect, inner_child_rect)` in physical pixels for the clip-container HWND.
+/// `outer_clip_rect` is in screen coordinates `[l, t, r, b]`; `inner_child_rect` is relative to
+/// `outer_clip_rect` as `[x, y, w, h]`.
+fn compute_container_geometry(
+    slot_rect: [i32; 4],
+    clip: Option<[i32; 4]>,
+) -> Option<([i32; 4], [i32; 4])> {
+    let slot_w = (slot_rect[2] - slot_rect[0]).max(1);
+    let slot_h = (slot_rect[3] - slot_rect[1]).max(1);
+    let outer = match clip {
+        Some(c) => [
+            c[0].max(slot_rect[0]),
+            c[1].max(slot_rect[1]),
+            c[2].min(slot_rect[2]),
+            c[3].min(slot_rect[3]),
+        ],
+        None => slot_rect,
+    };
+    let clip_w = outer[2] - outer[0];
+    let clip_h = outer[3] - outer[1];
+    if clip_w < 2 || clip_h < 2 {
         return None;
     }
-    let w = (rect[2] - rect[0]).max(1);
-    let h = (rect[3] - rect[1]).max(1);
-    let lc = [
-        (c[0] - rect[0]).clamp(0, w),
-        (c[1] - rect[1]).clamp(0, h),
-        (c[2] - rect[0]).clamp(0, w),
-        (c[3] - rect[1]).clamp(0, h),
-    ];
-    (lc != [0, 0, w, h]).then_some(lc)
+    let child_x = slot_rect[0] - outer[0];
+    let child_y = slot_rect[1] - outer[1];
+    Some((outer, [child_x, child_y, slot_w, slot_h]))
 }
 
-#[expect(
-    unsafe_code,
-    reason = "Apply or clear Win32 window clip region on STA HWND"
-)]
-unsafe fn apply_window_region(hwnd: HWND, local_clip: Option<[i32; 4]>) {
-    // SAFETY: `hwnd` is owned by `seiri-video-sta`. On non-zero return, Win32 owns `rgn`.
-    unsafe {
-        match local_clip {
-            Some([l, t, r, b]) => {
-                let rgn: HRGN = CreateRectRgn(l, t, r, b);
-                if !rgn.is_invalid() && SetWindowRgn(hwnd, Some(rgn), true) == 0 {
-                    let _ = DeleteObject(rgn.into());
-                }
-            }
-            None => {
-                let _ = SetWindowRgn(hwnd, None, true);
-            }
-        }
-    }
-}
-
-/// Position and optionally clip the overlay HWND. Returns `true` if a repaint/resize occurred.
+/// Position the outer clip container strictly at `visible_rect` and offset the inner MFPlay child
+/// HWND negatively inside it so frames never distort or escape scroll/window bounds.
+/// Returns `true` if a repaint/resize of the video surface is needed.
 fn position_host(hwnd: HWND, owner: isize, rect: [i32; 4], clip: Option<[i32; 4]>) -> bool {
     if !owner_visible(owner) {
         hide_host_sta(hwnd);
         return false;
     }
-    let w = (rect[2] - rect[0]).max(1);
-    let h = (rect[3] - rect[1]).max(1);
-    let local_clip = normalize_local_clip(rect, clip);
-    if let Some([l, t, r, b]) = local_clip
-        && (r - l < 2 || b - t < 2)
-    {
+    let Some((outer, [child_x, child_y, slot_w, slot_h])) = compute_container_geometry(rect, clip)
+    else {
         hide_host_sta(hwnd);
         return false;
-    }
+    };
+    let outer_w = outer[2] - outer[0];
+    let outer_h = outer[3] - outer[1];
+    let stored_clip = (outer != rect).then_some(outer);
 
     let prev = STA_STATE.with(|s| {
         let mut b = s.borrow_mut();
@@ -686,65 +743,85 @@ fn position_host(hwnd: HWND, owner: isize, rect: [i32; 4], clip: Option<[i32; 4]
         if st.last_visible
             && st.last_owner == owner
             && st.last_rect == rect
-            && st.last_clip == local_clip
+            && st.last_clip == stored_clip
         {
             return None;
         }
         let was_visible = st.last_visible;
         let prev_owner = st.last_owner;
-        let prev_rect = st.last_rect;
-        let prev_clip = st.last_clip;
+        let prev_outer = st.last_clip.unwrap_or(st.last_rect);
+        let prev_size = (
+            st.last_rect[2] - st.last_rect[0],
+            st.last_rect[3] - st.last_rect[1],
+        );
+        let video_hwnd = st.video_hwnd;
         st.last_visible = true;
         st.last_owner = owner;
         st.last_rect = rect;
-        st.last_clip = local_clip;
-        Some((was_visible, prev_owner, prev_rect, prev_clip))
+        st.last_clip = stored_clip;
+        Some((was_visible, prev_owner, prev_outer, prev_size, video_hwnd))
     });
 
-    let Some((was_visible, prev_owner, prev_rect, prev_clip)) = prev else {
+    let Some((was_visible, prev_owner, prev_outer, prev_size, video_hwnd)) = prev else {
         return false;
     };
 
-    let prev_size = (prev_rect[2] - prev_rect[0], prev_rect[3] - prev_rect[1]);
-    let size_changed = prev_size != (w, h);
-    let clip_changed = !was_visible || prev_clip != local_clip;
+    let slot_size_changed = prev_size != (slot_w, slot_h);
+    let outer_changed = !was_visible || prev_outer != outer;
 
     #[expect(
         unsafe_code,
-        reason = "Attach and clip popup video HWND over GPUI rect"
+        reason = "Attach outer clip-container HWND and offset inner WS_CHILD video HWND"
     )]
-    // SAFETY: `hwnd` lives on current STA thread and `owner` passed IsWindow.
+    // SAFETY: `hwnd` and `video_hwnd` live on the current STA thread and `owner` passed IsWindow.
     unsafe {
         if !was_visible || prev_owner != owner {
             SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner);
             let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOP),
-                rect[0],
-                rect[1],
-                w,
-                h,
-                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                video_hwnd,
+                None,
+                child_x,
+                child_y,
+                slot_w,
+                slot_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
             );
-        } else if prev_rect != rect {
             let _ = SetWindowPos(
                 hwnd,
-                None,
-                rect[0],
-                rect[1],
-                w,
-                h,
-                SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+                Some(HWND_TOP),
+                outer[0],
+                outer[1],
+                outer_w,
+                outer_h,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE,
             );
+        } else {
+            let _ = SetWindowPos(
+                video_hwnd,
+                None,
+                child_x,
+                child_y,
+                slot_w,
+                slot_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if outer_changed {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    outer[0],
+                    outer[1],
+                    outer_w,
+                    outer_h,
+                    SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+                );
+            }
         }
-        if clip_changed {
-            apply_window_region(hwnd, local_clip);
-        }
-        if !was_visible || size_changed || clip_changed {
-            let _ = InvalidateRect(Some(hwnd), None, true);
+        if !was_visible || slot_size_changed {
+            let _ = InvalidateRect(Some(video_hwnd), None, true);
         }
     }
-    !was_visible || size_changed
+    !was_visible || slot_size_changed
 }
 
 fn hide_host_sta(hwnd: HWND) {
@@ -756,11 +833,10 @@ fn hide_host_sta(hwnd: HWND) {
             st.last_clip = None;
         }
     });
-    #[expect(unsafe_code, reason = "Hide popup video HWND and clear owner/region")]
+    #[expect(unsafe_code, reason = "Hide popup clip-container HWND and clear owner")]
     // SAFETY: `hwnd` lives on current STA thread.
     unsafe {
         let _ = KillTimer(Some(hwnd), PLAY_TIMER);
-        let _ = SetWindowRgn(hwnd, None, false);
         let _ = SetWindowPos(
             hwnd,
             None,
@@ -1067,15 +1143,15 @@ fn open_player(
     };
     let clean_path = seiri_core::strip_verbatim_path(source);
     let wide = wide_null(&clean_path);
-    let serial = STA_STATE.with(|state| {
+    let (serial, video_hwnd) = STA_STATE.with(|state| {
         state
             .borrow_mut()
             .as_mut()
             .map(|st| {
                 st.player_serial = st.player_serial.wrapping_add(1).max(1);
-                st.player_serial
+                (st.player_serial, st.video_hwnd)
             })
-            .unwrap_or(1)
+            .unwrap_or((1, hwnd))
     });
     let cb: IMFPMediaPlayerCallback = PlayerCallback {
         path: identity.clone(),
@@ -1084,15 +1160,18 @@ fn open_player(
     }
     .into();
     let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
-    #[expect(unsafe_code, reason = "Create MFPlay player bound to host HWND")]
-    // SAFETY: `wide` is null-terminated UTF-16, `cb` is valid COM callback, `hwnd` is alive on this STA thread.
+    #[expect(
+        unsafe_code,
+        reason = "Create MFPlay player bound to inner child video HWND"
+    )]
+    // SAFETY: `wide` is null-terminated UTF-16, `cb` is valid COM callback, `video_hwnd` is alive on this STA thread.
     let hr = unsafe {
         create(
             PCWSTR(wide.as_ptr()),
             BOOL(0),
             MFP_OPTION_NO_REMOTE_DESKTOP_OPTIMIZATION.0 as u32,
             cb.as_raw(),
-            hwnd,
+            video_hwnd,
             &mut raw,
         )
     };
@@ -1740,6 +1819,82 @@ mod tests {
         assert_eq!(
             decode_utf16_nul(wide_null(Path::new(r"\\?\UNC\nas\media\clip.mp4"))),
             r"\\nas\media\clip.mp4"
+        );
+    }
+
+    #[test]
+    fn clipped_screen_rects_clamps_to_mask_and_window_viewport() {
+        // Fully visible inside mask and viewport -> no clip needed.
+        assert_eq!(
+            compute_clipped_screen_rects(
+                [900.0, 100.0, 1200.0, 340.0],
+                [880.0, 80.0, 1280.0, 720.0],
+                [0.0, 0.0, 1280.0, 720.0],
+                [100.0, 50.0],
+                1.0,
+            ),
+            Some(([1000, 150, 1300, 390], None))
+        );
+
+        // Scrolled down so top of video rises above Inspector header (mask.top = 80).
+        assert_eq!(
+            compute_clipped_screen_rects(
+                [900.0, -40.0, 1200.0, 200.0],
+                [880.0, 80.0, 1280.0, 720.0],
+                [0.0, 0.0, 1280.0, 720.0],
+                [0.0, 0.0],
+                1.0,
+            ),
+            Some(([900, -40, 1200, 200], Some([900, 80, 1200, 200])))
+        );
+
+        // Empty mask never falls back to unclipped.
+        assert_eq!(
+            compute_clipped_screen_rects(
+                [900.0, 100.0, 1200.0, 340.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1280.0, 720.0],
+                [0.0, 0.0],
+                1.0,
+            ),
+            None
+        );
+
+        // Completely scrolled past top of mask -> hidden.
+        assert_eq!(
+            compute_clipped_screen_rects(
+                [900.0, -250.0, 1200.0, -10.0],
+                [880.0, 80.0, 1280.0, 720.0],
+                [0.0, 0.0, 1280.0, 720.0],
+                [0.0, 0.0],
+                1.0,
+            ),
+            None
+        );
+
+        // Viewport clamps even when mask extends outside the window.
+        assert_eq!(
+            compute_clipped_screen_rects(
+                [900.0, 600.0, 1200.0, 840.0],
+                [880.0, 80.0, 1280.0, 900.0],
+                [0.0, 0.0, 1280.0, 720.0],
+                [0.0, 0.0],
+                1.0,
+            ),
+            Some(([900, 600, 1200, 840], Some([900, 600, 1200, 720])))
+        );
+    }
+
+    #[test]
+    fn container_geometry_offsets_child_without_scaling_video() {
+        let (outer, child) =
+            compute_container_geometry([900, -40, 1200, 200], Some([900, 80, 1200, 200])).unwrap();
+        assert_eq!(outer, [900, 80, 1200, 200]);
+        assert_eq!(child, [0, -120, 300, 240]);
+
+        // Too tiny sliver hides the host.
+        assert!(
+            compute_container_geometry([900, -159, 1200, 81], Some([900, 80, 1200, 81])).is_none()
         );
     }
 }

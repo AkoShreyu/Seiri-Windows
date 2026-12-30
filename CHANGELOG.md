@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Lightbox Video Navigation Buttons (`seiri-app`):** Added `64 px` horizontal inset around the Lightbox video stage and vertically centered `lb-prev` / `lb-next` so the Back and Next buttons sit strictly outside the owned Win32 video HWND and remain visible and clickable during playback.
+- **Inspector Video Scroll Clipping (`seiri-app`):** Replaced `SetWindowRgn`-only clipping in `video_host.rs` with an owned `WS_POPUP | WS_CLIPCHILDREN` clip container sized strictly to the visible rect hosting the `MFPlay` player as a `WS_CHILD` window offset negatively inside it (ADR-013). Intersected slot bounds with `window.content_mask()`, captured `preview-scroll` bounds, and the window viewport, and tracked scroll offset deltas so scrolled-off videos hide immediately and never escape window bounds.
+- **Lightbox Prev/Next Resize Flash (`seiri-app`):** Reused `stage_bounds` and `drawer_open` across Lightbox transitions, prevented `recompute_fit()` from locking zoom on unmeasured `0×0` bounds, reused `preview_image` while the full-resolution decode finishes, and preserved the rendered box size when swapping to the decoded texture with a matching aspect ratio.
+- **Find Similar Chip Preview Thumbnail (`seiri-app`):** Added a clickable `22×22 px` rounded preview thumbnail to the `"Similar to"` chip backed by cached seed `MediaItem` metadata (`LibraryDb::media_by_id` fallback), enabled Lightbox to open reference items even though `db.similar` excludes them from `visible_items`, and restricted clearing the filter to the dedicated `×` button.
+
 ## [0.3.0-beta.5] - 2026-12-29
 
 ### Changed

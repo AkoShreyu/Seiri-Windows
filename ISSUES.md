@@ -115,3 +115,10 @@
   1. **Legacy v5 Migration Wizard (`M8-T01`) intentionally skipped:** Clean start is preferred for `v1.0.0`, while `seiri-db`'s underlying v5→v6 schema migrator (`library_v5.sql` tested) remains intact if ever needed; `M8-T01` effort was redirected to a full Core Gallery Functional Audit & Bugfix pass.
   2. **Portable `.zip` + `seiri-update-helper.exe` retained (skip Velopack):** Verified full 7-file bundle swaps (`seiri.exe`, `seiri-update-helper.exe`, `seiri-tagger-worker.exe`, `DirectML.dll`, notices) with automatic rollback in `M8-T03`.
   3. **Windows Resource Embedding Split:** `gpui_platform_windows` (`windows-manifest` feature) already embeds the `1 RT_MANIFEST` (`PerMonitorV2`, `SegmentHeap`, Common-Controls v6), so `crates/seiri-app/build.rs` embeds `1 ICON` (`seiri.ico`) and `1 VERSIONINFO` (`CARGO_PKG_VERSION`) behind `#[cfg(windows)]` / `CARGO_CFG_TARGET_OS == "windows"` without emitting a duplicate manifest (`CVT1100`) and without breaking Linux builds.
+
+### ADR-013: Clip-Container HWND (`WS_POPUP` + `WS_CHILD`) for MFPlay Video Overlays
+- **Date:** 2026-12-30
+- **Status:** Accepted
+- **Context:** Relying solely on `SetWindowRgn` on a top-level `WS_POPUP` HWND hosting `MFPlay` allowed scrolled Inspector video previews to render outside window bounds when `rect.top` moved past the Inspector header/window edge or when `preview-video-slot` was culled during scroll.
+- **Decision:** Host `MFPlay` inside a `WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN` window (`SeiriVideoChildWindow`) owned by a borderless `WS_POPUP | WS_CLIPCHILDREN` clip container (`SeiriVideoHostWindow`) sized strictly to the intersection of the slot, `window.content_mask()`, `preview-scroll` bounds, and the window viewport. Position the child window at negative offset `(slot.left - clip.left, slot.top - clip.top)` with the full unscaled slot size.
+- **Rationale:** Guarantees OS/DWM-level clipping across all GPU drivers and DPI scales without squishing video aspect ratios, and keeps Lightbox navigation buttons outside the video HWND bounds via a horizontal stage inset (`64 px`).

@@ -1048,6 +1048,9 @@ fn render_single_inspector(
 
     let preview_visual: AnyElement = if item.kind == MediaKind::Video {
         let video_cell = shell.preview_video_bounds.clone();
+        let scroll_bounds_cell = shell.preview_scroll_bounds.clone();
+        let video_scroll_y_cell = shell.preview_video_scroll_y.clone();
+        let preview_scroll_for_paint = shell.preview_scroll.clone();
         let owner = video_host::owner_hwnd(window).unwrap_or(0);
         let path_opt = abs.clone();
         let snap = video_host::snapshot();
@@ -1101,9 +1104,16 @@ fn render_single_inspector(
                         canvas(
                             |_, _, _| {},
                             move |bounds, _, window, _| {
-                                let mask = window.content_mask().bounds;
+                                let mut mask = window.content_mask().bounds;
+                                let sb = scroll_bounds_cell.get();
+                                if f32::from(sb.size.width) > 0.0 && f32::from(sb.size.height) > 0.0
+                                {
+                                    mask = mask.intersect(&sb);
+                                }
                                 let geom = video_host::VideoSlotBounds { slot: bounds, mask };
                                 video_cell.set(geom);
+                                video_scroll_y_cell
+                                    .set(f32::from(preview_scroll_for_paint.offset().y));
                                 if lightbox_open || occluded || owner == 0 {
                                     return;
                                 }
@@ -1464,6 +1474,14 @@ fn render_single_inspector(
         })
         .child(details_box);
 
+    let scroll_bounds_cell = shell.preview_scroll_bounds.clone();
+    let video_cell_for_scroll = shell.preview_video_bounds.clone();
+    let video_scroll_y_for_scroll = shell.preview_video_scroll_y.clone();
+    let scroll_handle_for_paint = shell.preview_scroll.clone();
+    let is_video_item = item.kind == MediaKind::Video;
+    let video_path_for_scroll = is_video_item.then(|| abs.clone()).flatten();
+    let lightbox_open_for_scroll = shell.lightbox.is_some();
+
     div()
         .relative()
         .flex_1()
@@ -1471,6 +1489,36 @@ fn render_single_inspector(
         .flex()
         .flex_col()
         .child(stack)
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    scroll_bounds_cell.set(bounds);
+                    if !is_video_item || lightbox_open_for_scroll {
+                        return;
+                    }
+                    let Some(ref vpath) = video_path_for_scroll else {
+                        return;
+                    };
+                    if video_host::snapshot().active_path.as_ref() != Some(vpath) {
+                        return;
+                    }
+                    let mut geom = video_cell_for_scroll.get();
+                    if f32::from(geom.slot.size.width) < 8.0 {
+                        return;
+                    }
+                    let cur_y = f32::from(scroll_handle_for_paint.offset().y);
+                    let delta_y = cur_y - video_scroll_y_for_scroll.get();
+                    geom.slot.origin.y += px(delta_y);
+                    geom.mask = bounds;
+                    if video_host::clipped_screen_rects(geom, window).is_none() {
+                        video_host::hide_immediate();
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
         .child(Scrollbar::vertical(
             "preview-bar",
             &shell.preview_scroll,
