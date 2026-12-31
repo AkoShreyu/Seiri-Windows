@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0-beta.8] - 2026-12-31
+
 ### Added
 - **Tagging Testing Lab & Custom Presets (`seiri-core`, `seiri-tagger`, `seiri-tagger-worker`, `seiri-app`):** Added `run_single_test_tag` (zero DB/sidecar writes, `min_confidence_override: Some(0.05)`, `max_tags_override: Some(500)`) and an interactive **Testing Lab** inside **Settings → Tagging & Models → Options & Advanced** to pick an image (`Use selected` or `Pick image…`), select installed image taggers, run a one-shot inference pass, and filter **included** vs **below-threshold** (dashed dimmed) tags with exact scores instantaneously via live sliders. Added backwards-compatible `tagger.custom_presets` (`Vec<CustomThresholdPreset>`) with **Apply to defaults**, **Save as preset**, and pill deletion (`×`).
 - **Tag Confidence Storage (`seiri-core`, `seiri-media`, `seiri-tagger`, `seiri-app`):** Added `tagger.save_tag_confidences` (default `true`) to persist per-tag confidence scores (rounded to 4 decimals) inside `<stem>.seiri.json`.
