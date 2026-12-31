@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0-beta.9] - 2026-12-31
+
 ### Added
 - **Inspector Tag Confidence Bars & `%` Toggle (`seiri-core`, `seiri-app`):** Added backwards-compatible `gallery.inspector_show_confidence_bars` (default `true`) and `gallery.inspector_confidence_bar_style` (`TagConfidenceBarStyle`: `Fill`, `Bottom bar`, `Fill + %`) in **Settings → Sidebar → Tags Section** (dropdown + switch), reflected live on demo model tags in the Sidebar preview. Added a session-only **`%`** button to the left of `Edit` / `Add tag` in the Inspector and Lightbox drawer (off by default on restart; persists across images until toggled off) to show/hide trailing confidence percentages even with `Fill` or `Bottom bar` active. Hidden automatically for multi-select (`Common tags`) and manual tags (`confidence: None`).
 - **`Model Used` & `Last Tagged` Inspector Details (`seiri-core`, `seiri-app`):** Added `InspectorDetailField::ModelUsed` (resolving friendly catalog display names with raw-ID fallback) and `InspectorDetailField::LastTagged` (local formatted timestamp), both enabled by default and toggleable under **Settings → Sidebar → Details**. Loaded off the UI thread from `<stem>.seiri.json` with fallback to SQLite `media_tags.model_id` and `media.tagged_at`, omitting rows when empty.
