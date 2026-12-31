@@ -195,6 +195,25 @@ pub struct TabState {
     pub anchor_id: Option<i64>,
 }
 
+/// Generate a fresh non-deterministic seed from OS entropy (`RandomState`),
+/// current wall-clock nanoseconds, and a monotonic sequence counter.
+#[must_use]
+pub fn fresh_random_seed() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let r1 = RandomState::new().hash_one(seq);
+    let r2 = RandomState::new().hash_one(nanos ^ seq.rotate_left(17));
+    splitmix64(r1 ^ r2.rotate_left(31) ^ nanos)
+}
+
 impl TabState {
     #[must_use]
     pub fn new(id: u64, section: NavSection, layout: GalleryLayoutMode) -> Self {
@@ -205,7 +224,7 @@ impl TabState {
             sort_key: SortKey::DateTaken,
             sort_dir: SortDir::Desc,
             group_by: GroupMode::None,
-            random_seed: 0x9E37_79B9_7F4A_7C15 ^ id,
+            random_seed: fresh_random_seed(),
             filters: QuickFilters::default(),
             search_chips: Vec::new(),
             search_text: String::new(),
@@ -575,6 +594,13 @@ mod tests {
         assert_eq!(GalleryQueryKey::from_tab(&a), GalleryQueryKey::from_tab(&b));
         a.search_text = "cat".to_string();
         assert_ne!(GalleryQueryKey::from_tab(&a), GalleryQueryKey::from_tab(&b));
+    }
+
+    #[test]
+    fn fresh_random_seed_varies_across_same_tab_id() {
+        let a = TabState::new(1, NavSection::AllMedia, GalleryLayoutMode::Grid);
+        let b = TabState::new(1, NavSection::AllMedia, GalleryLayoutMode::Grid);
+        assert_ne!(a.random_seed, b.random_seed);
     }
 
     #[test]

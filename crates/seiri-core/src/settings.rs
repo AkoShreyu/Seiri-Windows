@@ -505,6 +505,29 @@ impl InspectorSummaryField {
     }
 }
 
+/// Visual style for AI confidence bars drawn on Inspector tag chips.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TagConfidenceBarStyle {
+    #[default]
+    Fill,
+    BottomBar,
+    FillWithPercent,
+}
+
+impl TagConfidenceBarStyle {
+    pub const ALL: &[Self] = &[Self::Fill, Self::BottomBar, Self::FillWithPercent];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fill => "Fill",
+            Self::BottomBar => "Bottom bar",
+            Self::FillWithPercent => "Fill + %",
+        }
+    }
+}
+
 /// Information fields selectable in the Inspector's `Details` card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -518,6 +541,8 @@ pub enum InspectorDetailField {
     DateModified,
     DateTaken,
     TagSource,
+    ModelUsed,
+    LastTagged,
 }
 
 impl InspectorDetailField {
@@ -531,6 +556,8 @@ impl InspectorDetailField {
         Self::DateModified,
         Self::DateTaken,
         Self::TagSource,
+        Self::ModelUsed,
+        Self::LastTagged,
     ];
 
     #[must_use]
@@ -550,6 +577,8 @@ impl InspectorDetailField {
             Self::DateModified => "Date Modified",
             Self::DateTaken => "Date Taken",
             Self::TagSource => "Tag Source",
+            Self::ModelUsed => "Model Used",
+            Self::LastTagged => "Last Tagged",
         }
     }
 }
@@ -736,6 +765,8 @@ pub struct GallerySettings {
     pub inspector_preview_max_height: u32,
     pub inspector_preview_corner_radius: u32,
     pub inspector_edit_mode: bool,
+    pub inspector_show_confidence_bars: bool,
+    pub inspector_confidence_bar_style: TagConfidenceBarStyle,
     pub inspector_summary_fields: Vec<InspectorSummaryField>,
     pub inspector_tag_category_order: Vec<TagCategory>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -807,6 +838,8 @@ impl Default for GallerySettings {
             inspector_preview_max_height: default_inspector_preview_max_height(),
             inspector_preview_corner_radius: default_inspector_preview_corner_radius(),
             inspector_edit_mode: true,
+            inspector_show_confidence_bars: true,
+            inspector_confidence_bar_style: TagConfidenceBarStyle::Fill,
             inspector_summary_fields: InspectorSummaryField::defaults(),
             inspector_tag_category_order: TagCategory::default_inspector_order(),
             tag_category_colors: BTreeMap::new(),
@@ -864,6 +897,10 @@ struct RawGallerySettings {
     inspector_preview_corner_radius: u32,
     #[serde(default = "default_true")]
     inspector_edit_mode: bool,
+    #[serde(default = "default_true")]
+    inspector_show_confidence_bars: bool,
+    #[serde(default)]
+    inspector_confidence_bar_style: TagConfidenceBarStyle,
     inspector_summary_fields: Vec<InspectorSummaryField>,
     inspector_tag_category_order: Vec<TagCategory>,
     tag_category_colors: BTreeMap<TagCategory, String>,
@@ -906,6 +943,8 @@ impl Default for RawGallerySettings {
             inspector_preview_max_height: d.inspector_preview_max_height,
             inspector_preview_corner_radius: d.inspector_preview_corner_radius,
             inspector_edit_mode: d.inspector_edit_mode,
+            inspector_show_confidence_bars: d.inspector_show_confidence_bars,
+            inspector_confidence_bar_style: d.inspector_confidence_bar_style,
             inspector_summary_fields: d.inspector_summary_fields,
             inspector_tag_category_order: d.inspector_tag_category_order,
             tag_category_colors: d.tag_category_colors,
@@ -975,6 +1014,8 @@ impl<'de> Deserialize<'de> for GallerySettings {
             inspector_preview_max_height: raw.inspector_preview_max_height.clamp(160, 520),
             inspector_preview_corner_radius: raw.inspector_preview_corner_radius.min(24),
             inspector_edit_mode: raw.inspector_edit_mode,
+            inspector_show_confidence_bars: raw.inspector_show_confidence_bars,
+            inspector_confidence_bar_style: raw.inspector_confidence_bar_style,
             inspector_summary_fields: raw.inspector_summary_fields,
             inspector_tag_category_order: normalize_category_order(
                 raw.inspector_tag_category_order,

@@ -237,6 +237,7 @@ fn audit_100k_db_sort_group_layouts_and_caches() {
                     sidecar_rel: None,
                     sidecar_mtime: None,
                     thumb_rel: None,
+                    is_animated: None,
                 })?;
                 if i % 5 != 0 {
                     db.set_rating(id, Some(ratings[i % ratings.len()]))?;
@@ -401,6 +402,7 @@ fn audit_100k_db_sort_group_layouts_and_caches() {
                     sidecar_rel: None,
                     sidecar_mtime: None,
                     thumb_rel: None,
+                    is_animated: None,
                 })?;
                 list.push(TagWorkItem {
                     media_id: id,

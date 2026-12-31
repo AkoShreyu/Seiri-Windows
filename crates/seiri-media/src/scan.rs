@@ -79,7 +79,9 @@ pub fn is_unchanged(stamp: &MediaStamp, file: &WalkedFile) -> bool {
         return false;
     }
     match file.kind {
-        MediaKind::Image => stamp.width.is_some() && stamp.height.is_some(),
+        MediaKind::Image => {
+            stamp.width.is_some() && stamp.height.is_some() && stamp.is_animated.is_some()
+        }
         MediaKind::Video => {
             stamp.duration_ms.is_some_and(|d| d > 0)
                 && stamp.width.is_some()
@@ -627,11 +629,12 @@ fn sync_one(
         && row.folder_id == Some(folder_id)
     {
         let has_sidecar_tags = db.media_has_sidecar_tags(row.id)?;
-        let prev_seiri_mtime = db
+        let prev_stamp = db
             .media_stamps_for_sidecar(folder_id, &row.rel_path, &[])?
             .into_iter()
-            .find(|s| s.id == row.id)
-            .and_then(|s| s.seiri_mtime);
+            .find(|s| s.id == row.id);
+        let prev_seiri_mtime = prev_stamp.as_ref().and_then(|s| s.seiri_mtime.clone());
+        let prev_is_animated = prev_stamp.as_ref().and_then(|s| s.is_animated);
         let stamp = MediaStamp {
             id: row.id,
             rel_path: row.rel_path.clone(),
@@ -646,6 +649,7 @@ fn sync_one(
             sidecar_mtime: row.sidecar_mtime.clone(),
             has_sidecar_tags,
             seiri_mtime: prev_seiri_mtime.clone(),
+            is_animated: prev_is_animated,
         };
         if is_unchanged(&stamp, file) {
             let seiri_changed = if let Some(op) =
@@ -809,6 +813,7 @@ fn media_upsert(
         sidecar_rel,
         sidecar_mtime,
         thumb_rel: None,
+        is_animated: probe.is_animated,
     }
 }
 
@@ -978,9 +983,13 @@ mod tests {
             sidecar_mtime: None,
             has_sidecar_tags: false,
             seiri_mtime: None,
+            is_animated: Some(false),
         };
         assert!(is_unchanged(&stamp, &file));
         stamp.width = None;
+        assert!(!is_unchanged(&stamp, &file));
+        stamp.width = Some(2);
+        stamp.is_animated = None;
         assert!(!is_unchanged(&stamp, &file));
     }
 

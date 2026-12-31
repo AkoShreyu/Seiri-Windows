@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Inspector Tag Confidence Bars & `%` Toggle (`seiri-core`, `seiri-app`):** Added backwards-compatible `gallery.inspector_show_confidence_bars` (default `true`) and `gallery.inspector_confidence_bar_style` (`TagConfidenceBarStyle`: `Fill`, `Bottom bar`, `Fill + %`) in **Settings → Sidebar → Tags Section** (dropdown + switch), reflected live on demo model tags in the Sidebar preview. Added a session-only **`%`** button to the left of `Edit` / `Add tag` in the Inspector and Lightbox drawer (off by default on restart; persists across images until toggled off) to show/hide trailing confidence percentages even with `Fill` or `Bottom bar` active. Hidden automatically for multi-select (`Common tags`) and manual tags (`confidence: None`).
+- **`Model Used` & `Last Tagged` Inspector Details (`seiri-core`, `seiri-app`):** Added `InspectorDetailField::ModelUsed` (resolving friendly catalog display names with raw-ID fallback) and `InspectorDetailField::LastTagged` (local formatted timestamp), both enabled by default and toggleable under **Settings → Sidebar → Details**. Loaded off the UI thread from `<stem>.seiri.json` with fallback to SQLite `media_tags.model_id` and `media.tagged_at`, omitting rows when empty.
+
+### Changed
+- **SQLite v8 `is_animated` Column & Accurate Animated Filter (`seiri-core`, `seiri-db`, `seiri-media`):** Bumped schema `v7 → v8` with a non-destructive nullable `media.is_animated INTEGER` column (`NULL` = unprobed, `0` = static, `1` = animated). Added zero-pixel-decode magic-byte animation sniffers (`is_animated_gif`, `is_animated_webp`, `gif_header_info`), re-probing unprobed images once on the next rescan. Updated `QueryExpr::Animated` to `(media.kind = 'image' AND media.is_animated = 1)` so static `.webp` files no longer match while animated GIFs, animated WebPs, and mislabeled `.jpg` animations do.
+- **Magic-Byte Animated Preview Playback & Memory Budget (`seiri-media`):** Updated `decode_preview_frames` to dispatch on GIF/WebP magic bytes instead of file extension (fixing mislabeled downloads like Reddit `RDT_*.jpg` GIF89a files) and added a `160 MiB` decoded RGBA budget (`effective_animated_edge`) so large multi-frame sequences downscale cleanly instead of risking OOM.
+
+### Fixed
+- **True Random Sort Across Tabs & Restarts (`seiri-app`):** Replaced the hardcoded deterministic `TabState::new` seed (`0x9E37_79B9_7F4A_7C15 ^ id`) with OS-entropy seeding (`fresh_random_seed()` via `RandomState`, wall-clock nanoseconds, and atomic sequence mixed with `splitmix64`). Clicking `Random`, opening a new tab, or restarting the app now always generates a brand-new random order while keeping `sort_key = "random"` persisted (Policy B).
+
 ## [0.3.0-beta.8] - 2026-12-31
 
 ### Added

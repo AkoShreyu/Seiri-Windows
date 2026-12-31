@@ -64,6 +64,7 @@ pub struct MediaStamp {
     pub sidecar_mtime: Option<String>,
     pub has_sidecar_tags: bool,
     pub seiri_mtime: Option<String>,
+    pub is_animated: Option<bool>,
 }
 
 /// Kind of generated or manual text metadata stored in `media_captions`.
@@ -177,8 +178,9 @@ impl LibraryDb {
             .query_row(
                 "INSERT INTO media (
                     folder_id, rel_path, file_name, ext, kind, byte_size, width, height, duration_ms,
-                    content_hash, mtime_utc, taken_at, added_at, sidecar_rel, sidecar_mtime, thumb_rel
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                    content_hash, mtime_utc, taken_at, added_at, sidecar_rel, sidecar_mtime, thumb_rel,
+                    is_animated
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                  ON CONFLICT(rel_path) DO UPDATE SET
                     folder_id = COALESCE(excluded.folder_id, media.folder_id),
                     file_name = excluded.file_name,
@@ -195,6 +197,7 @@ impl LibraryDb {
                     sidecar_rel = excluded.sidecar_rel,
                     sidecar_mtime = excluded.sidecar_mtime,
                     thumb_rel = COALESCE(excluded.thumb_rel, media.thumb_rel),
+                    is_animated = COALESCE(excluded.is_animated, media.is_animated),
                     is_missing = 0
                  RETURNING id",
                 params![
@@ -214,6 +217,7 @@ impl LibraryDb {
                     item.sidecar_rel,
                     item.sidecar_mtime,
                     item.thumb_rel,
+                    item.is_animated.map(i64::from),
                 ],
                 |row| row.get(0),
             )
@@ -404,7 +408,7 @@ impl LibraryDb {
                         SELECT 1 FROM media_tags mt
                         WHERE mt.media_id = m.id AND mt.source = 'sidecar'
                     ) AS has_sidecar_tags,
-                    m.seiri_mtime
+                    m.seiri_mtime, m.is_animated
              FROM media m WHERE m.folder_id = ?1 ORDER BY m.rel_path",
         )?;
         let rows = stmt.query_map([folder_id], read_stamp)?;
@@ -427,7 +431,7 @@ impl LibraryDb {
                         SELECT 1 FROM media_tags mt
                         WHERE mt.media_id = m.id AND mt.source = 'sidecar'
                     ) AS has_sidecar_tags,
-                    m.seiri_mtime
+                    m.seiri_mtime, m.is_animated
              FROM media m WHERE m.folder_id = ?1 AND m.content_hash = ?2 ORDER BY m.id",
         )?;
         let rows = stmt.query_map(params![folder_id, hash], read_stamp)?;
@@ -454,7 +458,7 @@ impl LibraryDb {
                         SELECT 1 FROM media_tags mt
                         WHERE mt.media_id = m.id AND mt.source = 'sidecar'
                     ) AS has_sidecar_tags,
-                    m.seiri_mtime
+                    m.seiri_mtime, m.is_animated
              FROM media m
              WHERE m.folder_id = ?1 AND m.rel_path >= ?2 AND m.rel_path < ?3
              ORDER BY m.id",
@@ -479,7 +483,7 @@ impl LibraryDb {
                         SELECT 1 FROM media_tags mt
                         WHERE mt.media_id = m.id AND mt.source = 'sidecar'
                     ) AS has_sidecar_tags,
-                    m.seiri_mtime
+                    m.seiri_mtime, m.is_animated
              FROM media m
              WHERE m.folder_id = ?1 AND m.sidecar_rel = ?2
              ORDER BY m.id",
@@ -517,8 +521,9 @@ impl LibraryDb {
                 sidecar_rel = ?13,
                 sidecar_mtime = ?14,
                 thumb_rel = COALESCE(?15, thumb_rel),
+                is_animated = COALESCE(?16, is_animated),
                 is_missing = 0
-             WHERE id = ?16",
+             WHERE id = ?17",
             params![
                 item.folder_id,
                 item.rel_path,
@@ -535,6 +540,7 @@ impl LibraryDb {
                 item.sidecar_rel,
                 item.sidecar_mtime,
                 item.thumb_rel,
+                item.is_animated.map(i64::from),
                 id,
             ],
         )?;
@@ -1470,6 +1476,7 @@ fn read_stamp(row: &rusqlite::Row<'_>) -> Result<MediaStamp, rusqlite::Error> {
         sidecar_mtime: row.get(10)?,
         has_sidecar_tags: row.get::<_, i64>(11)? != 0,
         seiri_mtime: row.get(12)?,
+        is_animated: row.get::<_, Option<i64>>(13)?.map(|v| v != 0),
     })
 }
 

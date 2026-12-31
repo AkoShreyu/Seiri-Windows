@@ -33,6 +33,7 @@ fn sample(rel: &str, kind: MediaKind) -> MediaUpsert {
         sidecar_rel: None,
         sidecar_mtime: None,
         thumb_rel: None,
+        is_animated: None,
     }
 }
 
@@ -48,7 +49,7 @@ fn tag(name: &str, category: TagCategory, confidence: Option<f32>) -> ScoredTag 
 #[test]
 fn fresh_database_is_v7_wal() {
     let db = LibraryDb::open_in_memory().unwrap();
-    assert_eq!(db.schema_version().unwrap(), 7);
+    assert_eq!(db.schema_version().unwrap(), 8);
     let mode: String = db
         .connection()
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
@@ -70,7 +71,7 @@ fn v5_fixture_migrates_without_losing_rows_and_writes_a_backup() {
     drop(conn);
 
     let db = LibraryDb::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 7);
+    assert_eq!(db.schema_version().unwrap(), 8);
     let backup = {
         let mut name = path.file_name().unwrap().to_os_string();
         name.push(".v5.bak");
@@ -327,6 +328,7 @@ fn query_compiler_covers_and_or_not_alias_implication_and_confidence() {
 
     let mut anim_row = sample("loop.gif", MediaKind::Image);
     anim_row.ext = "gif".to_string();
+    anim_row.is_animated = Some(true);
     let anim = db.upsert_media(&anim_row).unwrap();
 
     let ids = |expr: QueryExpr| -> Vec<i64> {
@@ -1427,4 +1429,29 @@ fn dedup_tag_links_prefers_manual_then_model_then_sidecar() {
     assert_eq!(deduped[1].source, TagSource::Manual);
     assert_eq!(deduped[2].name, "solo");
     assert_eq!(deduped[2].source, TagSource::Sidecar);
+}
+
+#[test]
+fn animated_filter_uses_is_animated_column_not_extension() {
+    let db = LibraryDb::open_in_memory().unwrap();
+    let mut static_webp = sample("static.webp", MediaKind::Image);
+    static_webp.ext = "webp".to_string();
+    static_webp.is_animated = Some(false);
+    let mut anim_webp = sample("anim.webp", MediaKind::Image);
+    anim_webp.ext = "webp".to_string();
+    anim_webp.is_animated = Some(true);
+    let mut mislabeled_gif = sample("reddit.jpg", MediaKind::Image);
+    mislabeled_gif.ext = "jpg".to_string();
+    mislabeled_gif.is_animated = Some(true);
+
+    let _ = db.upsert_media(&static_webp).unwrap();
+    let anim_webp_id = db.upsert_media(&anim_webp).unwrap();
+    let mislabeled_id = db.upsert_media(&mislabeled_gif).unwrap();
+
+    let hits = db.search(&seiri_core::QueryExpr::Animated, 100, 0).unwrap();
+    let mut ids: Vec<i64> = hits.into_iter().map(|m| m.id).collect();
+    ids.sort_unstable();
+    let mut expected = vec![anim_webp_id, mislabeled_id];
+    expected.sort_unstable();
+    assert_eq!(ids, expected);
 }

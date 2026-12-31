@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::imageops::FilterType;
-use image::{AnimationDecoder, DynamicImage, GenericImageView, RgbaImage};
+use image::{AnimationDecoder, DynamicImage, GenericImageView, ImageDecoder as _, RgbaImage};
 
 use crate::classify::classify_ext;
 use crate::container::{find_embedded_jpeg, probe_container};
@@ -88,9 +88,46 @@ pub struct DecodedFrame {
 }
 
 const MAX_ANIMATED_FRAMES: usize = 240;
+const MAX_ANIMATED_BYTES: usize = 160 * 1024 * 1024;
+const MIN_ANIMATED_EDGE: u32 = 360;
+
+/// Compute a longest-edge cap so `frame_count` RGBA frames stay within `max_bytes`.
+#[must_use]
+pub fn effective_animated_edge(
+    src_width: u32,
+    src_height: u32,
+    frame_count: usize,
+    requested_edge: u32,
+    max_bytes: usize,
+) -> u32 {
+    if frame_count <= 1 || src_width == 0 || src_height == 0 {
+        return requested_edge;
+    }
+    let (fit_w, fit_h) = fit_size(src_width, src_height, requested_edge);
+    let est_bytes = (fit_w as u64)
+        .saturating_mul(fit_h as u64)
+        .saturating_mul(4)
+        .saturating_mul(frame_count as u64);
+    if est_bytes <= max_bytes as u64 {
+        return requested_edge;
+    }
+    let max_px_per_frame = (max_bytes as f64) / ((frame_count as f64) * 4.0);
+    let cur_px = (fit_w as f64) * (fit_h as f64);
+    if cur_px <= 0.0 || max_px_per_frame <= 0.0 {
+        return requested_edge.min(MIN_ANIMATED_EDGE);
+    }
+    let scale = (max_px_per_frame / cur_px).sqrt();
+    let cur_edge = fit_w.max(fit_h);
+    let scaled = ((cur_edge as f64) * scale).floor() as u32;
+    scaled.clamp(MIN_ANIMATED_EDGE.min(cur_edge), cur_edge)
+}
 
 /// Decode a still image or animated GIF/WebP sequence scaled inside `max_edge_px`
 /// for the Preview Pane (`M5-T01`) and Lightbox (`M5-T04`).
+///
+/// Sniffs leading magic bytes rather than trusting the file extension so mislabeled
+/// animated GIF/WebP downloads (e.g. Reddit `RDT_*.jpg`) still play smoothly within
+/// [`MAX_ANIMATED_BYTES`].
 ///
 /// # Errors
 ///
@@ -100,29 +137,38 @@ pub fn decode_preview_frames(
     max_edge_px: u32,
 ) -> Result<Vec<DecodedFrame>, MediaError> {
     let max_edge = max_edge_px.max(256);
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
+    let mut header = [0u8; 16];
+    let header_len = File::open(path)
+        .and_then(|mut f| std::io::Read::read(&mut f, &mut header))
+        .unwrap_or(0);
+    let anim_fmt = crate::container::sniff_anim_format(&header[..header_len]);
 
-    if ext == "gif"
-        && let Ok(file) = File::open(path)
-        && let Ok(decoder) = GifDecoder::new(BufReader::new(file))
-        && let Ok(frames) = collect_animated(decoder.into_frames(), max_edge)
-        && !frames.is_empty()
-    {
-        return Ok(frames);
+    if matches!(anim_fmt, Some(crate::container::SniffedAnimFormat::Gif)) {
+        let effective_edge = crate::container::gif_header_info(path, MAX_ANIMATED_FRAMES)
+            .map(|(w, h, n)| effective_animated_edge(w, h, n, max_edge, MAX_ANIMATED_BYTES))
+            .unwrap_or(max_edge);
+        if let Ok(file) = File::open(path)
+            && let Ok(decoder) = GifDecoder::new(BufReader::new(file))
+            && let Ok(frames) = collect_animated(decoder.into_frames(), effective_edge)
+            && !frames.is_empty()
+        {
+            return Ok(frames);
+        }
     }
 
-    if ext == "webp"
+    if matches!(anim_fmt, Some(crate::container::SniffedAnimFormat::Webp))
         && let Ok(file) = File::open(path)
         && let Ok(decoder) = WebPDecoder::new(BufReader::new(file))
         && decoder.has_animation()
-        && let Ok(frames) = collect_animated(decoder.into_frames(), max_edge)
-        && !frames.is_empty()
     {
-        return Ok(frames);
+        let (w, h) = decoder.dimensions();
+        let effective_edge =
+            effective_animated_edge(w, h, MAX_ANIMATED_FRAMES / 2, max_edge, MAX_ANIMATED_BYTES);
+        if let Ok(frames) = collect_animated(decoder.into_frames(), effective_edge)
+            && !frames.is_empty()
+        {
+            return Ok(frames);
+        }
     }
 
     let thumb = decode_thumbnail(path, max_edge)?;
@@ -760,5 +806,51 @@ mod tests {
         std::fs::write(&exe, b"stub").unwrap();
         assert_eq!(find_ffmpeg_path(Some(&dir)), Some(exe));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn effective_animated_edge_caps_large_sequences_within_budget() {
+        // 1920x1080 x 149 frames at 2560px would exceed 1.2 GiB; budget must downscale it.
+        let edge = effective_animated_edge(1920, 1080, 149, 2560, MAX_ANIMATED_BYTES);
+        let (w, h) = fit_size(1920, 1080, edge);
+        let bytes = (w as u64) * (h as u64) * 4 * 149;
+        assert!(edge < 1000, "expected downscaled edge, got {edge}");
+        assert!(bytes <= MAX_ANIMATED_BYTES as u64, "bytes {bytes} > budget");
+
+        // Small animation stays at full requested edge.
+        assert_eq!(
+            effective_animated_edge(400, 300, 12, 1600, MAX_ANIMATED_BYTES),
+            1600
+        );
+    }
+
+    #[test]
+    fn decode_preview_frames_plays_mislabeled_gif_with_jpg_extension() {
+        use image::codecs::gif::GifEncoder;
+        use image::{Delay, Frame, Rgba};
+
+        let dir = std::env::temp_dir().join(format!(
+            "seiri-mislabeled-gif-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("reddit_anim.jpg");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut enc = GifEncoder::new(file);
+        let f1 = RgbaImage::from_pixel(4, 4, Rgba([255, 0, 0, 255]));
+        let f2 = RgbaImage::from_pixel(4, 4, Rgba([0, 0, 255, 255]));
+        enc.encode_frames(vec![
+            Frame::from_parts(f1, 0, 0, Delay::from_numer_denom_ms(100, 1)),
+            Frame::from_parts(f2, 0, 0, Delay::from_numer_denom_ms(100, 1)),
+        ])
+        .unwrap();
+        drop(enc);
+
+        let frames = decode_preview_frames(&path, 512).unwrap();
+        assert_eq!(frames.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

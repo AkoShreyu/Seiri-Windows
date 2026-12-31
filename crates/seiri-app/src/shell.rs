@@ -322,6 +322,7 @@ pub struct SeiriShell {
     pub(crate) preview_details_open: bool,
     pub(crate) preview_exif_open: bool,
     pub(crate) preview_add_tag_open: bool,
+    pub(crate) preview_show_confidence_pct: bool,
     pub(crate) preview_resizing: bool,
     pub(crate) preview_video_bounds: std::rc::Rc<std::cell::Cell<video_host::VideoSlotBounds>>,
     pub(crate) preview_scroll_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -684,6 +685,7 @@ impl SeiriShell {
             preview_details_open: false,
             preview_exif_open: false,
             preview_add_tag_open: false,
+            preview_show_confidence_pct: false,
             preview_resizing: false,
             preview_video_bounds: std::rc::Rc::new(std::cell::Cell::new(
                 video_host::VideoSlotBounds::default(),
@@ -3468,10 +3470,7 @@ impl SeiriShell {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let tab = this.current_tab_mut();
                                 if key == SortKey::Random {
-                                    tab.random_seed = tab
-                                        .random_seed
-                                        .wrapping_mul(6_364_136_223_846_793_005)
-                                        .wrapping_add(1);
+                                    tab.random_seed = seiri_app::state::fresh_random_seed();
                                 }
                                 tab.sort_key = key;
                                 this.settings.gallery.sort_key = key;

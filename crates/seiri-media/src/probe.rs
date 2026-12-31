@@ -7,7 +7,10 @@ use std::path::Path;
 use seiri_core::MediaKind;
 
 use crate::color::color_bucket_rgba;
-use crate::container::{find_embedded_jpeg, probe_container};
+use crate::container::{
+    SniffedAnimFormat, find_embedded_jpeg, is_animated_gif, is_animated_webp, probe_container,
+    sniff_anim_format,
+};
 use crate::error::MediaError;
 use crate::timefmt::normalize_exif_datetime;
 
@@ -25,6 +28,7 @@ pub struct Probe {
     pub duration_ms: Option<i64>,
     pub taken_at: Option<String>,
     pub color_bucket: Option<String>,
+    pub is_animated: Option<bool>,
 }
 
 /// Hash `path` and read dimensions, duration, EXIF time, and a color bucket.
@@ -128,8 +132,14 @@ fn decode_window(
         duration_ms: None,
         taken_at: None,
         color_bucket: None,
+        is_animated: None,
     };
     if kind == MediaKind::Image {
+        probe.is_animated = Some(match sniff_anim_format(window) {
+            Some(SniffedAnimFormat::Gif) => is_animated_gif(path),
+            Some(SniffedAnimFormat::Webp) => is_animated_webp(window),
+            None => false,
+        });
         if let Ok(image) = image::open(path) {
             apply_image(&mut probe, &image);
         }

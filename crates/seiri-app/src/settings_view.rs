@@ -10,7 +10,7 @@ use gpui::{
 use seiri_core::{
     BadgeCorner, CustomThresholdPreset, ExecutionProvider, FloatingBarBg, GallerySettings,
     InspectorActionBarMode, InspectorDetailField, InspectorPreviewScaleMode, InspectorSummaryField,
-    QuickAction, SelectionIndicatorStyle, TagCategory, UpdateChannel,
+    QuickAction, SelectionIndicatorStyle, TagCategory, TagConfidenceBarStyle, UpdateChannel,
 };
 use seiri_tagger::catalog::{
     ModelCatalogEntry, ModelRole, PreprocessKind, ThresholdPreset, is_model_installed,
@@ -2264,7 +2264,40 @@ fn render_inspector_live_preview(
                         .text_color(p.text_secondary)
                         .child(format!("Tags ({})", display_tags.len())),
                 )
-                .child(header_action),
+                .child(
+                    h_flex()
+                        .gap(px(4.))
+                        .items_center()
+                        .child({
+                            let pct_on = shell.preview_show_confidence_pct;
+                            h_flex()
+                                .id("sb-pv-toggle-pct")
+                                .role(Role::Button)
+                                .px(px(6.))
+                                .py(px(2.))
+                                .items_center()
+                                .rounded(radius::SMALL)
+                                .border(BORDER)
+                                .border_color(if pct_on { p.accent } else { p.border })
+                                .bg(if pct_on {
+                                    p.selection
+                                } else {
+                                    p.hover.opacity(0.65)
+                                })
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if pct_on { p.accent } else { p.text_secondary })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(if pct_on { p.selection } else { p.hover }))
+                                .child("%")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.preview_show_confidence_pct =
+                                        !this.preview_show_confidence_pct;
+                                    cx.notify();
+                                }))
+                        })
+                        .child(header_action),
+                ),
         )
         .when(
             !edit_mode_enabled && shell.settings_preview_add_tag_open,
@@ -2324,27 +2357,91 @@ fn render_inspector_live_preview(
             continue;
         }
         let (tbg, tbd, tfg) = chip_tint(cat, gallery, p);
+        let base_color = configured_category_color(cat, gallery, p);
+        let show_bars = gallery.inspector_show_confidence_bars;
+        let bar_style = gallery.inspector_confidence_bar_style;
+        let show_pct_btn = shell.preview_show_confidence_pct;
         let mut chips = h_flex().gap(px(4.)).flex_wrap();
         for (ix, tag) in group.into_iter().enumerate() {
             let rm_name = tag.name.clone();
+            let conf = tag.confidence.map(|c| c.clamp(0.0, 1.0));
+            let show_fill = show_bars
+                && conf.is_some()
+                && matches!(
+                    bar_style,
+                    TagConfidenceBarStyle::Fill | TagConfidenceBarStyle::FillWithPercent
+                );
+            let show_bottom_bar = show_bars
+                && conf.is_some()
+                && matches!(bar_style, TagConfidenceBarStyle::BottomBar);
+            let show_pct_text = conf.is_some()
+                && (show_pct_btn
+                    || (show_bars && matches!(bar_style, TagConfidenceBarStyle::FillWithPercent)));
+            let conf_pct_label = conf.map(|c| format!("{:.0}%", (c * 100.0).round()));
             chips = chips.child(
                 h_flex()
+                    .relative()
+                    .overflow_hidden()
                     .h(px(21.))
                     .pl(px(8.))
                     .pr(if read_only { px(8.) } else { px(4.) })
                     .gap(px(3.))
                     .items_center()
                     .rounded(px(11.))
-                    .bg(tbg)
+                    .bg(if show_fill {
+                        base_color.opacity(if p.dark { 0.08 } else { 0.07 })
+                    } else {
+                        tbg
+                    })
                     .border(BORDER)
                     .border_color(tbd)
                     .text_size(px(10.))
                     .text_color(tfg)
-                    .child(tag.name.clone())
+                    .when(show_fill, |d| {
+                        let frac = conf.unwrap_or(0.0);
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left_0()
+                                .w(gpui::relative(frac))
+                                .bg(base_color.opacity(if p.dark { 0.28 } else { 0.24 })),
+                        )
+                    })
+                    .when(show_bottom_bar, |d| {
+                        let frac = conf.unwrap_or(0.0);
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.))
+                                .bg(base_color.opacity(0.18))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(frac))
+                                        .bg(base_color.opacity(0.88)),
+                                ),
+                        )
+                    })
+                    .child(div().relative().child(tag.name.clone()))
+                    .when(show_pct_text, |d| {
+                        d.child(
+                            div()
+                                .relative()
+                                .text_size(px(9.))
+                                .text_color(p.text_secondary)
+                                .child(conf_pct_label.unwrap_or_default()),
+                        )
+                    })
                     .when(!read_only, |d| {
                         d.child(
                             div()
                                 .id(("sb-pv-chip-x", (cat as u64) * 1000 + ix as u64))
+                                .relative()
                                 .role(Role::Button)
                                 .size(px(14.))
                                 .rounded_full()
@@ -2404,6 +2501,8 @@ fn render_inspector_live_preview(
             InspectorDetailField::DateModified => ("Date Modified", "Dec 29, 2026 14:20"),
             InspectorDetailField::DateTaken => ("Date Taken", "Dec 28, 2026 18:05"),
             InspectorDetailField::TagSource => ("Tag Source", "Manual, Model"),
+            InspectorDetailField::ModelUsed => ("Model Used", "PixAI Tagger v1.0"),
+            InspectorDetailField::LastTagged => ("Last Tagged", "Dec 31, 2026 15:10"),
         }
     };
 
@@ -3191,6 +3290,132 @@ fn render_sidebar_section(
                     cx.notify();
                 }),
             )),
+    );
+
+    let conf_dropdown_bounds = std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::default()));
+    let conf_dropdown_paint = conf_dropdown_bounds.clone();
+    tags_card = tags_card.child(
+        h_flex()
+            .p(px(10.))
+            .justify_between()
+            .items_center()
+            .gap(px(12.))
+            .rounded(radius::SMALL)
+            .bg(p.tile_bg)
+            .border(BORDER)
+            .border_color(p.border)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("Confidence Bars"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .child("Show AI confidence scores as a bar on single-image tag chips. Use the % button beside Edit to toggle percentages."),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .flex_shrink_0()
+                    .child(
+                        h_flex()
+                            .id("sb-conf-style-select")
+                            .role(Role::Button)
+                            .relative()
+                            .h(px(28.))
+                            .px(px(10.))
+                            .gap(px(6.))
+                            .items_center()
+                            .rounded(radius::SMALL)
+                            .bg(p.hover)
+                            .border(BORDER)
+                            .border_color(p.border)
+                            .text_xs()
+                            .text_color(if gallery.inspector_show_confidence_bars {
+                                p.text
+                            } else {
+                                p.text_tertiary
+                            })
+                            .when(gallery.inspector_show_confidence_bars, |d| {
+                                d.cursor_pointer().hover(|s| s.bg(p.pressed)).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        let b = conf_dropdown_bounds.get();
+                                        let pos = gpui::point(b.left(), b.bottom() + px(4.));
+                                        let entity = cx.entity().downgrade();
+                                        let current =
+                                            this.settings.gallery.inspector_confidence_bar_style;
+                                        let items = TagConfidenceBarStyle::ALL
+                                            .iter()
+                                            .copied()
+                                            .map(|style| {
+                                                let ent = entity.clone();
+                                                let mut item = MenuItem::action(
+                                                    style.label(),
+                                                    None,
+                                                    move |_, cx| {
+                                                        let _ = ent.update(cx, |shell, cx| {
+                                                            shell
+                                                                .settings
+                                                                .gallery
+                                                                .inspector_confidence_bar_style =
+                                                                style;
+                                                            shell.persist_settings();
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                );
+                                                if let MenuItem::Action { checked, .. } = &mut item
+                                                {
+                                                    *checked = style == current;
+                                                }
+                                                item
+                                            })
+                                            .collect();
+                                        this.open_popover = None;
+                                        this.open_menu =
+                                            Some(OpenMenu::new(pos, items).with_width(px(140.)));
+                                        cx.notify();
+                                    }),
+                                )
+                            })
+                            .child(gallery.inspector_confidence_bar_style.label())
+                            .child(
+                                Icon::new(IconName::ChevronDown)
+                                    .size(icon::XS)
+                                    .text_color(p.text_secondary),
+                            )
+                            .child(
+                                canvas(
+                                    move |b, _, _| conf_dropdown_paint.set(b),
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            ),
+                    )
+                    .child(fluent_switch(
+                        "sb-conf-bars-toggle",
+                        gallery.inspector_show_confidence_bars,
+                        p,
+                        cx.listener(|this, _, _, cx| {
+                            this.settings.gallery.inspector_show_confidence_bars =
+                                !this.settings.gallery.inspector_show_confidence_bars;
+                            this.persist_settings();
+                            cx.notify();
+                        }),
+                    )),
+            ),
     );
 
     for (ix, &cat) in order.iter().enumerate() {

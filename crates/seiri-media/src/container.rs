@@ -44,6 +44,125 @@ pub fn probe_container(bytes: &[u8]) -> ContainerInfo {
     info
 }
 
+/// Magic-byte animated image container detected from the leading header bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SniffedAnimFormat {
+    Gif,
+    Webp,
+}
+
+/// Sniff GIF or WebP container format from the first bytes of a file (ignoring extension).
+#[must_use]
+pub fn sniff_anim_format(header: &[u8]) -> Option<SniffedAnimFormat> {
+    if header.len() >= 6 && (header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a")) {
+        return Some(SniffedAnimFormat::Gif);
+    }
+    if header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WEBP" {
+        return Some(SniffedAnimFormat::Webp);
+    }
+    None
+}
+
+/// Fast zero-decode WebP animation check via `VP8X` animation flag (`0x02`) or `ANIM` chunk.
+#[must_use]
+pub fn is_animated_webp(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    let mut pos = 12usize;
+    let limit = bytes.len().min(128 * 1024);
+    while pos + 8 <= limit {
+        let fourcc = &bytes[pos..pos + 4];
+        let chunk_size =
+            u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap_or([0; 4])) as usize;
+        let payload_start = pos + 8;
+        if fourcc == b"ANIM" {
+            return true;
+        }
+        if fourcc == b"VP8X" && payload_start < bytes.len() {
+            return (bytes[payload_start] & 0x02) != 0;
+        }
+        let padded = chunk_size.saturating_add(chunk_size & 1);
+        match payload_start.checked_add(padded) {
+            Some(next) if next > pos => pos = next,
+            _ => break,
+        }
+    }
+    false
+}
+
+/// Fast zero-decode GIF header walk returning `(width, height, frame_count_up_to_max)`.
+/// Uses seeking over sub-blocks so even large multi-megabyte GIFs finish in milliseconds.
+#[must_use]
+pub fn gif_header_info(path: &std::path::Path, max_frames: usize) -> Option<(u32, u32, usize)> {
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut r = BufReader::with_capacity(32 * 1024, file);
+    let mut hdr = [0u8; 13];
+    r.read_exact(&mut hdr).ok()?;
+    if !hdr.starts_with(b"GIF87a") && !hdr.starts_with(b"GIF89a") {
+        return None;
+    }
+    let width = u32::from(u16::from_le_bytes([hdr[6], hdr[7]]));
+    let height = u32::from(u16::from_le_bytes([hdr[8], hdr[9]]));
+    let packed = hdr[10];
+    if (packed & 0x80) != 0 {
+        let gct_bytes = 3i64 * (1i64 << ((packed & 0x07) + 1));
+        r.seek(SeekFrom::Current(gct_bytes)).ok()?;
+    }
+
+    let skip_sub_blocks = |reader: &mut BufReader<std::fs::File>| -> Option<()> {
+        let mut len_buf = [0u8; 1];
+        loop {
+            reader.read_exact(&mut len_buf).ok()?;
+            let len = i64::from(len_buf[0]);
+            if len == 0 {
+                return Some(());
+            }
+            reader.seek(SeekFrom::Current(len)).ok()?;
+        }
+    };
+
+    let mut frames = 0usize;
+    let mut tag = [0u8; 1];
+    while r.read_exact(&mut tag).is_ok() {
+        match tag[0] {
+            0x3B => break, // Trailer
+            0x21 => {
+                // Extension introducer + label byte + sub-blocks
+                r.seek(SeekFrom::Current(1)).ok()?;
+                skip_sub_blocks(&mut r)?;
+            }
+            0x2C => {
+                // Image descriptor (9 bytes remaining after 0x2C)
+                frames += 1;
+                if frames >= max_frames {
+                    return Some((width, height, frames));
+                }
+                let mut desc = [0u8; 9];
+                r.read_exact(&mut desc).ok()?;
+                let local_packed = desc[8];
+                if (local_packed & 0x80) != 0 {
+                    let lct_bytes = 3i64 * (1i64 << ((local_packed & 0x07) + 1));
+                    r.seek(SeekFrom::Current(lct_bytes)).ok()?;
+                }
+                // LZW minimum code size byte + image data sub-blocks
+                r.seek(SeekFrom::Current(1)).ok()?;
+                skip_sub_blocks(&mut r)?;
+            }
+            _ => break,
+        }
+    }
+    Some((width, height, frames))
+}
+
+/// Returns `true` when `path` is a GIF container with 2 or more frames.
+#[must_use]
+pub fn is_animated_gif(path: &std::path::Path) -> bool {
+    gif_header_info(path, 2).is_some_and(|(_, _, n)| n >= 2)
+}
+
 /// First JPEG bit-stream embedded in a non-JPEG container, when one is present.
 #[must_use]
 pub fn find_embedded_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -369,5 +488,45 @@ mod tests {
         sidx_payload[36 + 4..36 + 8].copy_from_slice(&2750u32.to_be_bytes());
         sidx_bytes.extend_from_slice(&sidx_payload);
         assert_eq!(probe_container(&sidx_bytes).duration_ms, Some(4_250));
+    }
+
+    #[test]
+    fn sniffs_animated_webp_and_gif_ignoring_extension() {
+        let mut static_webp = b"RIFF\x24\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00".to_vec();
+        static_webp.extend_from_slice(&[0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // anim bit off
+        assert_eq!(
+            sniff_anim_format(&static_webp),
+            Some(SniffedAnimFormat::Webp)
+        );
+        assert!(!is_animated_webp(&static_webp));
+
+        let mut anim_webp = b"RIFF\x24\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00".to_vec();
+        anim_webp.extend_from_slice(&[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // anim bit on
+        assert!(is_animated_webp(&anim_webp));
+
+        // 1-frame vs 2-frame minimal GIF89a saved under .jpg extension.
+        let dir = std::env::temp_dir().join(format!(
+            "seiri-gif-sniff-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let one_frame = dir.join("static.jpg");
+        let two_frame = dir.join("anim.jpg");
+
+        let mut gif = b"GIF89a\x02\x00\x02\x00\x00\x00\x00".to_vec();
+        gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0, 2, 2, 0x44, 0x01, 0]);
+        let mut one = gif.clone();
+        one.push(0x3B);
+        std::fs::write(&one_frame, &one).unwrap();
+        assert!(!is_animated_gif(&one_frame));
+
+        gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0, 2, 2, 0x44, 0x01, 0, 0x3B]);
+        std::fs::write(&two_frame, &gif).unwrap();
+        assert!(is_animated_gif(&two_frame));
+        assert_eq!(gif_header_info(&two_frame, 10), Some((2, 2, 2)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

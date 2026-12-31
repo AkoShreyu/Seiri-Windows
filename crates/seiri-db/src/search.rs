@@ -427,7 +427,7 @@ fn write_expr(
             Ok(())
         }
         QueryExpr::Animated => {
-            sql.push_str("(media.kind = 'image' AND LOWER(media.ext) IN ('gif', 'webp'))");
+            sql.push_str("(media.kind = 'image' AND media.is_animated = 1)");
             Ok(())
         }
         QueryExpr::Favorite(favorite) => {

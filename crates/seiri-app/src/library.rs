@@ -508,9 +508,13 @@ pub struct InspectorData {
     pub tag_sources: Vec<TagSource>,
     pub exif: Vec<(String, String)>,
     pub captions: Vec<MediaCaptionRecord>,
+    /// Model IDs that tagged this item (from `<stem>.seiri.json`, falling back to SQLite `media_tags`).
+    pub models_used: Vec<String>,
+    /// RFC3339 UTC timestamp when this item was last tagged (from `.seiri.json`, falling back to `media.tagged_at`).
+    pub last_tagged_at: Option<String>,
 }
 
-/// Load tags, EXIF metadata, and cached captions/transcripts off the UI thread.
+/// Load tags, EXIF metadata, tagging provenance, and cached captions/transcripts off the UI thread.
 pub fn load_item_inspector(
     db_path: &Path,
     media_id: i64,
@@ -524,16 +528,50 @@ pub fn load_item_inspector(
             tag_sources.push(src);
         }
     }
+    let db_models: Vec<String> = {
+        let mut seen = Vec::new();
+        for t in &raw_tags {
+            if let Some(m) = t
+                .model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                && !seen.iter().any(|s: &String| s.eq_ignore_ascii_case(m))
+            {
+                seen.push(m.to_string());
+            }
+        }
+        seen
+    };
+    let db_tagged_at = db
+        .media_by_id(media_id)
+        .ok()
+        .flatten()
+        .and_then(|m| m.tagged_at);
     let tags = dedup_tag_links(raw_tags);
     let captions = db
         .list_media_captions(media_id)
         .map_err(|err| err.to_string())?;
     let exif = abs_path.map(read_exif_summary).unwrap_or_default();
+    let sidecar_meta = abs_path
+        .map(seiri_sidecar_path_for)
+        .and_then(|p| seiri_media::read_seiri_sidecar(&p).ok());
+    let models_used = sidecar_meta
+        .as_ref()
+        .map(|d| d.models_used.clone())
+        .filter(|v| !v.is_empty())
+        .unwrap_or(db_models);
+    let last_tagged_at = sidecar_meta
+        .and_then(|d| d.last_tagged_at)
+        .filter(|s| !s.trim().is_empty())
+        .or(db_tagged_at);
     Ok(InspectorData {
         tags,
         tag_sources,
         exif,
         captions,
+        models_used,
+        last_tagged_at,
     })
 }
 

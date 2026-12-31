@@ -161,6 +161,7 @@ pub struct MediaUpsert {
     pub sidecar_rel: Option<String>,
     pub sidecar_mtime: Option<String>,
     pub thumb_rel: Option<String>,
+    pub is_animated: Option<bool>,
 }
 
 #[cfg(test)]

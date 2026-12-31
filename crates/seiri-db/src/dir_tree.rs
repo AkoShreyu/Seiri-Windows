@@ -273,6 +273,7 @@ mod tests {
             sidecar_rel: None,
             sidecar_mtime: None,
             thumb_rel: None,
+            is_animated: None,
         }
     }
 

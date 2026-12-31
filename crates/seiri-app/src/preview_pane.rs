@@ -9,7 +9,8 @@ use gpui::{
 };
 use seiri_core::{
     GallerySettings, InspectorActionBarMode, InspectorDetailField, InspectorPreviewScaleMode,
-    InspectorSummaryField, MediaItem, MediaKind, QuickAction, Rating, TagCategory, TagSource,
+    InspectorSummaryField, MediaItem, MediaKind, QuickAction, Rating, TagCategory,
+    TagConfidenceBarStyle, TagSource,
 };
 use seiri_db::{CaptionKind, MediaCaptionRecord, TagLink};
 use seiri_tagger::catalog::{TagMediaKind, is_model_installed, merged_catalog};
@@ -1343,6 +1344,26 @@ fn render_single_inspector(
                 InspectorDetailField::TagSource => {
                     detail_rows.push(("Tag Source", tag_source_summary()));
                 }
+                InspectorDetailField::ModelUsed => {
+                    if !inspector.models_used.is_empty() {
+                        let cat = merged_catalog(&shell.settings.tagger.custom_models);
+                        let names: Vec<String> = inspector
+                            .models_used
+                            .iter()
+                            .map(|id| {
+                                cat.iter()
+                                    .find(|m| m.id.eq_ignore_ascii_case(id))
+                                    .map_or_else(|| id.clone(), |m| m.display_name.clone())
+                            })
+                            .collect();
+                        detail_rows.push(("Model Used", names.join(", ")));
+                    }
+                }
+                InspectorDetailField::LastTagged => {
+                    if let Some(ts) = inspector.last_tagged_at.as_deref() {
+                        detail_rows.push(("Last Tagged", seiri_app::format_utc_as_local(ts)));
+                    }
+                }
             }
         }
 
@@ -1827,23 +1848,27 @@ impl InspectorTagDraft {
 /// Default demo tags for the **Settings → Sidebar** live preview.
 #[must_use]
 pub(crate) fn default_settings_preview_tags() -> Vec<TagLink> {
-    let mk = |name: &str, category: TagCategory| TagLink {
+    let mk = |name: &str, category: TagCategory, confidence: Option<f32>| TagLink {
         name: name.to_string(),
         category,
-        source: TagSource::Manual,
-        model_id: None,
-        confidence: None,
+        source: if confidence.is_some() {
+            TagSource::Model
+        } else {
+            TagSource::Manual
+        },
+        model_id: confidence.map(|_| "pixai-tagger-v1.0".to_string()),
+        confidence,
     };
     vec![
-        mk("original", TagCategory::Franchise),
-        mk("Ako", TagCategory::Artist),
-        mk("1other", TagCategory::General),
-        mk("grey background", TagCategory::General),
-        mk("looking up", TagCategory::General),
-        mk("silhouette", TagCategory::General),
-        mk("solo", TagCategory::General),
-        mk("standing", TagCategory::General),
-        mk("highres", TagCategory::Meta),
+        mk("original", TagCategory::Franchise, Some(0.58)),
+        mk("Ako", TagCategory::Artist, None),
+        mk("1other", TagCategory::General, Some(0.71)),
+        mk("grey background", TagCategory::General, Some(0.92)),
+        mk("looking up", TagCategory::General, Some(0.64)),
+        mk("silhouette", TagCategory::General, Some(0.49)),
+        mk("solo", TagCategory::General, Some(0.97)),
+        mk("standing", TagCategory::General, Some(0.83)),
+        mk("highres", TagCategory::Meta, Some(0.54)),
     ]
 }
 
@@ -2335,7 +2360,53 @@ pub(crate) fn render_tags_section(
                             format!("Tags ({})", display_tags.len())
                         }),
                 )
-                .child(header_actions),
+                .child(
+                    h_flex()
+                        .gap(px(5.))
+                        .items_center()
+                        .when(!multi, |d| {
+                            let pct_on = shell.preview_show_confidence_pct;
+                            d.child(
+                                h_flex()
+                                    .id("pv-toggle-conf-pct")
+                                    .role(Role::Button)
+                                    .aria_label("Toggle confidence percentages")
+                                    .h(px(24.))
+                                    .px(px(7.))
+                                    .items_center()
+                                    .rounded(radius::SMALL)
+                                    .border(BORDER)
+                                    .border_color(if pct_on { p.accent } else { p.border })
+                                    .bg(if pct_on {
+                                        p.selection
+                                    } else {
+                                        p.hover.opacity(0.65)
+                                    })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if pct_on { p.accent } else { p.text_secondary })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(if pct_on { p.selection } else { p.hover }))
+                                    .tooltip(move |_, cx| {
+                                        seiri_ui::tooltip::label(
+                                            if pct_on {
+                                                "Hide confidence percentages"
+                                            } else {
+                                                "Show confidence percentages"
+                                            },
+                                            cx,
+                                        )
+                                    })
+                                    .child("%")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.preview_show_confidence_pct =
+                                            !this.preview_show_confidence_pct;
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child(header_actions),
+                ),
         );
 
     if !edit_mode_enabled && shell.preview_add_tag_open {
@@ -2431,10 +2502,36 @@ pub(crate) fn render_tags_section(
         if group.is_empty() {
             continue;
         }
+        let show_bars = !multi && shell.settings.gallery.inspector_show_confidence_bars;
+        let bar_style = shell.settings.gallery.inspector_confidence_bar_style;
+        let show_pct_btn = !multi && shell.preview_show_confidence_pct;
         let mut chips = h_flex().gap(px(5.)).flex_wrap();
         for (ix, tag) in group.into_iter().enumerate() {
             let (tint_bg, tint_border, tint_fg) =
                 chip_tint(tag.category, &shell.settings.gallery, p);
+            let base_color = configured_category_color(tag.category, &shell.settings.gallery, p);
+            let conf = if !multi {
+                tag.confidence.map(|c| c.clamp(0.0, 1.0))
+            } else {
+                None
+            };
+            let show_fill = show_bars
+                && conf.is_some()
+                && matches!(
+                    bar_style,
+                    TagConfidenceBarStyle::Fill | TagConfidenceBarStyle::FillWithPercent
+                );
+            let show_bottom_bar = show_bars
+                && conf.is_some()
+                && matches!(bar_style, TagConfidenceBarStyle::BottomBar);
+            let show_pct_text = conf.is_some()
+                && (show_pct_btn
+                    || (show_bars && matches!(bar_style, TagConfidenceBarStyle::FillWithPercent)));
+            let conf_pct_label = conf.map(|c| format!("{:.0}%", (c * 100.0).round()));
+            let tooltip_text = match conf_pct_label.as_deref() {
+                Some(pct) => format!("Filter by this tag • {pct}"),
+                None => "Filter by this tag".to_string(),
+            };
             let search_name = tag.name.clone();
             let search_cat = tag.category;
             let remove_name = tag.name.clone();
@@ -2443,23 +2540,60 @@ pub(crate) fn render_tags_section(
             chips = chips.child(
                 h_flex()
                     .id(("pv-chip", (cat as usize) * 10_000 + ix))
+                    .relative()
+                    .overflow_hidden()
                     .h(px(24.))
                     .pl(px(9.))
                     .pr(if read_only { px(9.) } else { px(4.) })
                     .gap(px(4.))
                     .items_center()
                     .rounded(px(12.))
-                    .bg(tint_bg)
+                    .bg(if show_fill {
+                        base_color.opacity(if p.dark { 0.08 } else { 0.07 })
+                    } else {
+                        tint_bg
+                    })
                     .border(BORDER)
                     .border_color(tint_border)
+                    .when(show_fill, |d| {
+                        let frac = conf.unwrap_or(0.0);
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left_0()
+                                .w(gpui::relative(frac))
+                                .bg(base_color.opacity(if p.dark { 0.28 } else { 0.24 })),
+                        )
+                    })
+                    .when(show_bottom_bar, |d| {
+                        let frac = conf.unwrap_or(0.0);
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.))
+                                .bg(base_color.opacity(0.18))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(frac))
+                                        .bg(base_color.opacity(0.88)),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .id(("pv-chip-search", (cat as usize) * 10_000 + ix))
+                            .relative()
                             .text_xs()
                             .text_color(tint_fg)
                             .cursor_pointer()
                             .hover(|s| s.text_color(p.accent))
-                            .tooltip(|_, cx| seiri_ui::tooltip::label("Filter by this tag", cx))
+                            .tooltip(move |_, cx| seiri_ui::tooltip::text(tooltip_text.clone(), cx))
                             .child(tag.name.clone())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.commit_tag_chip(
@@ -2474,10 +2608,20 @@ pub(crate) fn render_tags_section(
                                 );
                             })),
                     )
+                    .when(show_pct_text, |d| {
+                        d.child(
+                            div()
+                                .relative()
+                                .text_size(px(10.))
+                                .text_color(p.text_secondary)
+                                .child(conf_pct_label.clone().unwrap_or_default()),
+                        )
+                    })
                     .when(!read_only, |d| {
                         d.child(
                             div()
                                 .id(("pv-chip-del", (cat as usize) * 10_000 + ix))
+                                .relative()
                                 .role(Role::Button)
                                 .aria_label("Remove tag")
                                 .size(px(16.))

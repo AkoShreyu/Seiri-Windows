@@ -156,6 +156,7 @@ fn seed_media_rows(db_path: &Path, media_dir: &Path, count: usize) -> Vec<TagWor
                 sidecar_rel: None,
                 sidecar_mtime: None,
                 thumb_rel: None,
+                is_animated: None,
             })?;
             items.push(TagWorkItem {
                 media_id: id,

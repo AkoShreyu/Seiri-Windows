@@ -11,6 +11,7 @@ use crate::{DbError, backup_file};
 pub enum MigrationKind {
     Created,
     AlreadyLatest,
+    MigratedFromV7,
     MigratedFromV6,
     MigratedFromV5,
 }
@@ -53,7 +54,8 @@ CREATE TABLE IF NOT EXISTS media (
     color_bucket  TEXT,
     perceptual_hash INTEGER,
     seiri_mtime   TEXT,
-    tag_ignored   INTEGER NOT NULL DEFAULT 0
+    tag_ignored   INTEGER NOT NULL DEFAULT 0,
+    is_animated   INTEGER
 );
 CREATE TABLE IF NOT EXISTS tags (
     id        INTEGER PRIMARY KEY,
@@ -135,11 +137,18 @@ CREATE INDEX IF NOT EXISTS ix_media_captions_media ON media_captions(media_id);
 
 pub(crate) fn prepare(conn: &Connection, path: Option<&Path>) -> Result<MigrationKind, DbError> {
     let version = schema_version(conn)?;
-    if version >= 7 {
+    if version >= 8 {
         ensure_folder_columns(conn)?;
         ensure_media_columns(conn)?;
         conn.execute_batch(SCHEMA_V7)?;
         return Ok(MigrationKind::AlreadyLatest);
+    }
+    if version == 7 {
+        ensure_folder_columns(conn)?;
+        ensure_media_columns(conn)?;
+        conn.execute_batch(SCHEMA_V7)?;
+        set_version(conn, 8)?;
+        return Ok(MigrationKind::MigratedFromV7);
     }
     if version == 6 {
         let had_failures_table = table_exists(conn, "tag_failures")?;
@@ -149,12 +158,12 @@ pub(crate) fn prepare(conn: &Connection, path: Option<&Path>) -> Result<Migratio
         if !had_failures_table {
             backfill_tag_failures(conn)?;
         }
-        set_version(conn, 7)?;
+        set_version(conn, 8)?;
         return Ok(MigrationKind::MigratedFromV6);
     }
     if version == 0 && !table_exists(conn, "media")? {
         conn.execute_batch(SCHEMA_V7)?;
-        set_version(conn, 7)?;
+        set_version(conn, 8)?;
         return Ok(MigrationKind::Created);
     }
     if let Some(path) = path {
@@ -164,7 +173,7 @@ pub(crate) fn prepare(conn: &Connection, path: Option<&Path>) -> Result<Migratio
     ensure_folder_columns(conn)?;
     ensure_media_columns(conn)?;
     conn.execute_batch(SCHEMA_V7)?;
-    set_version(conn, 7)?;
+    set_version(conn, 8)?;
     Ok(MigrationKind::MigratedFromV5)
 }
 
@@ -317,6 +326,7 @@ fn ensure_media_columns(conn: &Connection) -> Result<(), DbError> {
         ("perceptual_hash", "INTEGER"),
         ("seiri_mtime", "TEXT"),
         ("tag_ignored", "INTEGER NOT NULL DEFAULT 0"),
+        ("is_animated", "INTEGER"),
     ] {
         if !have.iter().any(|column| column.eq_ignore_ascii_case(name)) {
             conn.execute(&format!("ALTER TABLE media ADD COLUMN {name} {ddl}"), [])?;
