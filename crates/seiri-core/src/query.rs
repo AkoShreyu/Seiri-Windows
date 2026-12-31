@@ -386,7 +386,7 @@ fn atom_expr(raw: &str) -> QueryExpr {
         },
         Some("character") | Some("char") => tag_expr(&normalized, Some(TagCategory::Character)),
         Some("artist") => tag_expr(&normalized, Some(TagCategory::Artist)),
-        Some("copyright") | Some("series") => tag_expr(&normalized, Some(TagCategory::Copyright)),
+        Some("franchise") | Some("series") => tag_expr(&normalized, Some(TagCategory::Franchise)),
         Some("meta") => tag_expr(&normalized, Some(TagCategory::Meta)),
         Some("general") => tag_expr(&normalized, Some(TagCategory::General)),
         Some("tag") => tag_expr(&normalized, None),
@@ -662,8 +662,8 @@ mod tests {
     fn category_prefixes() {
         assert_eq!(parse_query("artist:wlop"), cat("wlop", TagCategory::Artist));
         assert_eq!(
-            parse_query("copyright:vocaloid"),
-            cat("vocaloid", TagCategory::Copyright)
+            parse_query("franchise:vocaloid"),
+            cat("vocaloid", TagCategory::Franchise)
         );
         assert_eq!(parse_query("meta:hires"), cat("hires", TagCategory::Meta));
         assert_eq!(
@@ -923,7 +923,7 @@ mod tests {
         );
         assert_eq!(
             parse_query("series:vocaloid"),
-            cat("vocaloid", TagCategory::Copyright)
+            cat("vocaloid", TagCategory::Franchise)
         );
         assert_eq!(parse_query("fav:true"), QueryExpr::Favorite(true));
         assert_eq!(parse_query("favorite:1"), QueryExpr::Favorite(true));

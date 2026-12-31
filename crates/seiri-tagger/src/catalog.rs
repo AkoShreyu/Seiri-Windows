@@ -183,9 +183,20 @@ impl PreprocessKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThresholdPreset {
     #[default]
-    Balanced,
-    Precise,
-    Recall,
+    ModelDefault,
+    MoreAccurate,
+    MoreTags,
+}
+
+impl ThresholdPreset {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ModelDefault => "Model default",
+            Self::MoreAccurate => "More accurate",
+            Self::MoreTags => "More tags",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,9 +258,9 @@ impl ModelCatalogEntry {
     #[must_use]
     pub fn thresholds_for_preset(&self, preset: ThresholdPreset) -> (f32, f32) {
         match preset {
-            ThresholdPreset::Balanced => (self.balanced_general, self.balanced_character),
-            ThresholdPreset::Precise => (self.precise_general, self.precise_character),
-            ThresholdPreset::Recall => (self.recall_general, self.recall_character),
+            ThresholdPreset::ModelDefault => (self.balanced_general, self.balanced_character),
+            ThresholdPreset::MoreAccurate => (self.precise_general, self.precise_character),
+            ThresholdPreset::MoreTags => (self.recall_general, self.recall_character),
         }
     }
 

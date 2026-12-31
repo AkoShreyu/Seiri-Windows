@@ -51,11 +51,11 @@ pub use scan::{
     resolve_media_path, scan_roots, scan_roots_with_progress, sync_paths,
 };
 pub use sidecar::{
-    SEIRI_SIDECAR_VERSION, SeiriCaptionEntry, SeiriMetadataSidecar, SeiriTranscriptEntry,
-    SidecarTag, format_sidecar, parse_sidecar, read_seiri_sidecar, read_seiri_sidecar_or_default,
-    read_sidecar, remove_seiri_entry, seiri_sidecar_path_for, seiri_sidecar_rel_for,
-    sidecar_path_for, sidecar_rel_for, upsert_seiri_caption, upsert_seiri_transcript,
-    write_seiri_sidecar_atomic, write_sidecar,
+    SeiriCaptionEntry, SeiriManualTags, SeiriMetadataSidecar, SeiriTranscriptEntry,
+    apply_model_tags_to_seiri, clear_tags_in_seiri, read_seiri_sidecar,
+    read_seiri_sidecar_or_default, remove_seiri_entry, round_confidence, seiri_sidecar_path_for,
+    seiri_sidecar_rel_for, sync_manual_edits_to_seiri, upsert_seiri_caption,
+    upsert_seiri_transcript, write_seiri_sidecar_atomic,
 };
 pub use thumb::{
     DEFAULT_EDGE_PX, DecodedFrame, DecodedThumb, DiskStats, FileThumbnailSource, RgbaThumb,

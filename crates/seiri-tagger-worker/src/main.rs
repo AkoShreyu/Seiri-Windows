@@ -4,7 +4,7 @@
 //! [`WorkerResponse`] JSON to stdout. Runs ONNX Runtime with CUDA (when
 //! available) / DirectML (`OnnxDmlSanitizer` `allowzero` rewrite) / CPU fallback
 //! on Windows so GPU driver faults cannot crash the gallery UI. Never opens
-//! `library.db` and never writes `.txt` sidecars.
+//! `library.db` and never writes `.seiri.json` sidecars.
 
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufWriter, Write};
@@ -25,7 +25,7 @@ use seiri_tagger::catalog::{
 use seiri_tagger::dml_sanitizer::try_prepare_dml_model;
 use seiri_tagger::labels::{
     ModelTag, TagResult, TagThresholdConfig, apply_sigmoid_in_place, load_model_tags,
-    merge_video_frame_results, scores_to_tag_result, union_max_tag_results,
+    merge_video_frame_results, scores_to_tag_result_with_cap, union_max_tag_results,
 };
 use seiri_tagger::nudenet::{
     NUDENET_DEFAULT_CONF_THRESHOLD, NUDENET_DEFAULT_IOU_THRESHOLD, decode_nudenet_yolov8,
@@ -688,7 +688,11 @@ fn main() {
                 id,
                 path,
                 media_kind,
+                min_confidence_override,
+                max_tags_override,
             } => {
+                let effective_max_tags = max_tags_override.map_or(max_tags, |m| m.clamp(1, 512));
+                let hard_cap = effective_max_tags.max(128);
                 let file_name = path
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -768,11 +772,26 @@ fn main() {
                                     if model.preprocess == PreprocessKind::JoyTag448 {
                                         apply_sigmoid_in_place(&mut scores);
                                     }
-                                    scores_to_tag_result(
+                                    let eff_thresholds =
+                                        if let Some(floor) = min_confidence_override {
+                                            let f = floor.clamp(0.01, 0.99);
+                                            TagThresholdConfig {
+                                                general: f,
+                                                character: f,
+                                                franchise: f,
+                                                artist: f,
+                                                meta: f,
+                                                max_tags: effective_max_tags,
+                                            }
+                                        } else {
+                                            model.thresholds
+                                        };
+                                    scores_to_tag_result_with_cap(
                                         &model.id,
                                         &scores,
                                         &model.tags,
-                                        model.thresholds,
+                                        eff_thresholds,
+                                        hard_cap,
                                     )
                                 };
                                 per_model_results.push(res);
@@ -783,7 +802,10 @@ fn main() {
                             }
                         }
                     }
-                    frame_results.push(union_max_tag_results(&per_model_results, max_tags));
+                    frame_results.push(union_max_tag_results(
+                        &per_model_results,
+                        effective_max_tags,
+                    ));
                 }
                 if let Some((message, retryable)) = err_out {
                     send(
@@ -796,7 +818,7 @@ fn main() {
                         },
                     );
                 } else {
-                    let merged = merge_video_frame_results(&frame_results, max_tags);
+                    let merged = merge_video_frame_results(&frame_results, effective_max_tags);
                     send(
                         &mut out,
                         &WorkerResponse::Ok {

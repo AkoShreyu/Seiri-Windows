@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Tagging Testing Lab & Custom Presets (`seiri-core`, `seiri-tagger`, `seiri-tagger-worker`, `seiri-app`):** Added `run_single_test_tag` (zero DB/sidecar writes, `min_confidence_override: Some(0.05)`, `max_tags_override: Some(500)`) and an interactive **Testing Lab** inside **Settings → Tagging & Models → Options & Advanced** to pick an image (`Use selected` or `Pick image…`), select installed image taggers, run a one-shot inference pass, and filter **included** vs **below-threshold** (dashed dimmed) tags with exact scores instantaneously via live sliders. Added backwards-compatible `tagger.custom_presets` (`Vec<CustomThresholdPreset>`) with **Apply to defaults**, **Save as preset**, and pill deletion (`×`).
+- **Tag Confidence Storage (`seiri-core`, `seiri-media`, `seiri-tagger`, `seiri-app`):** Added `tagger.save_tag_confidences` (default `true`) to persist per-tag confidence scores (rounded to 4 decimals) inside `<stem>.seiri.json`.
+- **JSON & Clear Tags Actions (`seiri-core`, `seiri-app`):** Replaced `Export .txt` (`QuickAction::ExportSidecar`) with **`Copy JSON`** (`QuickAction::CopyJson`), **`Open JSON`** (`QuickAction::OpenJson`), and **`Clear tags`** (`QuickAction::ClearTags`, requires confirmation modal, clears DB tags/rating and sidecar tag fields while preserving captions/transcripts or deleting an empty sidecar) in Quick Actions and the gallery context menu.
+
+### Changed
+- **Unified `<stem>.seiri.json` Sidecars (Breaking, ADR-014):** Retired `.txt` tag sidecars completely (no read/write fallback; stray `.txt` files still recycle alongside media and appear in Cleanup). `<stem>.seiri.json` now stores model tags by category with optional confidences, `last_tagged_at`, `models_used`, `captions`, `transcripts`, and `manual_tags` (category arrays + optional `manual_tags.rating`), omitting empty sections and removing the `version` field. Manually overriding a rating removes top-level model `rating` and preserves `manual_tags.rating` across AI retagging. Updated `seiri-bridge` desktop backup writer to emit unified `<stem>.seiri.json` (Android profile unchanged except `"franchise"`).
+- **`Copyright` Renamed to `Franchise` Everywhere (Breaking, ADR-014):** Renamed `TagCategory::Copyright` → `TagCategory::Franchise` and `tagger.copyright_threshold` → `tagger.franchise_threshold` across all crates, query parser (`franchise:` / `series:`), UI, and `seiri-bridge` with no legacy fallbacks. External model vocabulary `"copyright"` / Danbooru CSV code `3` is translated strictly at the `seiri-tagger/src/labels.rs` boundary.
+- **PixAI v1.0 `"style"` Tags → `Artist` (`seiri-tagger`):** Always map `"style"` split tags from `config.json` to `TagCategory::Artist` instead of falling through to `General`.
+- **Settings → Tagging & Models Revamp (`seiri-tagger`, `seiri-app`):** Collapsed all 7 Tagging & Models categories by default, arranged model cards into compact 2-column grids, and renamed threshold presets from `Balanced` / `Precise` / `Recall` to **`Model default`** / **`More accurate`** / **`More tags`**.
+
+### Fixed
+- **Windows `.seiri.json` Watcher Path Matching (`seiri-media`):** Normalized both sides with `strip_verbatim_path` in `scan.rs::paths_match` so `\\?\`-prefixed `notify` events match `seiri_sidecar_path_for` cleanly on Windows.
+
 ## [0.3.0-beta.7] - 2026-12-31
 
 ### Fixed

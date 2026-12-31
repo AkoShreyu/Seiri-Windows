@@ -19,10 +19,11 @@ pub use media::{
 pub use query::{QueryExpr, parse_query, pretty_query};
 pub use settings::{
     AppearanceSettings, BadgeCorner, BridgeSettings, CacheSettings, CustomModelSetting,
-    ExecutionProvider, FloatingBarBg, GalleryLayoutMode, GallerySettings, GroupMode,
-    InspectorActionBarMode, InspectorDetailField, InspectorPreviewScaleMode, InspectorSummaryField,
-    LibrarySettings, QuickAction, SelectionIndicatorStyle, Settings, SettingsError, SortDir,
-    SortKey, TaggerSettings, TileCornerRadius, UpdateChannel, UpdateSettings,
+    CustomThresholdPreset, ExecutionProvider, FloatingBarBg, GalleryLayoutMode, GallerySettings,
+    GroupMode, InspectorActionBarMode, InspectorDetailField, InspectorPreviewScaleMode,
+    InspectorSummaryField, LibrarySettings, QuickAction, SelectionIndicatorStyle, Settings,
+    SettingsError, SortDir, SortKey, TaggerSettings, TileCornerRadius, UpdateChannel,
+    UpdateSettings,
 };
 pub use sort::{
     Group, GroupField, GroupInput, NaturalKey, group_label, group_stable, natural_cmp, natural_key,

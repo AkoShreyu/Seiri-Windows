@@ -30,14 +30,16 @@ use seiri_tagger::ffmpeg_runtime::{
     FfmpegInstallProgress, FfmpegInstallStatus, ffmpeg_install_status, install_ffmpeg_runtime,
     remove_ffmpeg_runtime,
 };
+use seiri_tagger::labels::TagThresholdConfig;
 use seiri_tagger::llama_runtime::{
     LlamaInstallProgress, LlamaInstallStatus, install_llama_runtime, llama_runtime_status,
     remove_llama_runtime,
 };
 use seiri_tagger::models_directory;
 use seiri_tagger::queue::{
-    BatchTagConfig, QueuePhase, QueueProgress, TagPriority, TagQueueHandle, TagWorkItem,
-    resolve_installed_taggers, run_clip_embedding_batch, run_tagging_batch,
+    BatchTagConfig, LabTagOutput, QueuePhase, QueueProgress, TagPriority, TagQueueHandle,
+    TagWorkItem, resolve_installed_taggers, run_clip_embedding_batch, run_single_test_tag,
+    run_tagging_batch,
 };
 use seiri_tagger::supervisor::resolve_worker_exe_path;
 use seiri_tagger::vlm_whisper::{
@@ -120,6 +122,16 @@ pub(crate) struct TaggerUiState {
     pub queue_search_text: String,
     pub bridge_menu_open: bool,
     pub scroll: ScrollHandle,
+    // Testing Lab (zero DB/sidecar writes)
+    pub lab_target_path: Option<PathBuf>,
+    pub lab_target_thumb: Option<Arc<gpui::RenderImage>>,
+    pub lab_selected_model_ids: Vec<String>,
+    pub lab_thresholds: TagThresholdConfig,
+    pub lab_running: bool,
+    pub lab_error: Option<String>,
+    pub lab_result: Option<LabTagOutput>,
+    pub lab_preset_name_input: Entity<InputState>,
+    pub lab_show_excluded: bool,
 }
 
 impl TaggerUiState {
@@ -128,6 +140,8 @@ impl TaggerUiState {
             cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo or HuggingFace URL…"));
         let queue_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search filename or path…"));
+        let lab_preset_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Preset name…"));
         let data_dir = seiri_app::data_directory();
         let ffmpeg_status = ffmpeg_install_status(&data_dir);
         let ffmpeg_available = ffmpeg_status.installed;
@@ -174,6 +188,15 @@ impl TaggerUiState {
             queue_search_text: String::new(),
             bridge_menu_open: false,
             scroll: ScrollHandle::new(),
+            lab_target_path: None,
+            lab_target_thumb: None,
+            lab_selected_model_ids: Vec::new(),
+            lab_thresholds: TagThresholdConfig::default(),
+            lab_running: false,
+            lab_error: None,
+            lab_result: None,
+            lab_preset_name_input,
+            lab_show_excluded: true,
         }
     }
 
@@ -186,6 +209,131 @@ impl TaggerUiState {
 }
 
 impl SeiriShell {
+    pub(crate) fn set_lab_target_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.tagger_ui.lab_target_path = Some(path.clone());
+        self.tagger_ui.lab_error = None;
+        self.tagger_ui.lab_result = None;
+        if let Some(old) = self.tagger_ui.lab_target_thumb.take() {
+            cx.defer(move |cx| cx.drop_image(old, None));
+        }
+        cx.spawn(async move |this, cx| {
+            let decoded = cx
+                .background_spawn(async move { seiri_media::decode_thumbnail(&path, 256) })
+                .await;
+            if let Ok(thumb) = decoded {
+                let bgra = seiri_app::thumb_cache::rgba_to_bgra(&thumb.pixels);
+                let frame = gpui::ImageFrame::from_bgra(
+                    thumb.width,
+                    thumb.height,
+                    bgra,
+                    Duration::from_millis(0),
+                );
+                let _ = this.update(cx, |shell, cx| {
+                    if let Some(old) = shell.tagger_ui.lab_target_thumb.take() {
+                        cx.defer(move |cx| cx.drop_image(old, None));
+                    }
+                    if let Ok(frame) = frame {
+                        shell.tagger_ui.lab_target_thumb =
+                            Some(Arc::new(gpui::RenderImage::from_frames(vec![frame])));
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn use_selected_gallery_image_for_lab(&mut self, cx: &mut Context<Self>) {
+        let path = self
+            .primary_selected_item()
+            .and_then(|item| seiri_app::library::abs_path_for(item, &self.snapshot.folder_roots));
+        if let Some(p) = path {
+            self.set_lab_target_path(p, cx);
+        } else {
+            self.tagger_ui.lab_error =
+                Some("Select an image in the gallery first, or click Pick image…".to_string());
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn pick_lab_image(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_spawn(async move {
+                    pick_file(&[(
+                        "Images & Videos",
+                        "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.avif;*.jxl;*.mp4;*.webm;*.mkv",
+                    )])
+                })
+                .await;
+            if let Some(path) = picked {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.set_lab_target_path(path, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn run_testing_lab_tag(&mut self, cx: &mut Context<Self>) {
+        if self.tagger_ui.lab_running {
+            return;
+        }
+        let Some(image_path) = self.tagger_ui.lab_target_path.clone() else {
+            self.tagger_ui.lab_error =
+                Some("Pick an image (or select one in the gallery) first.".to_string());
+            cx.notify();
+            return;
+        };
+        let model_ids = if self.tagger_ui.lab_selected_model_ids.is_empty() {
+            self.settings.tagger.enabled_model_ids.clone()
+        } else {
+            self.tagger_ui.lab_selected_model_ids.clone()
+        };
+        if model_ids.is_empty() {
+            self.tagger_ui.lab_error =
+                Some("Enable or select at least one installed image tagger.".to_string());
+            cx.notify();
+            return;
+        }
+        let worker_exe = match resolve_worker_exe_path(None) {
+            Ok(p) => p,
+            Err(err) => {
+                self.tagger_ui.lab_error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let data_dir = seiri_app::data_directory();
+        let settings = self.settings.clone();
+        self.tagger_ui.lab_running = true;
+        self.tagger_ui.lab_error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    run_single_test_tag(&data_dir, &worker_exe, &settings, &model_ids, &image_path)
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.tagger_ui.lab_running = false;
+                match res {
+                    Ok(out) => {
+                        shell.tagger_ui.lab_result = Some(out);
+                        shell.tagger_ui.lab_error = None;
+                    }
+                    Err(err) => {
+                        shell.tagger_ui.lab_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     pub(crate) fn refresh_tagging_dashboard(&mut self, cx: &mut Context<Self>) {
         let db_path = self.db_path.clone();
         let mut enabled_ids = self.settings.tagger.enabled_model_ids.clone();

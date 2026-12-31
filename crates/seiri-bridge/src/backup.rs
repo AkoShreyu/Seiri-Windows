@@ -1,15 +1,17 @@
 //! Safe PC-side backup of phone originals (`seiri-bridge-contract/1.0` §6.7):
 //! path sanitization, drive-space quota, SHA-256 deduplication, atomic file placement,
-//! and desktop `.txt` sidecars (`merge` / `replace`).
+//! and desktop `.seiri.json` sidecars (`merge` / `replace`).
 
-use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use seiri_core::{BridgeSettings, TagCategory, normalize_tag_name};
-use seiri_media::{SidecarTag, format_sidecar, parse_sidecar};
+use seiri_media::{
+    SeiriMetadataSidecar, read_seiri_sidecar_or_default, round_confidence, seiri_sidecar_path_for,
+    write_seiri_sidecar_atomic,
+};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -384,39 +386,31 @@ fn normalize_extension(ext: Option<&str>) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Desktop `.txt` sidecar writer (`BackupSidecarWriter.cs`)
+// Desktop `.seiri.json` sidecar writer
 // ---------------------------------------------------------------------------
 
 #[must_use]
 pub fn build_desktop_sidecar(
     new_tags: &[CachedTagEntry],
     new_rating: Option<&str>,
-    existing_sidecar_text: Option<&str>,
+    existing_sidecar_json: Option<&str>,
     retag_policy: &str,
 ) -> String {
     let use_merge = !retag_policy.eq_ignore_ascii_case("replace");
-    let mut merged: Vec<SidecarTag> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut effective_rating: Option<String> = None;
-
-    if use_merge && let Some(existing) = existing_sidecar_text.filter(|s| !s.trim().is_empty()) {
-        for rec in parse_sidecar(existing) {
-            if rec.category == TagCategory::Rating {
-                if effective_rating.is_none() {
-                    effective_rating = Some(rec.name);
-                }
-                continue;
-            }
-            if seen.insert(rec.name.clone()) {
-                merged.push(rec);
-            }
-        }
-    }
-
-    if effective_rating.is_none()
-        && let Some(r) = new_rating.map(normalize_tag_name).filter(|s| !s.is_empty())
+    let mut doc = if use_merge
+        && let Some(existing) = existing_sidecar_json.filter(|s| !s.trim().is_empty())
     {
-        effective_rating = Some(r);
+        serde_json::from_str::<SeiriMetadataSidecar>(existing).unwrap_or_default()
+    } else {
+        SeiriMetadataSidecar::default()
+    };
+
+    if doc.manual_tags.rating.is_none()
+        && let Some(r) = new_rating.map(normalize_tag_name).filter(|s| !s.is_empty())
+        && (doc.rating.is_empty() || !use_merge)
+    {
+        doc.rating.clear();
+        doc.rating.insert(r, None);
     }
 
     for rec in new_tags {
@@ -426,28 +420,26 @@ pub fn build_desktop_sidecar(
         }
         let cat = TagCategory::parse(&rec.category).unwrap_or(TagCategory::General);
         if cat == TagCategory::Rating {
-            if effective_rating.is_none() {
-                effective_rating = Some(name);
+            if doc.manual_tags.rating.is_none() && (doc.rating.is_empty() || !use_merge) {
+                doc.rating.clear();
+                doc.rating
+                    .insert(name, Some(round_confidence(rec.confidence)));
             }
             continue;
         }
-        if seen.insert(name.clone()) {
-            merged.push(SidecarTag {
-                name,
-                category: cat,
-            });
+        if let Some(map) = doc.model_map_mut(cat) {
+            let entry = map.entry(name).or_insert(None);
+            let conf = round_confidence(rec.confidence);
+            if entry.is_none_or(|cur| conf > cur) || !use_merge {
+                *entry = Some(conf);
+            }
         }
     }
 
-    let mut all = Vec::with_capacity(merged.len() + 1);
-    if let Some(r) = effective_rating {
-        all.push(SidecarTag {
-            name: r,
-            category: TagCategory::Rating,
-        });
+    if doc.is_empty() {
+        return String::new();
     }
-    all.extend(merged);
-    format_sidecar(&all)
+    serde_json::to_string_pretty(&doc).unwrap_or_default()
 }
 
 pub fn write_sidecar_next_to_image(
@@ -456,17 +448,21 @@ pub fn write_sidecar_next_to_image(
     new_rating: Option<&str>,
     retag_policy: &str,
 ) -> Result<(), BridgeError> {
-    let sidecar_path = image_full_path.with_extension("txt");
-    if let Some(parent) = sidecar_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
+    let sidecar_path = seiri_sidecar_path_for(image_full_path);
+    let existing = read_seiri_sidecar_or_default(&sidecar_path).ok();
+    let existing_json = existing.as_ref().and_then(|d| {
+        (!d.is_empty())
+            .then(|| serde_json::to_string(d).ok())
+            .flatten()
+    });
+    let body = build_desktop_sidecar(new_tags, new_rating, existing_json.as_deref(), retag_policy);
+    if body.trim().is_empty() {
+        return Ok(());
     }
-    let existing = fs::read_to_string(&sidecar_path).ok();
-    let body = build_desktop_sidecar(new_tags, new_rating, existing.as_deref(), retag_policy);
-    let tmp = sidecar_path.with_extension(format!("txt.~{}", Uuid::new_v4().simple()));
-    fs::write(&tmp, body.as_bytes())?;
-    fs::rename(&tmp, &sidecar_path)?;
+    if let Ok(doc) = serde_json::from_str::<SeiriMetadataSidecar>(&body) {
+        write_seiri_sidecar_atomic(image_full_path, &doc)
+            .map_err(|e| BridgeError::Other(e.to_string()))?;
+    }
     Ok(())
 }
 
@@ -990,7 +986,11 @@ mod tests {
 
     #[test]
     fn desktop_sidecar_merge_and_replace_policies() {
-        let existing = "rating: sensitive\ncharacter: hatsune miku\n1girl, smile";
+        let existing = r#"{
+            "rating": { "sensitive": 0.91 },
+            "character": { "hatsune miku": 0.88 },
+            "general": { "1girl": 0.97, "smile": 0.82 }
+        }"#;
         let new_tags = vec![
             CachedTagEntry {
                 name: "long_hair".into(),
@@ -1004,15 +1004,18 @@ mod tests {
             },
         ];
         let merged = build_desktop_sidecar(&new_tags, Some("general"), Some(existing), "merge");
-        assert!(merged.contains("rating: sensitive"));
-        assert!(merged.contains("hatsune miku"));
-        assert!(merged.contains("rem"));
-        assert!(merged.contains("smile"));
-        assert!(merged.contains("long hair"));
+        let m_doc: SeiriMetadataSidecar = serde_json::from_str(&merged).unwrap();
+        assert!(!merged.contains("\"version\""));
+        assert!(m_doc.rating.contains_key("sensitive"));
+        assert!(m_doc.character.contains_key("hatsune miku"));
+        assert!(m_doc.character.contains_key("rem"));
+        assert!(m_doc.general.contains_key("smile"));
+        assert!(m_doc.general.contains_key("long hair"));
 
         let replaced = build_desktop_sidecar(&new_tags, Some("general"), Some(existing), "replace");
-        assert!(replaced.contains("rating: general"));
-        assert!(!replaced.contains("hatsune miku"));
-        assert!(replaced.contains("rem"));
+        let r_doc: SeiriMetadataSidecar = serde_json::from_str(&replaced).unwrap();
+        assert!(r_doc.rating.contains_key("general"));
+        assert!(!r_doc.character.contains_key("hatsune miku"));
+        assert!(r_doc.character.contains_key("rem"));
     }
 }

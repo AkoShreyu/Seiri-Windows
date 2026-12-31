@@ -229,7 +229,7 @@ pub fn collect_media_and_sidecar_paths(media_paths: &[PathBuf]) -> Vec<PathBuf> 
         if low.ends_with(".txt") || low.ends_with(".seiri.json") {
             continue;
         }
-        let txt_sidecar = crate::sidecar_path_for(&clean);
+        let txt_sidecar = clean.with_extension("txt");
         if txt_sidecar != clean && txt_sidecar.is_file() && seen.insert(txt_sidecar.clone()) {
             out.push(txt_sidecar);
         }

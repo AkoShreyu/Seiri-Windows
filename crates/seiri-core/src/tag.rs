@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 pub enum TagCategory {
     General,
     Artist,
-    Copyright,
+    Franchise,
     Character,
     Meta,
     Rating,
@@ -17,7 +17,7 @@ pub enum TagCategory {
 impl TagCategory {
     pub const ALL: &[Self] = &[
         Self::Rating,
-        Self::Copyright,
+        Self::Franchise,
         Self::Character,
         Self::Artist,
         Self::General,
@@ -34,7 +34,7 @@ impl TagCategory {
         match self {
             Self::General => "General",
             Self::Artist => "Artist",
-            Self::Copyright => "Copyright",
+            Self::Franchise => "Franchise",
             Self::Character => "Character",
             Self::Meta => "Meta",
             Self::Rating => "Rating",
@@ -46,7 +46,7 @@ impl TagCategory {
         match self {
             Self::General => "general",
             Self::Artist => "artist",
-            Self::Copyright => "copyright",
+            Self::Franchise => "franchise",
             Self::Character => "character",
             Self::Meta => "meta",
             Self::Rating => "rating",
@@ -58,7 +58,7 @@ impl TagCategory {
         match raw.trim().to_ascii_lowercase().as_str() {
             "general" => Some(Self::General),
             "artist" => Some(Self::Artist),
-            "copyright" => Some(Self::Copyright),
+            "franchise" => Some(Self::Franchise),
             "character" => Some(Self::Character),
             "meta" => Some(Self::Meta),
             "rating" => Some(Self::Rating),
@@ -180,7 +180,7 @@ mod tests {
         for category in [
             TagCategory::General,
             TagCategory::Artist,
-            TagCategory::Copyright,
+            TagCategory::Franchise,
             TagCategory::Character,
             TagCategory::Meta,
             TagCategory::Rating,

@@ -240,7 +240,7 @@ impl BridgeTaggerBackend for WorkerTaggerBackend {
         let thresholds = TagThresholdConfig {
             general: settings.tagger.general_threshold,
             character: settings.tagger.character_threshold,
-            copyright: settings.tagger.copyright_threshold,
+            franchise: settings.tagger.franchise_threshold,
             artist: settings.tagger.artist_threshold,
             meta: settings.tagger.meta_threshold,
             max_tags,

@@ -35,6 +35,10 @@ pub enum WorkerRequest {
         path: PathBuf,
         #[serde(default)]
         media_kind: TagMediaKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_confidence_override: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_tags_override: Option<usize>,
     },
     Embed {
         id: String,

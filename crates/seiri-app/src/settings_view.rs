@@ -8,9 +8,9 @@ use gpui::{
     div, img, px, rgb,
 };
 use seiri_core::{
-    BadgeCorner, ExecutionProvider, FloatingBarBg, GallerySettings, InspectorActionBarMode,
-    InspectorDetailField, InspectorPreviewScaleMode, InspectorSummaryField, QuickAction,
-    SelectionIndicatorStyle, TagCategory, UpdateChannel,
+    BadgeCorner, CustomThresholdPreset, ExecutionProvider, FloatingBarBg, GallerySettings,
+    InspectorActionBarMode, InspectorDetailField, InspectorPreviewScaleMode, InspectorSummaryField,
+    QuickAction, SelectionIndicatorStyle, TagCategory, UpdateChannel,
 };
 use seiri_tagger::catalog::{
     ModelCatalogEntry, ModelRole, PreprocessKind, ThresholdPreset, is_model_installed,
@@ -18,6 +18,7 @@ use seiri_tagger::catalog::{
 };
 use seiri_tagger::cuda_runtime::CudaInstallPhase;
 use seiri_tagger::ffmpeg_runtime::FfmpegInstallPhase;
+use seiri_tagger::labels::TagThresholdConfig;
 use seiri_tagger::llama_runtime::LlamaInstallPhase;
 use seiri_tagger::models_directory;
 use seiri_tagger::whisper_runtime::WhisperInstallPhase;
@@ -2075,7 +2076,7 @@ fn render_inspector_live_preview(
             let cat_cycle = [
                 TagCategory::General,
                 TagCategory::Character,
-                TagCategory::Copyright,
+                TagCategory::Franchise,
                 TagCategory::Artist,
                 TagCategory::Meta,
             ];
@@ -2111,7 +2112,7 @@ fn render_inspector_live_preview(
                         .child(match active_cat {
                             TagCategory::General => "gen",
                             TagCategory::Artist => "art",
-                            TagCategory::Copyright => "copy",
+                            TagCategory::Franchise => "fran",
                             TagCategory::Character => "char",
                             TagCategory::Meta => "meta",
                             TagCategory::Rating => "rate",
@@ -3172,7 +3173,7 @@ fn render_sidebar_section(
                         div()
                             .text_xs()
                             .text_color(p.text_secondary)
-                            .child("Keep tags and rating read-only until you click Edit. Save writes changes to the .txt sidecar."),
+                            .child("Keep tags and rating read-only until you click Edit. Save writes changes to the .seiri.json sidecar."),
                     ),
             )
             .child(fluent_switch(
@@ -4250,6 +4251,26 @@ fn clean_model_description(desc: &str) -> String {
     desc.to_string()
 }
 
+fn render_model_grid(cards: Vec<AnyElement>) -> AnyElement {
+    let mut rows = v_flex().gap(px(8.));
+    let mut iter = cards.into_iter();
+    while let Some(first) = iter.next() {
+        let second = iter.next();
+        rows = rows.child(
+            h_flex()
+                .gap(px(8.))
+                .items_stretch()
+                .child(div().flex_1().min_w_0().child(first))
+                .child(if let Some(second_card) = second {
+                    div().flex_1().min_w_0().child(second_card)
+                } else {
+                    div().flex_1().min_w_0()
+                }),
+        );
+    }
+    rows.into_any_element()
+}
+
 fn render_model_row(
     entry: &ModelCatalogEntry,
     id_ns: &str,
@@ -4321,27 +4342,37 @@ fn render_model_row(
         target_badges.push(small_badge(entry.preprocess.as_str(), false, p));
     }
 
-    let mut title_row = h_flex()
-        .gap(px(6.))
+    let title_row = h_flex()
+        .gap(px(5.))
         .items_center()
-        .flex_wrap()
         .min_w_0()
+        .flex_1()
         .child(
             div()
-                .text_sm()
+                .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text)
                 .truncate()
                 .child(entry.display_name.clone()),
         )
-        .child(status_badge);
+        .child(div().flex_shrink_0().child(status_badge));
+
+    let mut meta_row = h_flex()
+        .gap(px(5.))
+        .items_center()
+        .flex_wrap()
+        .min_w_0()
+        .text_xs()
+        .text_color(p.text_tertiary)
+        .child(format!("{size_txt} • {vram_txt} • {mode_txt}"));
     for b in target_badges {
-        title_row = title_row.child(b);
+        meta_row = meta_row.child(b);
     }
 
     let mut row = v_flex()
-        .p(px(12.))
-        .gap(px(6.))
+        .h_full()
+        .p(px(9.))
+        .gap(px(4.))
         .rounded(radius::SMALL)
         .bg(p.tile_bg)
         .border(BORDER)
@@ -4354,11 +4385,11 @@ fn render_model_row(
             h_flex()
                 .justify_between()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(6.))
                 .child(title_row)
                 .child(
                     h_flex()
-                        .gap(px(6.))
+                        .gap(px(4.))
                         .items_center()
                         .flex_shrink_0()
                         .when_some(src_url, |d, url| {
@@ -4464,19 +4495,10 @@ fn render_model_row(
             div()
                 .text_xs()
                 .text_color(p.text_secondary)
+                .truncate()
                 .child(clean_model_description(&entry.description)),
         )
-        .child(
-            h_flex()
-                .gap(px(12.))
-                .items_center()
-                .flex_wrap()
-                .text_xs()
-                .text_color(p.text_tertiary)
-                .child(format!("Size: {size_txt}"))
-                .child(format!("VRAM: {vram_txt}"))
-                .child(format!("Recommended: {mode_txt}")),
-        );
+        .child(meta_row);
 
     if let Some(dl) = dl_state {
         let bytes = format_bytes(i64::try_from(dl.received).unwrap_or(i64::MAX));
@@ -4484,6 +4506,7 @@ fn render_model_row(
             div()
                 .text_xs()
                 .text_color(p.accent)
+                .truncate()
                 .child(format!("{}: {bytes}", dl.file_name)),
         );
     }
@@ -4492,8 +4515,8 @@ fn render_model_row(
         row = row.child(
             div()
                 .w_full()
-                .h(px(4.))
-                .mt(px(2.))
+                .h(px(3.))
+                .mt(px(1.))
                 .rounded_full()
                 .bg(p.hover)
                 .overflow_hidden()
@@ -4837,17 +4860,13 @@ fn render_tagging_section(
         cx,
     );
     if img_open {
-        for entry in image_taggers {
-            image_card = image_card.child(render_model_row(
-                entry,
-                "img",
-                ToggleTarget::Image,
-                shell,
-                &models_dir,
-                p,
-                cx,
-            ));
-        }
+        let cards: Vec<AnyElement> = image_taggers
+            .iter()
+            .map(|entry| {
+                render_model_row(entry, "img", ToggleTarget::Image, shell, &models_dir, p, cx)
+            })
+            .collect();
+        image_card = image_card.child(render_model_grid(cards));
     }
 
     // 2. Video Taggers
@@ -4883,18 +4902,14 @@ fn render_tagging_section(
         cx,
     );
     if vid_open {
-        for entry in video_taggers {
-            video_card = video_card.child(render_model_row(
-                entry,
-                "vid",
-                ToggleTarget::Video,
-                shell,
-                &models_dir,
-                p,
-                cx,
-            ));
-        }
+        let cards: Vec<AnyElement> = video_taggers
+            .iter()
+            .map(|entry| {
+                render_model_row(entry, "vid", ToggleTarget::Video, shell, &models_dir, p, cx)
+            })
+            .collect();
         video_card = video_card
+            .child(render_model_grid(cards))
             .child(div().h(px(1.)).my(px(2.)).bg(p.divider))
             .child(keyframes_slider_row(ts.video_keyframes, p, cx));
     }
@@ -4925,17 +4940,21 @@ fn render_tagging_section(
         cx,
     );
     if cap_open {
-        for entry in captioners {
-            caption_card = caption_card.child(render_model_row(
-                entry,
-                "cap",
-                ToggleTarget::Captioner,
-                shell,
-                &models_dir,
-                p,
-                cx,
-            ));
-        }
+        let cards: Vec<AnyElement> = captioners
+            .iter()
+            .map(|entry| {
+                render_model_row(
+                    entry,
+                    "cap",
+                    ToggleTarget::Captioner,
+                    shell,
+                    &models_dir,
+                    p,
+                    cx,
+                )
+            })
+            .collect();
+        caption_card = caption_card.child(render_model_grid(cards));
     }
 
     // 4. Audio Transcription
@@ -4968,17 +4987,21 @@ fn render_tagging_section(
         cx,
     );
     if asr_open {
-        for entry in transcribers {
-            transcribe_card = transcribe_card.child(render_model_row(
-                entry,
-                "asr",
-                ToggleTarget::Transcriber,
-                shell,
-                &models_dir,
-                p,
-                cx,
-            ));
-        }
+        let cards: Vec<AnyElement> = transcribers
+            .iter()
+            .map(|entry| {
+                render_model_row(
+                    entry,
+                    "asr",
+                    ToggleTarget::Transcriber,
+                    shell,
+                    &models_dir,
+                    p,
+                    cx,
+                )
+            })
+            .collect();
+        transcribe_card = transcribe_card.child(render_model_grid(cards));
     }
 
     // 5. Similarity
@@ -5381,9 +5404,9 @@ fn render_tagging_section(
             title: "Options & Advanced",
             count_badge: format!("{:.2} thresh", ts.general_threshold),
             subtitle: Some(if ts.write_sidecar {
-                ".txt sidecars on".to_string()
+                ".seiri.json sidecars on".to_string()
             } else {
-                ".txt sidecars off".to_string()
+                ".seiri.json sidecars off".to_string()
             }),
             notice_chip: None,
         },
@@ -5491,7 +5514,7 @@ fn render_tagging_section(
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text)
-                            .child("Save .txt tag files next to images"),
+                            .child("Save .seiri.json metadata next to media"),
                     )
                     .child(fluent_switch(
                         "st-sidecar-sw",
@@ -5500,6 +5523,41 @@ fn render_tagging_section(
                         cx.listener(|this, _, _, cx| {
                             this.settings.tagger.write_sidecar =
                                 !this.settings.tagger.write_sidecar;
+                            this.persist_settings();
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(12.))
+                    .py(px(2.))
+                    .child(
+                        v_flex()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .child("Save tag confidence scores"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .child("Stores per-tag scores in .seiri.json"),
+                            ),
+                    )
+                    .child(fluent_switch(
+                        "st-conf-sw",
+                        ts.save_tag_confidences,
+                        p,
+                        cx.listener(|this, _, _, cx| {
+                            this.settings.tagger.save_tag_confidences =
+                                !this.settings.tagger.save_tag_confidences;
                             this.persist_settings();
                             cx.notify();
                         }),
@@ -5522,27 +5580,81 @@ fn render_tagging_section(
                     .child(
                         h_flex()
                             .gap(px(6.))
+                            .flex_wrap()
+                            .items_center()
                             .child(threshold_preset_btn(
-                                "st-preset-bal",
-                                "Balanced",
-                                ThresholdPreset::Balanced,
+                                "st-preset-def",
+                                ThresholdPreset::ModelDefault.label(),
+                                ThresholdPreset::ModelDefault,
                                 p,
                                 cx,
                             ))
                             .child(threshold_preset_btn(
-                                "st-preset-pre",
-                                "Precise",
-                                ThresholdPreset::Precise,
+                                "st-preset-acc",
+                                ThresholdPreset::MoreAccurate.label(),
+                                ThresholdPreset::MoreAccurate,
                                 p,
                                 cx,
                             ))
                             .child(threshold_preset_btn(
-                                "st-preset-rec",
-                                "Recall",
-                                ThresholdPreset::Recall,
+                                "st-preset-tag",
+                                ThresholdPreset::MoreTags.label(),
+                                ThresholdPreset::MoreTags,
                                 p,
                                 cx,
-                            )),
+                            ))
+                            .children(ts.custom_presets.iter().enumerate().map(|(ix, preset)| {
+                                let preset_apply = preset.clone();
+                                h_flex()
+                                    .id(("st-cpreset", ix as u64))
+                                    .h(px(24.))
+                                    .pl(px(8.))
+                                    .pr(px(4.))
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .rounded(radius::SMALL)
+                                    .bg(p.selection)
+                                    .border(BORDER)
+                                    .border_color(p.selection_border)
+                                    .text_xs()
+                                    .text_color(p.text)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.pressed))
+                                    .child(preset.name.clone())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.tagger.general_threshold =
+                                            preset_apply.general;
+                                        this.settings.tagger.character_threshold =
+                                            preset_apply.character;
+                                        this.settings.tagger.franchise_threshold =
+                                            preset_apply.franchise;
+                                        this.settings.tagger.artist_threshold = preset_apply.artist;
+                                        this.settings.tagger.meta_threshold = preset_apply.meta;
+                                        this.persist_settings();
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .id(("st-cpreset-del", ix as u64))
+                                            .role(Role::Button)
+                                            .size(px(16.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(3.))
+                                            .text_color(p.text_secondary)
+                                            .hover(|s| s.bg(p.hover).text_color(p.text))
+                                            .child(Icon::new(IconName::X).size(px(10.)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if ix < this.settings.tagger.custom_presets.len() {
+                                                    this.settings.tagger.custom_presets.remove(ix);
+                                                    this.persist_settings();
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                            })),
                     ),
             )
             .child(
@@ -5565,11 +5677,11 @@ fn render_tagging_section(
                         cx,
                     ))
                     .child(threshold_slider_row(
-                        "Copyright",
-                        "st-th-cop",
-                        ts.copyright_threshold,
+                        "Franchise",
+                        "st-th-fran",
+                        ts.franchise_threshold,
                         p,
-                        |s, v| s.settings.tagger.copyright_threshold = v,
+                        |s, v| s.settings.tagger.franchise_threshold = v,
                         cx,
                     ))
                     .child(threshold_slider_row(
@@ -5589,6 +5701,8 @@ fn render_tagging_section(
                         cx,
                     )),
             )
+            .child(div().h(px(1.)).my(px(2.)).bg(p.divider))
+            .child(render_testing_lab(shell, &catalog, &models_dir, p, cx))
             .child(div().h(px(1.)).my(px(2.)).bg(p.divider))
             .child(
                 h_flex()
@@ -5964,13 +6078,730 @@ fn threshold_preset_btn(
             let (general_th, character_th) = first.thresholds_for_preset(preset);
             this.settings.tagger.general_threshold = general_th;
             this.settings.tagger.character_threshold = character_th;
-            this.settings.tagger.copyright_threshold = general_th;
+            this.settings.tagger.franchise_threshold = general_th;
             this.settings.tagger.artist_threshold = general_th;
             this.settings.tagger.meta_threshold = general_th;
             this.persist_settings();
             cx.notify();
         }))
         .child(label)
+}
+
+fn render_testing_lab(
+    shell: &SeiriShell,
+    catalog: &[ModelCatalogEntry],
+    models_dir: &std::path::Path,
+    p: &Palette,
+    cx: &mut Context<SeiriShell>,
+) -> AnyElement {
+    let ts = &shell.settings.tagger;
+    let st = &shell.tagger_ui;
+    let lab_th = st.lab_thresholds;
+    let installed_img_taggers: Vec<&ModelCatalogEntry> = catalog
+        .iter()
+        .filter(|m| m.is_tagger() && m.targets.image && is_model_installed(models_dir, m))
+        .collect();
+    let effective_model_ids: &[String] = if st.lab_selected_model_ids.is_empty() {
+        &ts.enabled_model_ids
+    } else {
+        &st.lab_selected_model_ids
+    };
+
+    let target_name = st
+        .lab_target_path
+        .as_ref()
+        .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()));
+    let has_target = st.lab_target_path.is_some();
+
+    let mut panel = v_flex()
+        .p(px(12.))
+        .gap(px(10.))
+        .rounded(radius::SMALL)
+        .bg(p.tile_bg)
+        .border(BORDER)
+        .border_color(p.border)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(
+                            Icon::new(IconName::SlidersHorizontal)
+                                .size(icon::XS)
+                                .text_color(p.accent),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child("Testing Lab"),
+                        ),
+                )
+                .child(small_badge("No files modified", false, p)),
+        )
+        // Target image row + Run button
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .size(px(40.))
+                                .flex_shrink_0()
+                                .rounded(radius::SMALL)
+                                .overflow_hidden()
+                                .bg(p.hover)
+                                .border(BORDER)
+                                .border_color(p.border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(if let Some(ref thumb) = st.lab_target_thumb {
+                                    img(thumb.clone())
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover)
+                                        .into_any_element()
+                                } else {
+                                    Icon::new(IconName::Image)
+                                        .size(icon::SM)
+                                        .text_color(p.text_tertiary)
+                                        .into_any_element()
+                                }),
+                        )
+                        .child(
+                            v_flex()
+                                .gap(px(3.))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if has_target {
+                                            p.text
+                                        } else {
+                                            p.text_tertiary
+                                        })
+                                        .truncate()
+                                        .max_w(px(220.))
+                                        .child(
+                                            target_name
+                                                .unwrap_or_else(|| "No image selected".to_string()),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(px(6.))
+                                        .child(action_chip(
+                                            "st-lab-use-sel",
+                                            "Use selected",
+                                            IconName::Image,
+                                            false,
+                                            p,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.use_selected_gallery_image_for_lab(cx);
+                                            }),
+                                        ))
+                                        .child(action_chip(
+                                            "st-lab-pick",
+                                            "Pick image…",
+                                            IconName::FolderOpen,
+                                            false,
+                                            p,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.pick_lab_image(cx);
+                                            }),
+                                        )),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .id("st-lab-run")
+                        .role(Role::Button)
+                        .h(px(28.))
+                        .px(px(12.))
+                        .gap(px(6.))
+                        .items_center()
+                        .rounded(radius::SMALL)
+                        .bg(if st.lab_running || !has_target {
+                            p.hover
+                        } else {
+                            p.accent
+                        })
+                        .border(BORDER)
+                        .border_color(if st.lab_running || !has_target {
+                            p.border
+                        } else {
+                            p.accent
+                        })
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if st.lab_running || !has_target {
+                            p.text_tertiary
+                        } else {
+                            p.accent_text
+                        })
+                        .when(!st.lab_running && has_target, |d| {
+                            d.cursor_pointer().hover(|s| s.opacity(0.92)).on_click(
+                                cx.listener(|this, _, _, cx| this.run_testing_lab_tag(cx)),
+                            )
+                        })
+                        .child(Icon::new(IconName::Sparkles).size(icon::XS))
+                        .child(if st.lab_running {
+                            "Running…"
+                        } else {
+                            "Run test"
+                        }),
+                ),
+        );
+
+    // Installed model selector pills
+    if !installed_img_taggers.is_empty() {
+        panel = panel.child(
+            h_flex()
+                .gap(px(6.))
+                .flex_wrap()
+                .items_center()
+                .child(div().text_xs().text_color(p.text_tertiary).child("Models:"))
+                .children(installed_img_taggers.into_iter().map(|entry| {
+                    let id_str = entry.id.clone();
+                    let active = effective_model_ids
+                        .iter()
+                        .any(|m| m.eq_ignore_ascii_case(&id_str));
+                    choice_pill(
+                        ("st-lab-mdl", seahash_str(&id_str)),
+                        entry.display_name.clone(),
+                        active,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            if this.tagger_ui.lab_selected_model_ids.is_empty() {
+                                this.tagger_ui.lab_selected_model_ids =
+                                    this.settings.tagger.enabled_model_ids.clone();
+                            }
+                            if let Some(pos) = this
+                                .tagger_ui
+                                .lab_selected_model_ids
+                                .iter()
+                                .position(|x| x.eq_ignore_ascii_case(&id_str))
+                            {
+                                this.tagger_ui.lab_selected_model_ids.remove(pos);
+                            } else {
+                                this.tagger_ui.lab_selected_model_ids.push(id_str.clone());
+                            }
+                            cx.notify();
+                        }),
+                    )
+                })),
+        );
+    }
+
+    if let Some(ref err) = st.lab_error {
+        panel = panel.child(
+            div()
+                .px(px(8.))
+                .py(px(5.))
+                .rounded(radius::SMALL)
+                .bg(gpui::hsla(0.0, 0.72, 0.50, 0.14))
+                .border(BORDER)
+                .border_color(gpui::hsla(0.0, 0.72, 0.55, 0.45))
+                .text_xs()
+                .text_color(gpui::hsla(0.0, 0.80, 0.72, 1.0))
+                .child(err.clone()),
+        );
+    }
+
+    // Lab preset buttons + independent sliders
+    let lab_preset_btn =
+        |id: &'static str, preset: ThresholdPreset, cx: &mut Context<SeiriShell>| {
+            h_flex()
+                .id(id)
+                .role(Role::Button)
+                .h(px(22.))
+                .px(px(8.))
+                .items_center()
+                .rounded(radius::SMALL)
+                .bg(p.hover)
+                .border(BORDER)
+                .border_color(p.border)
+                .text_xs()
+                .text_color(p.text)
+                .cursor_pointer()
+                .hover(|s| s.bg(p.pressed))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let cat = merged_catalog(&this.settings.tagger.custom_models);
+                    let first_id = this
+                        .tagger_ui
+                        .lab_selected_model_ids
+                        .first()
+                        .or_else(|| this.settings.tagger.enabled_model_ids.first());
+                    let first = first_id
+                        .and_then(|id| cat.iter().find(|m| m.id.eq_ignore_ascii_case(id)))
+                        .unwrap_or(&cat[1]);
+                    let (gen_th, chr_th) = first.thresholds_for_preset(preset);
+                    this.tagger_ui.lab_thresholds = TagThresholdConfig {
+                        general: gen_th,
+                        character: chr_th,
+                        franchise: gen_th,
+                        artist: gen_th,
+                        meta: gen_th,
+                        max_tags: this.tagger_ui.lab_thresholds.max_tags,
+                    };
+                    cx.notify();
+                }))
+                .child(preset.label())
+        };
+
+    panel = panel
+        .child(div().h(px(1.)).bg(p.divider))
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_secondary)
+                        .child("Lab sliders (live filter)"),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(5.))
+                        .flex_wrap()
+                        .child(lab_preset_btn(
+                            "st-lab-pre-def",
+                            ThresholdPreset::ModelDefault,
+                            cx,
+                        ))
+                        .child(lab_preset_btn(
+                            "st-lab-pre-acc",
+                            ThresholdPreset::MoreAccurate,
+                            cx,
+                        ))
+                        .child(lab_preset_btn(
+                            "st-lab-pre-tag",
+                            ThresholdPreset::MoreTags,
+                            cx,
+                        ))
+                        .children(ts.custom_presets.iter().enumerate().map(|(ix, preset)| {
+                            let pa = preset.clone();
+                            h_flex()
+                                .id(("st-lab-cpreset", ix as u64))
+                                .role(Role::Button)
+                                .h(px(22.))
+                                .px(px(8.))
+                                .items_center()
+                                .rounded(radius::SMALL)
+                                .bg(p.selection)
+                                .border(BORDER)
+                                .border_color(p.selection_border)
+                                .text_xs()
+                                .text_color(p.text)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.pressed))
+                                .child(preset.name.clone())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.tagger_ui.lab_thresholds = TagThresholdConfig {
+                                        general: pa.general,
+                                        character: pa.character,
+                                        franchise: pa.franchise,
+                                        artist: pa.artist,
+                                        meta: pa.meta,
+                                        max_tags: this.tagger_ui.lab_thresholds.max_tags,
+                                    };
+                                    cx.notify();
+                                }))
+                        })),
+                ),
+        )
+        .child(
+            v_flex()
+                .gap(px(3.))
+                .child(lab_threshold_slider(
+                    "General",
+                    "st-lth-gen",
+                    lab_th.general,
+                    p,
+                    |s, v| s.tagger_ui.lab_thresholds.general = v,
+                    cx,
+                ))
+                .child(lab_threshold_slider(
+                    "Character",
+                    "st-lth-chr",
+                    lab_th.character,
+                    p,
+                    |s, v| s.tagger_ui.lab_thresholds.character = v,
+                    cx,
+                ))
+                .child(lab_threshold_slider(
+                    "Franchise",
+                    "st-lth-fran",
+                    lab_th.franchise,
+                    p,
+                    |s, v| s.tagger_ui.lab_thresholds.franchise = v,
+                    cx,
+                ))
+                .child(lab_threshold_slider(
+                    "Artist",
+                    "st-lth-art",
+                    lab_th.artist,
+                    p,
+                    |s, v| s.tagger_ui.lab_thresholds.artist = v,
+                    cx,
+                ))
+                .child(lab_threshold_slider(
+                    "Meta",
+                    "st-lth-met",
+                    lab_th.meta,
+                    p,
+                    |s, v| s.tagger_ui.lab_thresholds.meta = v,
+                    cx,
+                )),
+        )
+        // Apply to defaults + Save as preset
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(action_chip(
+                    "st-lab-apply",
+                    "Apply to defaults",
+                    IconName::Check,
+                    false,
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        let l = this.tagger_ui.lab_thresholds;
+                        this.settings.tagger.general_threshold = l.general;
+                        this.settings.tagger.character_threshold = l.character;
+                        this.settings.tagger.franchise_threshold = l.franchise;
+                        this.settings.tagger.artist_threshold = l.artist;
+                        this.settings.tagger.meta_threshold = l.meta;
+                        this.persist_settings();
+                        this.status_notice =
+                            Some("Applied Testing Lab thresholds to defaults.".to_string());
+                        cx.notify();
+                    }),
+                ))
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(
+                            div().w(px(150.)).child(
+                                Input::new(&st.lab_preset_name_input, accent_input_menu)
+                                    .filled(px(26.), p.hover),
+                            ),
+                        )
+                        .child(action_chip(
+                            "st-lab-save-preset",
+                            "Save as preset",
+                            IconName::Save,
+                            false,
+                            p,
+                            cx.listener(|this, _, window, cx| {
+                                let name = this
+                                    .tagger_ui
+                                    .lab_preset_name_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_string();
+                                if name.is_empty() {
+                                    this.tagger_ui.lab_error =
+                                        Some("Enter a preset name before saving.".to_string());
+                                    cx.notify();
+                                    return;
+                                }
+                                let l = this.tagger_ui.lab_thresholds;
+                                let preset = CustomThresholdPreset {
+                                    name: name.clone(),
+                                    general: l.general,
+                                    character: l.character,
+                                    franchise: l.franchise,
+                                    artist: l.artist,
+                                    meta: l.meta,
+                                };
+                                if let Some(existing) = this
+                                    .settings
+                                    .tagger
+                                    .custom_presets
+                                    .iter_mut()
+                                    .find(|p| p.name.eq_ignore_ascii_case(&name))
+                                {
+                                    *existing = preset;
+                                } else {
+                                    this.settings.tagger.custom_presets.push(preset);
+                                }
+                                this.tagger_ui
+                                    .lab_preset_name_input
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                                this.tagger_ui.lab_error = None;
+                                this.persist_settings();
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        );
+
+    // Live grouped results
+    if let Some(ref result) = st.lab_result {
+        let included_count = result
+            .tags
+            .iter()
+            .filter(|t| t.score >= lab_th.threshold_for(t.category))
+            .count();
+        let total_count = result.tags.len();
+        let rating_txt = result
+            .rating
+            .as_ref()
+            .map_or("Rating: none".to_string(), |r| {
+                format!("Rating: {} ({:.2})", r.name, r.score)
+            });
+        let show_excluded = st.lab_show_excluded;
+
+        let mut results_col = v_flex()
+            .pt(px(6.))
+            .gap(px(8.))
+            .border_t(BORDER)
+            .border_color(p.divider)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .flex_wrap()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(format!("{included_count} / {total_count} tags")),
+                            )
+                            .child(div().text_color(p.text_secondary).child(rating_txt))
+                            .child(div().text_color(p.text_tertiary).child(format!(
+                                "{} • {} • {} ms",
+                                result.model_ids.join(", "),
+                                result.provider,
+                                result.elapsed_ms
+                            ))),
+                    )
+                    .child(choice_pill(
+                        "st-lab-toggle-excl",
+                        if show_excluded {
+                            "Hide below threshold"
+                        } else {
+                            "Show below threshold"
+                        },
+                        show_excluded,
+                        p,
+                        cx.listener(|this, _, _, cx| {
+                            this.tagger_ui.lab_show_excluded = !this.tagger_ui.lab_show_excluded;
+                            cx.notify();
+                        }),
+                    )),
+            );
+
+        for cat in [
+            TagCategory::Character,
+            TagCategory::Franchise,
+            TagCategory::Artist,
+            TagCategory::General,
+            TagCategory::Meta,
+        ] {
+            let th = lab_th.threshold_for(cat);
+            let mut cat_tags: Vec<&seiri_tagger::labels::ModelScoredTag> = result
+                .tags
+                .iter()
+                .filter(|t| t.category == cat && (show_excluded || t.score >= th))
+                .collect();
+            if cat_tags.is_empty() {
+                continue;
+            }
+            cat_tags.sort_by(|a, b| b.score.total_cmp(&a.score));
+            let cat_included = cat_tags.iter().filter(|t| t.score >= th).count();
+            let (tint_bg, tint_border, tint_fg) = chip_tint(cat, &shell.settings.gallery, p);
+            let chips = h_flex()
+                .gap(px(4.))
+                .flex_wrap()
+                .children(cat_tags.into_iter().map(|t| {
+                    let included = t.score >= th;
+                    let text = format!("{} {:.2}", t.name, t.score);
+                    if included {
+                        div()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(radius::SMALL)
+                            .bg(tint_bg)
+                            .border(BORDER)
+                            .border_color(tint_border)
+                            .text_xs()
+                            .text_color(tint_fg)
+                            .child(text)
+                    } else {
+                        div()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(radius::SMALL)
+                            .bg(gpui::transparent_black())
+                            .border(BORDER)
+                            .border_dashed()
+                            .border_color(p.border)
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .opacity(0.75)
+                            .child(text)
+                    }
+                }));
+            results_col = results_col.child(
+                v_flex()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child(format!("{} ({cat_included})", cat.label())),
+                    )
+                    .child(chips),
+            );
+        }
+
+        panel = panel.child(results_col);
+    }
+
+    panel.into_any_element()
+}
+
+fn lab_threshold_slider(
+    label: &'static str,
+    id_prefix: &'static str,
+    value: f32,
+    p: &Palette,
+    set_fn: fn(&mut SeiriShell, f32),
+    cx: &mut Context<SeiriShell>,
+) -> impl IntoElement {
+    let clamped = value.clamp(0.05, 0.95);
+    let frac = ((clamped - 0.05) / 0.90).clamp(0.0, 1.0);
+    let track_bounds = std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::default()));
+    let track_paint = track_bounds.clone();
+    h_flex()
+        .gap(px(8.))
+        .items_center()
+        .child(
+            div()
+                .w(px(76.))
+                .text_xs()
+                .text_color(p.text_secondary)
+                .child(label),
+        )
+        .child(
+            div()
+                .id((id_prefix, 1u64))
+                .px(px(6.))
+                .py(px(1.))
+                .rounded(radius::SMALL)
+                .bg(p.hover)
+                .text_xs()
+                .text_color(p.text)
+                .cursor_pointer()
+                .child("−")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let next = ((clamped - 0.01) * 100.0).round() / 100.0;
+                    set_fn(this, next.clamp(0.05, 0.95));
+                    cx.notify();
+                })),
+        )
+        .child(
+            div()
+                .id((id_prefix, 3u64))
+                .relative()
+                .w(px(220.))
+                .h(px(14.))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        let b = track_bounds.get();
+                        if f32::from(b.size.width) > 1.0 {
+                            let t = ((f32::from(ev.position.x - b.left()))
+                                / f32::from(b.size.width))
+                            .clamp(0.0, 1.0);
+                            let raw = 0.05 + t * 0.90;
+                            let next = ((raw * 100.0).round() / 100.0).clamp(0.05, 0.95);
+                            set_fn(this, next);
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(5.))
+                        .rounded_full()
+                        .bg(p.hover)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(frac))
+                                .rounded_full()
+                                .bg(p.accent),
+                        ),
+                )
+                .child(
+                    canvas(move |b, _, _| track_paint.set(b), |_, _, _, _| {})
+                        .absolute()
+                        .inset_0(),
+                ),
+        )
+        .child(
+            div()
+                .id((id_prefix, 2u64))
+                .px(px(6.))
+                .py(px(1.))
+                .rounded(radius::SMALL)
+                .bg(p.hover)
+                .text_xs()
+                .text_color(p.text)
+                .cursor_pointer()
+                .child("+")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let next = ((clamped + 0.01) * 100.0).round() / 100.0;
+                    set_fn(this, next.clamp(0.05, 0.95));
+                    cx.notify();
+                })),
+        )
+        .child(
+            div()
+                .w(px(36.))
+                .text_xs()
+                .text_color(p.text)
+                .child(format!("{clamped:.2}")),
+        )
 }
 
 fn threshold_slider_row(
@@ -7355,7 +8186,7 @@ mod tests {
         );
 
         let mut order = vec![
-            TagCategory::Copyright,
+            TagCategory::Franchise,
             TagCategory::Character,
             TagCategory::Artist,
         ];
@@ -7364,7 +8195,7 @@ mod tests {
             order,
             vec![
                 TagCategory::Artist,
-                TagCategory::Copyright,
+                TagCategory::Franchise,
                 TagCategory::Character,
             ]
         );

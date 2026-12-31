@@ -319,11 +319,30 @@ impl WorkerSupervisor {
         media_kind: TagMediaKind,
         cancel: &AtomicBool,
     ) -> Result<WorkerTagOutput, WorkerCallError> {
+        self.tag_item_with_overrides(id, path, media_kind, None, None, cancel)
+    }
+
+    /// Tag one image or video file with optional low-confidence / max-tags overrides (Testing Lab).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerCallError`] on failure, crash, timeout, or cancellation.
+    pub fn tag_item_with_overrides(
+        &mut self,
+        id: &str,
+        path: &Path,
+        media_kind: TagMediaKind,
+        min_confidence_override: Option<f32>,
+        max_tags_override: Option<usize>,
+        cancel: &AtomicBool,
+    ) -> Result<WorkerTagOutput, WorkerCallError> {
         match self.send_and_await(
             &WorkerRequest::Tag {
                 id: id.to_string(),
                 path: path.to_path_buf(),
                 media_kind,
+                min_confidence_override,
+                max_tags_override,
             },
             id,
             cancel,

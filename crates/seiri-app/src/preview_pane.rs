@@ -1835,7 +1835,7 @@ pub(crate) fn default_settings_preview_tags() -> Vec<TagLink> {
         confidence: None,
     };
     vec![
-        mk("original", TagCategory::Copyright),
+        mk("original", TagCategory::Franchise),
         mk("Ako", TagCategory::Artist),
         mk("1other", TagCategory::General),
         mk("grey background", TagCategory::General),
@@ -1976,7 +1976,7 @@ fn render_tag_input_editor(
     let cat_cycle = [
         TagCategory::General,
         TagCategory::Character,
-        TagCategory::Copyright,
+        TagCategory::Franchise,
         TagCategory::Artist,
         TagCategory::Meta,
         TagCategory::Rating,
@@ -2018,7 +2018,7 @@ fn render_tag_input_editor(
                 .child(match active_cat {
                     TagCategory::General => "gen",
                     TagCategory::Artist => "art",
-                    TagCategory::Copyright => "copy",
+                    TagCategory::Franchise => "fran",
                     TagCategory::Character => "char",
                     TagCategory::Meta => "meta",
                     TagCategory::Rating => "rate",
@@ -2740,7 +2740,7 @@ mod tests {
     fn inspector_tag_draft_tracks_add_remove_rating_dirty_and_reset() {
         let orig = vec![
             mk_tag("solo", TagCategory::General, TagSource::Model),
-            mk_tag("original", TagCategory::Copyright, TagSource::Sidecar),
+            mk_tag("original", TagCategory::Franchise, TagSource::Sidecar),
         ];
         let mut draft = InspectorTagDraft::new(vec![2, 1, 2], Some(Some("general")), &orig);
         assert_eq!(draft.target_ids, vec![1, 2]);
@@ -2777,7 +2777,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                ("original", TagCategory::Copyright),
+                ("original", TagCategory::Franchise),
                 ("Ako", TagCategory::Artist),
                 ("1other", TagCategory::General),
                 ("grey background", TagCategory::General),

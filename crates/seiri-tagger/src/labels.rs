@@ -25,7 +25,7 @@ pub struct ModelTag {
 pub struct TagThresholdConfig {
     pub general: f32,
     pub character: f32,
-    pub copyright: f32,
+    pub franchise: f32,
     pub artist: f32,
     pub meta: f32,
     pub max_tags: usize,
@@ -36,7 +36,7 @@ impl Default for TagThresholdConfig {
         Self {
             general: 0.35,
             character: 0.85,
-            copyright: 0.35,
+            franchise: 0.35,
             artist: 0.35,
             meta: 0.35,
             max_tags: 128,
@@ -50,7 +50,7 @@ impl TagThresholdConfig {
         match category {
             TagCategory::General => self.general,
             TagCategory::Character => self.character,
-            TagCategory::Copyright => self.copyright,
+            TagCategory::Franchise => self.franchise,
             TagCategory::Artist => self.artist,
             TagCategory::Meta => self.meta,
             TagCategory::Rating => 0.0,
@@ -95,11 +95,12 @@ impl From<&ModelScoredTag> for ScoredTag {
 }
 
 /// Map Danbooru numeric CSV category code (`0,1,3,4,5,9`) to [`TagCategory`].
+/// Models emit code `3` ("copyright"), which Seiri stores and displays as [`TagCategory::Franchise`].
 #[must_use]
 pub fn danbooru_code_to_category(code: i64) -> TagCategory {
     match code {
         1 => TagCategory::Artist,
-        3 => TagCategory::Copyright,
+        3 => TagCategory::Franchise,
         4 => TagCategory::Character,
         5 => TagCategory::Meta,
         9 => TagCategory::Rating,
@@ -307,8 +308,10 @@ pub fn parse_config_json_tags(json: &str) -> Result<Vec<ModelTag>, TaggerError> 
 fn map_config_category(raw: &str) -> TagCategory {
     match raw.trim().to_ascii_lowercase().as_str() {
         "character" => TagCategory::Character,
-        "copyright" => TagCategory::Copyright,
-        "artist" => TagCategory::Artist,
+        // Models call it "copyright"; Seiri stores and displays it as Franchise.
+        "copyright" | "franchise" => TagCategory::Franchise,
+        // PixAI v1.0 emits 4,917 style tags under "style"; always map them to Artist.
+        "artist" | "style" => TagCategory::Artist,
         "meta" => TagCategory::Meta,
         "rating" => TagCategory::Rating,
         _ => TagCategory::General,
@@ -333,6 +336,18 @@ pub fn scores_to_tag_result(
     scores: &[f32],
     vocabulary: &[ModelTag],
     thresholds: TagThresholdConfig,
+) -> TagResult {
+    scores_to_tag_result_with_cap(model_id, scores, vocabulary, thresholds, 128)
+}
+
+/// Like [`scores_to_tag_result`], but allows a higher hard cap (e.g. Testing Lab sweeps up to `512`).
+#[must_use]
+pub fn scores_to_tag_result_with_cap(
+    model_id: &str,
+    scores: &[f32],
+    vocabulary: &[ModelTag],
+    thresholds: TagThresholdConfig,
+    hard_cap: usize,
 ) -> TagResult {
     let mut rating: Option<RatingScore> = None;
     let mut kept = Vec::new();
@@ -361,13 +376,14 @@ pub fn scores_to_tag_result(
             model_id: Some(model_id.to_string()),
         });
     }
-    cap_tag_result(
+    cap_tag_result_with_cap(
         TagResult {
             model_id: model_id.to_string(),
             rating,
             tags: kept,
         },
         thresholds.max_tags,
+        hard_cap,
     )
 }
 
@@ -445,13 +461,14 @@ pub fn union_max_tag_results(results: &[TagResult], max_tags: usize) -> TagResul
         }
     }
 
-    cap_tag_result(
+    cap_tag_result_with_cap(
         TagResult {
             model_id: model_ids.join("+"),
             rating: best_rating,
             tags: by_name.into_values().collect(),
         },
         max_tags,
+        max_tags.max(128),
     )
 }
 
@@ -505,20 +522,31 @@ pub fn merge_video_frame_results(frame_results: &[TagResult], max_tags: usize) -
         .filter_map(|(count, tag)| (count >= min_frames).then_some(tag))
         .collect();
 
-    cap_tag_result(
+    cap_tag_result_with_cap(
         TagResult {
             model_id: model_ids.join("+"),
             rating: best_rating,
             tags,
         },
         max_tags,
+        max_tags.max(128),
     )
 }
 
 /// Sort tags descending by score (breaking ties deterministically by name) and clamp to `[1, 128]`.
 #[must_use]
-pub fn cap_tag_result(mut result: TagResult, max_tags: usize) -> TagResult {
-    let cap = max_tags.clamp(1, 128);
+pub fn cap_tag_result(result: TagResult, max_tags: usize) -> TagResult {
+    cap_tag_result_with_cap(result, max_tags, 128)
+}
+
+/// Sort tags descending by score (breaking ties deterministically by name) and clamp to `[1, hard_cap]`.
+#[must_use]
+pub fn cap_tag_result_with_cap(
+    mut result: TagResult,
+    max_tags: usize,
+    hard_cap: usize,
+) -> TagResult {
+    let cap = max_tags.clamp(1, hard_cap.max(1));
     result.tags.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
@@ -575,11 +603,11 @@ mod tests {
         assert_eq!(parsed[0].category, TagCategory::Rating);
         assert_eq!(parsed[1].name, "hatsune miku");
         assert_eq!(parsed[1].category, TagCategory::Character);
-        assert_eq!(parsed[3].category, TagCategory::Copyright);
+        assert_eq!(parsed[3].category, TagCategory::Franchise);
 
         let cfg = r#"{
-          "tags": ["rating:e", "rem_(re:zero)", "blue_hair", "crying_artist", "highres"],
-          "tags_split": [["rating", 1], ["character", 1], ["general", 1], ["artist", 1], ["meta", 1]]
+          "tags": ["rating:e", "rem_(re:zero)", "blue_hair", "watercolor_style", "highres"],
+          "tags_split": [["rating", 1], ["character", 1], ["general", 1], ["style", 1], ["meta", 1]]
         }"#;
         let cfg_tags = parse_config_json_tags(cfg).unwrap();
         assert_eq!(cfg_tags[0].name, "explicit");

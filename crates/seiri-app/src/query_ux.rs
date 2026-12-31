@@ -71,7 +71,7 @@ pub fn extract_tag_draft(input: &str) -> Option<TagDraft> {
     let (category, body) = if let Some((cat_raw, body)) = rest.split_once(':') {
         let parsed = match cat_raw.to_ascii_lowercase().as_str() {
             "artist" => Some(TagCategory::Artist),
-            "copyright" | "series" => Some(TagCategory::Copyright),
+            "franchise" | "series" => Some(TagCategory::Franchise),
             "character" | "char" => Some(TagCategory::Character),
             "meta" => Some(TagCategory::Meta),
             "general" => Some(TagCategory::General),
@@ -243,7 +243,7 @@ pub fn extract_active_token(input: &str) -> Option<ActiveToken> {
             let cat_lower = cat_raw.to_ascii_lowercase();
             let parsed = match cat_lower.as_str() {
                 "artist" => Some(TagCategory::Artist),
-                "copyright" | "series" => Some(TagCategory::Copyright),
+                "franchise" | "series" => Some(TagCategory::Franchise),
                 "character" | "char" => Some(TagCategory::Character),
                 "meta" => Some(TagCategory::Meta),
                 "general" => Some(TagCategory::General),

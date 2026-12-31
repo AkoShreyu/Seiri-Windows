@@ -59,7 +59,7 @@ pub(crate) fn render_tags_explorer(
         (None, "All"),
         (Some(TagCategory::General), "General"),
         (Some(TagCategory::Character), "Character"),
-        (Some(TagCategory::Copyright), "Copyright"),
+        (Some(TagCategory::Franchise), "Franchise"),
         (Some(TagCategory::Artist), "Artist"),
         (Some(TagCategory::Meta), "Meta"),
         (Some(TagCategory::Rating), "Rating"),

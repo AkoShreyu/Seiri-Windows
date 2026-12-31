@@ -21,9 +21,7 @@ use seiri_db::{
     CaptionKind, FolderDirectoryTree, FolderRecord, MediaCaptionRecord, SmartAlbumSummary,
     TagExplorerRow, TagLink, TagSuggestion,
 };
-use seiri_media::{
-    ConfirmedPermanent, DeleteMode, ScanPhase, ScanProgress, SidecarTag, decode_preview_frames,
-};
+use seiri_media::{ConfirmedPermanent, DeleteMode, ScanPhase, ScanProgress, decode_preview_frames};
 use seiri_ui::input::{Input, InputEvent, InputState};
 use seiri_ui::scrollbar::{Scrollbar, ScrollbarMode};
 use seiri_ui::tokens::{BORDER, icon, radius, space, typography};
@@ -48,13 +46,13 @@ use seiri_app::gallery_layout::{
 use seiri_app::library::{
     InspectorData, LibrarySnapshot, SnapshotReuse, WatcherPool, abs_path_for, add_manual_tags,
     apply_inspector_tag_edits, batch_remove_all_tags, batch_remove_manual_tags,
-    check_media_embedding, copy_media_paths, copy_paths_as_text, delete_item_caption_or_transcript,
-    delete_media_items, ensure_clip_embedding_for_item, export_media_sidecar, load_common_tags,
-    load_folder_trees, load_item_inspector, normalize_root_key, open_media_file, query_snapshot,
-    read_media_sidecar, reconcile_roots_with_folders, remove_folder_from_db, remove_item_tag,
-    rescan_roots_with_progress, reuse_snapshot, reveal_media_file, save_item_caption_or_transcript,
-    set_items_rating, set_media_favorite, share_smart_albums, suggest_query_tags,
-    sync_sidecars_for_media_ids,
+    check_media_embedding, clear_media_tags_and_seiri, copy_media_paths, copy_paths_as_text,
+    delete_item_caption_or_transcript, delete_media_items, ensure_clip_embedding_for_item,
+    load_common_tags, load_folder_trees, load_item_inspector, normalize_root_key, open_media_file,
+    query_snapshot, read_media_seiri_json, reconcile_roots_with_folders, remove_folder_from_db,
+    remove_item_tag, rescan_roots_with_progress, reuse_snapshot, reveal_media_file,
+    save_item_caption_or_transcript, set_items_rating, set_media_favorite, share_smart_albums,
+    suggest_query_tags, sync_manual_edit_to_seiri_for_ids,
 };
 use seiri_app::query_ux::{
     QueryValidation, SearchChipPolarity, SearchTagChip, extract_tag_draft, remove_search_chip,
@@ -69,7 +67,7 @@ use seiri_app::thumb_cache::rgba_to_bgra;
 pub(crate) fn category_color(category: TagCategory, p: &Palette) -> gpui::Hsla {
     match category {
         TagCategory::Artist => hsla(0.02, 0.78, 0.64, 1.0),
-        TagCategory::Copyright => hsla(0.78, 0.66, 0.68, 1.0),
+        TagCategory::Franchise => hsla(0.78, 0.66, 0.68, 1.0),
         TagCategory::Character => hsla(0.36, 0.62, 0.56, 1.0),
         TagCategory::Meta => hsla(0.11, 0.80, 0.62, 1.0),
         TagCategory::Rating => hsla(0.92, 0.70, 0.64, 1.0),
@@ -207,6 +205,10 @@ pub(crate) struct ConfirmPermanentDelete {
     pub items: Vec<(i64, PathBuf)>,
 }
 
+pub(crate) struct ConfirmClearTags {
+    pub items: Vec<(i64, PathBuf)>,
+}
+
 #[derive(Clone)]
 pub(crate) struct MarqueeState {
     pub origin_local: Point<Pixels>,
@@ -311,9 +313,9 @@ pub struct SeiriShell {
     pub(crate) open_menu: Option<OpenMenu>,
     pub(crate) open_popover: Option<ToolbarPopover>,
     pub(crate) confirm_delete: Option<ConfirmPermanentDelete>,
+    pub(crate) confirm_clear_tags: Option<ConfirmClearTags>,
     pub(crate) shortcuts_open: bool,
     applied_frame_dark: Option<(bool, gpui::WindowAppearance)>,
-    pub(crate) preview_sidecar: Option<(i64, PathBuf, Vec<SidecarTag>)>,
     pub(crate) preview_inspector: Option<(i64, InspectorData)>,
     pub(crate) preview_common_tags: Option<(Vec<i64>, Vec<TagLink>)>,
     pub(crate) preview_image: Option<(i64, Arc<RenderImage>)>,
@@ -618,7 +620,15 @@ impl SeiriShell {
             settings_cache_advanced_open: false,
             settings_tagger_advanced_open: false,
             settings_folder_info_root: None,
-            settings_tagger_collapsed: HashSet::new(),
+            settings_tagger_collapsed: HashSet::from([
+                "image",
+                "video",
+                "caption",
+                "transcribe",
+                "similarity",
+                "runtimes",
+                "options",
+            ]),
             settings_runtime_notice_sections: HashSet::new(),
             settings_bridge_jobs_open: false,
             settings_pending_theme: None,
@@ -665,9 +675,9 @@ impl SeiriShell {
             open_menu: None,
             open_popover: None,
             confirm_delete: None,
+            confirm_clear_tags: None,
             shortcuts_open: false,
             applied_frame_dark: Some((initial_dark, window.appearance())),
-            preview_sidecar: None,
             preview_inspector: None,
             preview_common_tags: None,
             preview_image: None,
@@ -1993,7 +2003,6 @@ impl SeiriShell {
     pub(crate) fn refresh_preview_sidecar(&mut self, cx: &mut Context<Self>) {
         let sel_count = self.current_tab().selected_ids.len();
         if sel_count == 0 {
-            self.preview_sidecar = None;
             self.preview_inspector = None;
             self.preview_common_tags = None;
             self.preview_add_tag_open = false;
@@ -2007,7 +2016,6 @@ impl SeiriShell {
             return;
         }
         if sel_count > 1 {
-            self.preview_sidecar = None;
             self.preview_inspector = None;
             self.preview_caption_editing = None;
             self.preview_caption_lang = None;
@@ -2048,7 +2056,6 @@ impl SeiriShell {
         }
         self.preview_common_tags = None;
         let Some(item) = self.primary_selected_item().cloned() else {
-            self.preview_sidecar = None;
             self.preview_inspector = None;
             self.drop_preview_image(cx);
             video_host::hide_immediate();
@@ -2056,7 +2063,6 @@ impl SeiriShell {
             return;
         };
         let Some(path) = abs_path_for(&item, &self.snapshot.folder_roots) else {
-            self.preview_sidecar = None;
             self.preview_inspector = None;
             self.drop_preview_image(cx);
             video_host::hide_immediate();
@@ -2101,10 +2107,6 @@ impl SeiriShell {
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 if let Ok(data) = insp {
-                    shell.preview_sidecar = data
-                        .sidecar
-                        .as_ref()
-                        .map(|(p, t)| (media_id, p.clone(), t.clone()));
                     shell.preview_inspector = Some((media_id, data));
                     cx.notify();
                 }
@@ -2298,6 +2300,7 @@ impl SeiriShell {
         self.open_menu.is_some()
             || self.open_popover.is_some()
             || self.confirm_delete.is_some()
+            || self.confirm_clear_tags.is_some()
             || self.shortcuts_open
     }
 
@@ -2532,7 +2535,13 @@ impl SeiriShell {
                 .background_spawn(async move {
                     add_manual_tags(&db_path, &media_ids, &tag_name, category)?;
                     if write_sidecar {
-                        let _ = sync_sidecars_for_media_ids(&db_path, &media_ids);
+                        let _ = sync_manual_edit_to_seiri_for_ids(
+                            &db_path,
+                            &media_ids,
+                            &[(tag_name, category)],
+                            &[],
+                            None,
+                        );
                     }
                     Ok::<(), String>(())
                 })
@@ -2695,7 +2704,13 @@ impl SeiriShell {
                 .background_spawn(async move {
                     let removed = batch_remove_manual_tags(&db_path, &media_ids, &trimmed)?;
                     if write_sidecar && removed > 0 {
-                        let _ = sync_sidecars_for_media_ids(&db_path, &media_ids);
+                        let _ = sync_manual_edit_to_seiri_for_ids(
+                            &db_path,
+                            &media_ids,
+                            &[],
+                            &[trimmed],
+                            None,
+                        );
                     }
                     Ok::<usize, String>(removed)
                 })
@@ -2727,7 +2742,13 @@ impl SeiriShell {
                 .background_spawn(async move {
                     let removed = batch_remove_all_tags(&db_path, &media_ids, &name)?;
                     if write_sidecar && removed > 0 {
-                        let _ = sync_sidecars_for_media_ids(&db_path, &media_ids);
+                        let _ = sync_manual_edit_to_seiri_for_ids(
+                            &db_path,
+                            &media_ids,
+                            &[],
+                            &[name],
+                            None,
+                        );
                     }
                     Ok::<usize, String>(removed)
                 })
@@ -2758,7 +2779,13 @@ impl SeiriShell {
                 .background_spawn(async move {
                     let removed = remove_item_tag(&db_path, media_id, &name, source)?;
                     if write_sidecar && removed {
-                        let _ = sync_sidecars_for_media_ids(&db_path, &[media_id]);
+                        let _ = sync_manual_edit_to_seiri_for_ids(
+                            &db_path,
+                            &[media_id],
+                            &[],
+                            &[name],
+                            None,
+                        );
                     }
                     Ok::<bool, String>(removed)
                 })
@@ -2788,7 +2815,13 @@ impl SeiriShell {
                 .background_spawn(async move {
                     set_items_rating(&db_path, &media_ids, rating.as_deref())?;
                     if write_sidecar {
-                        let _ = sync_sidecars_for_media_ids(&db_path, &media_ids);
+                        let _ = sync_manual_edit_to_seiri_for_ids(
+                            &db_path,
+                            &media_ids,
+                            &[],
+                            &[],
+                            Some(rating.as_deref()),
+                        );
                     }
                     Ok::<(), String>(())
                 })
@@ -3059,29 +3092,47 @@ impl SeiriShell {
             ));
         }
 
-        if let (Some(id), Some(path)) = (single_id, single_path) {
-            let e_read = entity.clone();
-            let p_read = path.clone();
+        if let Some(path) = single_path {
+            let e_copy = entity.clone();
+            let p_copy = path.clone();
             items.push(MenuItem::action(
-                "Inspect Sidecar (.txt)",
-                Some(IconName::FileText),
+                "Copy JSON",
+                Some(IconName::ClipboardCopy),
                 move |_, cx| {
-                    let _ = e_read.update(cx, |shell, cx| {
-                        shell.inspect_sidecar(id, p_read.clone(), cx)
+                    let _ = e_copy.update(cx, |shell, cx| {
+                        shell.run_copy_json_sidecar(p_copy.clone(), cx);
                     });
                 },
             ));
-            let e_write = entity.clone();
+            let e_open = entity.clone();
             items.push(MenuItem::action(
-                "Write Sidecar (.txt)",
-                Some(IconName::Save),
+                "Open JSON",
+                Some(IconName::FileCode),
                 move |_, cx| {
-                    let _ = e_write.update(cx, |shell, cx| {
-                        shell.write_sidecar_file(id, path.clone(), cx)
+                    let _ = e_open.update(cx, |shell, cx| {
+                        shell.run_open_json_sidecar(path.clone(), cx);
                     });
                 },
             ));
         }
+
+        let e_clear = entity.clone();
+        let clear_items = pairs.clone();
+        items.push(
+            MenuItem::action(
+                format!("Clear tags ({})", clear_items.len()),
+                Some(IconName::Eraser),
+                move |_, cx| {
+                    let _ = e_clear.update(cx, |shell, cx| {
+                        shell.confirm_clear_tags = Some(ConfirmClearTags {
+                            items: clear_items.clone(),
+                        });
+                        cx.notify();
+                    });
+                },
+            )
+            .danger(),
+        );
 
         let e_tag = entity.clone();
         let tag_ids: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
@@ -3231,54 +3282,25 @@ impl SeiriShell {
         .detach();
     }
 
-    pub(crate) fn batch_export_sidecars(
-        &mut self,
-        pairs: Vec<(i64, PathBuf)>,
-        cx: &mut Context<Self>,
-    ) {
-        let db_path = self.db_path.clone();
-        let count = pairs.len();
+    pub(crate) fn run_copy_json_sidecar(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let res = cx
-                .background_spawn(async move {
-                    for (id, path) in pairs {
-                        export_media_sidecar(&db_path, id, &path)?;
-                    }
-                    Ok::<(), String>(())
-                })
-                .await;
-            let _ = this.update(cx, |shell, cx| {
-                shell.status_notice = Some(match res {
-                    Ok(()) => format!("Exported {count} sidecar .txt file(s)"),
-                    Err(err) => format!("Batch sidecar export failed: {err}"),
-                });
-                shell.refresh_preview_sidecar(cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn inspect_sidecar(&mut self, id: i64, path: PathBuf, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_spawn(async move { read_media_sidecar(&path) })
+                .background_spawn(async move { read_media_seiri_json(&path) })
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 match res {
-                    Ok((sidecar, tags)) => {
-                        let shown = seiri_core::display_path(&sidecar);
-                        shell.status_notice = Some(if tags.is_empty() {
-                            format!("No sidecar tags in {shown}")
-                        } else {
-                            let names: Vec<&str> =
-                                tags.iter().map(|t| t.name.as_str()).take(6).collect();
-                            format!("Sidecar ({} tags): {}", tags.len(), names.join(", "))
-                        });
-                        shell.preview_sidecar = Some((id, sidecar, tags));
+                    Ok((_, Some(text))) => {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        shell.status_notice = Some("Copied .seiri.json to clipboard".to_string());
+                    }
+                    Ok((sidecar, None)) => {
+                        shell.status_notice = Some(format!(
+                            "No JSON sidecar yet: {}",
+                            seiri_core::display_path(&sidecar)
+                        ));
                     }
                     Err(err) => {
-                        shell.status_notice = Some(format!("Read sidecar failed: {err}"));
+                        shell.status_notice = Some(format!("Copy JSON failed: {err}"));
                     }
                 }
                 cx.notify();
@@ -3287,19 +3309,47 @@ impl SeiriShell {
         .detach();
     }
 
-    pub(crate) fn write_sidecar_file(&mut self, id: i64, path: PathBuf, cx: &mut Context<Self>) {
-        let db_path = self.db_path.clone();
+    pub(crate) fn run_open_json_sidecar(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let json_path = seiri_media::seiri_sidecar_path_for(&path);
+        if !json_path.is_file() {
+            self.status_notice = Some(format!(
+                "No JSON sidecar yet: {}",
+                seiri_core::display_path(&json_path)
+            ));
+            cx.notify();
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let res = cx
-                .background_spawn(async move { export_media_sidecar(&db_path, id, &path) })
+                .background_spawn(async move { open_media_file(&json_path) })
                 .await;
             let _ = this.update(cx, |shell, cx| {
-                shell.status_notice = Some(match res {
-                    Ok(sidecar) => format!("Wrote sidecar {}", seiri_core::display_path(&sidecar)),
-                    Err(err) => format!("Write sidecar failed: {err}"),
-                });
-                shell.refresh_preview_sidecar(cx);
-                cx.notify();
+                if let Err(err) = res {
+                    shell.status_notice = Some(format!("Open JSON failed: {err}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn run_clear_tags(&mut self, items: Vec<(i64, PathBuf)>, cx: &mut Context<Self>) {
+        let db_path = self.db_path.clone();
+        self.preview_tag_draft = None;
+        self.preview_add_tag_open = false;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { clear_media_tags_and_seiri(&db_path, &items) })
+                .await;
+            let _ = this.update(cx, |shell, cx| match res {
+                Ok(n) => {
+                    shell.status_notice = Some(format!("Cleared tags for {n} item(s)"));
+                    shell.reload_active_tab(cx);
+                }
+                Err(err) => {
+                    shell.status_notice = Some(format!("Clear tags failed: {err}"));
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -6151,6 +6201,99 @@ impl SeiriShell {
             )
             .into_any_element()
     }
+    fn render_clear_tags_confirm(
+        &self,
+        confirm: &ConfirmClearTags,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let count = confirm.items.len();
+        let items = confirm.items.clone();
+        let body = if count == 1 {
+            "Remove all model and manual tags (and rating) for this item from library.db and its .seiri.json sidecar? Captions and transcripts are preserved.".to_string()
+        } else {
+            format!(
+                "Remove all model and manual tags (and ratings) for {count} items from library.db and their .seiri.json sidecars? Captions and transcripts are preserved."
+            )
+        };
+        div()
+            .id("confirm-clear-tags-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.55))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w(px(420.))
+                    .p(px(20.))
+                    .gap(px(14.))
+                    .rounded(radius::LARGE)
+                    .bg(p.card_bg)
+                    .border(BORDER)
+                    .border_color(p.border)
+                    .shadow_lg()
+                    .child(
+                        h_flex()
+                            .gap(px(10.))
+                            .child(
+                                Icon::new(IconName::Eraser)
+                                    .size(icon::LG)
+                                    .text_color(p.danger),
+                            )
+                            .child(
+                                typography::TITLE
+                                    .apply(div())
+                                    .text_color(p.text)
+                                    .child("Clear All Tags?"),
+                            ),
+                    )
+                    .child(div().text_sm().text_color(p.text_secondary).child(body))
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                h_flex()
+                                    .id("confirm-clear-tags-cancel")
+                                    .h(px(32.))
+                                    .px(px(14.))
+                                    .rounded(radius::SMALL)
+                                    .bg(p.hover)
+                                    .border(BORDER)
+                                    .border_color(p.border)
+                                    .text_sm()
+                                    .text_color(p.text)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.pressed))
+                                    .child("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_clear_tags = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("confirm-clear-tags-ok")
+                                    .h(px(32.))
+                                    .px(px(14.))
+                                    .rounded(radius::SMALL)
+                                    .bg(p.danger)
+                                    .text_sm()
+                                    .text_color(gpui::white())
+                                    .cursor_pointer()
+                                    .child("Clear tags")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.confirm_clear_tags = None;
+                                        this.run_clear_tags(items.clone(), cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
 }
 
 struct DirTreeCtx<'a> {
@@ -6284,6 +6427,7 @@ impl Render for SeiriShell {
                     cx.notify();
                 } else if this.organize_ui.confirm_recycle.take().is_some()
                     || this.confirm_delete.take().is_some()
+                    || this.confirm_clear_tags.take().is_some()
                     || this.open_menu.take().is_some()
                     || this.open_popover.take().is_some()
                     || this.search_popup_open
@@ -6497,6 +6641,9 @@ impl Render for SeiriShell {
             })
             .when_some(self.confirm_delete.as_ref(), |d, confirm| {
                 d.child(self.render_delete_confirm(confirm, &p, cx))
+            })
+            .when_some(self.confirm_clear_tags.as_ref(), |d, confirm| {
+                d.child(self.render_clear_tags_confirm(confirm, &p, cx))
             })
             .when(self.shortcuts_open, |d| {
                 d.child(crate::shortcuts::render_shortcuts_modal(self, &p, cx))

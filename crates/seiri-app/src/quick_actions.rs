@@ -22,7 +22,9 @@ pub(crate) fn action_icon(action: QuickAction) -> IconName {
         QuickAction::TagRetag => IconName::Tag,
         QuickAction::MoveToTrash => IconName::Trash,
         QuickAction::DeletePermanently => IconName::TrashOff,
-        QuickAction::ExportSidecar => IconName::FileText,
+        QuickAction::CopyJson => IconName::ClipboardCopy,
+        QuickAction::OpenJson => IconName::FileCode,
+        QuickAction::ClearTags => IconName::Eraser,
         QuickAction::CopyPath => IconName::Link,
     }
 }
@@ -58,7 +60,9 @@ pub(crate) fn action_label(
         QuickAction::TagRetag => "Tag / Retag",
         QuickAction::MoveToTrash => "Move to Trash",
         QuickAction::DeletePermanently => "Delete permanently",
-        QuickAction::ExportSidecar => "Export .txt",
+        QuickAction::CopyJson => "Copy JSON",
+        QuickAction::OpenJson => "Open JSON",
+        QuickAction::ClearTags => "Clear tags",
         QuickAction::CopyPath => {
             if selection_count > 1 {
                 "Copy paths"
@@ -87,7 +91,9 @@ pub(crate) fn is_action_available(
         | QuickAction::Reveal
         | QuickAction::MoveToTrash
         | QuickAction::DeletePermanently
-        | QuickAction::ExportSidecar
+        | QuickAction::CopyJson
+        | QuickAction::OpenJson
+        | QuickAction::ClearTags
         | QuickAction::CopyPath => has_paths,
         QuickAction::Lightbox
         | QuickAction::Favorite
@@ -165,9 +171,24 @@ pub(crate) fn execute_quick_action(
                 cx.notify();
             }
         }
-        QuickAction::ExportSidecar => {
+        QuickAction::CopyJson => {
+            if let Some(item) = shell.primary_selected_item().cloned()
+                && let Some(path) = abs_path_for(&item, &shell.snapshot.folder_roots)
+            {
+                shell.run_copy_json_sidecar(path, cx);
+            }
+        }
+        QuickAction::OpenJson => {
+            if let Some(item) = shell.primary_selected_item().cloned()
+                && let Some(path) = abs_path_for(&item, &shell.snapshot.folder_roots)
+            {
+                shell.run_open_json_sidecar(path, cx);
+            }
+        }
+        QuickAction::ClearTags => {
             if !pairs.is_empty() {
-                shell.batch_export_sidecars(pairs, cx);
+                shell.confirm_clear_tags = Some(crate::shell::ConfirmClearTags { items: pairs });
+                cx.notify();
             }
         }
         QuickAction::CopyPath => {
@@ -224,9 +245,12 @@ pub(crate) fn open_overflow_menu(
         });
         if matches!(
             action,
-            QuickAction::MoveToTrash | QuickAction::DeletePermanently
+            QuickAction::MoveToTrash | QuickAction::DeletePermanently | QuickAction::ClearTags
         ) {
-            if action == QuickAction::DeletePermanently {
+            if matches!(
+                action,
+                QuickAction::DeletePermanently | QuickAction::ClearTags
+            ) {
                 item = item.danger();
             }
             destructive.push(item);

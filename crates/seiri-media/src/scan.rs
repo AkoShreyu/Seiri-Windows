@@ -4,16 +4,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use seiri_core::{MediaKind, MediaUpsert, Rating, TagCategory, TagSource};
+use seiri_core::{MediaKind, MediaUpsert, TagSource};
 use seiri_db::{CaptionKind, LibraryDb, MediaCaptionRecord, MediaStamp, ScoredTag};
 
-use crate::classify::extension_of;
 use crate::error::MediaError;
 use crate::probe::probe_file;
-use crate::sidecar::{
-    SeiriMetadataSidecar, read_seiri_sidecar, read_sidecar, seiri_sidecar_path_for,
-    sidecar_path_for, sidecar_rel_for,
-};
+use crate::sidecar::{SeiriMetadataSidecar, read_seiri_sidecar, seiri_sidecar_path_for};
 use crate::timefmt::format_system_time;
 use crate::walk::{
     WalkedFile, normalize_lexical, relative_unix, walk_under, walk_under_with_progress,
@@ -195,20 +191,6 @@ fn scan_one(
     Ok(())
 }
 
-type SidecarPayload = (Vec<ScoredTag>, Option<Rating>);
-
-enum PreparedSidecarOp {
-    Set {
-        media_id: i64,
-        sidecar_rel: String,
-        sidecar_mtime: Option<String>,
-        payload: SidecarPayload,
-    },
-    Clear {
-        media_id: i64,
-    },
-}
-
 struct PreparedSeiriSync {
     media_id: i64,
     seiri_mtime: Option<String>,
@@ -220,18 +202,11 @@ struct PreparedIngestOp<'a> {
     rel: String,
     existing: Option<&'a MediaStamp>,
     probe: crate::probe::Probe,
-    sidecar_rel: Option<String>,
-    sidecar_mtime: Option<String>,
-    sidecar_payload: Option<SidecarPayload>,
     seiri_mtime: Option<String>,
     seiri_doc: Option<SeiriMetadataSidecar>,
 }
 
 enum PreparedWalkOp<'a> {
-    Sidecar {
-        raw_rel: &'a str,
-        op: PreparedSidecarOp,
-    },
     SeiriJson {
         raw_rel: &'a str,
         op: PreparedSeiriSync,
@@ -290,42 +265,19 @@ fn apply_walk(
             if let Some(stamp) = by_path.get(rel.as_str())
                 && is_unchanged(stamp, file)
             {
-                let mut any_sync = false;
-                match prepare_sidecar_sync(
-                    root,
-                    &file.absolute,
-                    stamp.id,
-                    stamp.sidecar_rel.as_deref(),
-                    stamp.sidecar_mtime.as_deref(),
-                    stamp.has_sidecar_tags,
-                ) {
-                    Ok(Some(op)) => {
-                        any_sync = true;
-                        ops.push(PreparedWalkOp::Sidecar {
-                            raw_rel: &file.relative_unix,
-                            op,
-                        });
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        report.errors.push(format!("{}: {err}", file.relative_unix));
-                    }
-                }
                 match prepare_seiri_sync(&file.absolute, stamp.id, stamp.seiri_mtime.as_deref()) {
                     Ok(Some(op)) => {
-                        any_sync = true;
                         ops.push(PreparedWalkOp::SeiriJson {
                             raw_rel: &file.relative_unix,
                             op,
                         });
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        report.skipped += 1;
+                    }
                     Err(err) => {
                         report.errors.push(format!("{}: {err}", file.relative_unix));
                     }
-                }
-                if !any_sync {
-                    report.skipped += 1;
                 }
                 continue;
             }
@@ -339,13 +291,6 @@ fn apply_walk(
             db.in_transaction(|db| {
                 for op in ops {
                     match op {
-                        PreparedWalkOp::Sidecar { raw_rel, op } => match apply_sidecar_op(db, op) {
-                            Ok(()) => report.updated += 1,
-                            Err(err) => {
-                                report.skipped += 1;
-                                report.errors.push(format!("{raw_rel}: {err}"));
-                            }
-                        },
                         PreparedWalkOp::SeiriJson { raw_rel, op } => {
                             match apply_seiri_sync_op(db, op) {
                                 Ok(()) => report.updated += 1,
@@ -395,56 +340,6 @@ enum Ingest {
     Updated,
 }
 
-fn prepare_sidecar_sync(
-    root: &Path,
-    media_abs: &Path,
-    media_id: i64,
-    prev_rel: Option<&str>,
-    prev_mtime: Option<&str>,
-    prev_has_tags: bool,
-) -> Result<Option<PreparedSidecarOp>, MediaError> {
-    let (sidecar_rel, sidecar_mtime) = sidecar_facts(root, media_abs);
-    if let Some(rel) = sidecar_rel {
-        let needs_import = prev_rel != Some(rel.as_str())
-            || prev_mtime != sidecar_mtime.as_deref()
-            || !prev_has_tags;
-        if !needs_import {
-            return Ok(None);
-        }
-        let payload = parse_sidecar_payload(&sidecar_path_for(media_abs))?;
-        return Ok(Some(PreparedSidecarOp::Set {
-            media_id,
-            sidecar_rel: rel,
-            sidecar_mtime,
-            payload,
-        }));
-    }
-    let needs_clear = prev_rel.is_some() || prev_mtime.is_some() || prev_has_tags;
-    if !needs_clear {
-        return Ok(None);
-    }
-    Ok(Some(PreparedSidecarOp::Clear { media_id }))
-}
-
-fn apply_sidecar_op(db: &LibraryDb, op: PreparedSidecarOp) -> Result<(), seiri_db::DbError> {
-    match op {
-        PreparedSidecarOp::Set {
-            media_id,
-            sidecar_rel,
-            sidecar_mtime,
-            payload,
-        } => {
-            write_sidecar_payload(db, media_id, payload)?;
-            db.set_sidecar_meta(media_id, Some(&sidecar_rel), sidecar_mtime.as_deref())?;
-        }
-        PreparedSidecarOp::Clear { media_id } => {
-            db.replace_tags(media_id, TagSource::Sidecar, None, &[])?;
-            db.set_sidecar_meta(media_id, None, None)?;
-        }
-    }
-    Ok(())
-}
-
 fn prepare_seiri_sync(
     media_abs: &Path,
     media_id: i64,
@@ -467,12 +362,39 @@ fn prepare_seiri_sync(
 }
 
 fn apply_seiri_sync_op(db: &LibraryDb, op: PreparedSeiriSync) -> Result<(), seiri_db::DbError> {
-    let records = op
-        .doc
-        .as_ref()
-        .map(|doc| seiri_doc_to_records(op.media_id, doc))
-        .unwrap_or_default();
-    db.replace_media_captions(op.media_id, &records)?;
+    if let Some(ref doc) = op.doc {
+        let records = seiri_doc_to_records(op.media_id, doc);
+        db.replace_media_captions(op.media_id, &records)?;
+
+        let default_model = doc.models_used.first().cloned();
+        let model_tags: Vec<ScoredTag> = doc
+            .iter_model_tags()
+            .map(|(category, name, confidence)| ScoredTag {
+                name: name.to_string(),
+                category,
+                confidence,
+                model_id: default_model.clone(),
+            })
+            .collect();
+        db.replace_tags(op.media_id, TagSource::Model, None, &model_tags)?;
+
+        let manual_tags: Vec<ScoredTag> = doc
+            .iter_manual_tags()
+            .map(|(category, name)| ScoredTag {
+                name: name.to_string(),
+                category,
+                confidence: None,
+                model_id: None,
+            })
+            .collect();
+        db.replace_tags(op.media_id, TagSource::Manual, None, &manual_tags)?;
+        db.set_rating(op.media_id, doc.effective_rating())?;
+    } else {
+        db.replace_media_captions(op.media_id, &[])?;
+        db.replace_tags(op.media_id, TagSource::Model, None, &[])?;
+        db.replace_tags(op.media_id, TagSource::Manual, None, &[])?;
+        db.set_rating(op.media_id, None)?;
+    }
     db.set_seiri_mtime(op.media_id, op.seiri_mtime.as_deref())?;
     Ok(())
 }
@@ -512,18 +434,12 @@ fn seiri_doc_to_records(media_id: i64, doc: &SeiriMetadataSidecar) -> Vec<MediaC
 }
 
 fn prepare_ingest<'a>(
-    root: &Path,
+    _root: &Path,
     file: &'a WalkedFile,
     rel: String,
     existing: Option<&'a MediaStamp>,
 ) -> Result<PreparedIngestOp<'a>, MediaError> {
     let probe = probe_file(&file.absolute, file.kind)?;
-    let (sidecar_rel, sidecar_mtime) = sidecar_facts(root, &file.absolute);
-    let sidecar_payload = if sidecar_rel.is_some() {
-        Some(parse_sidecar_payload(&sidecar_path_for(&file.absolute))?)
-    } else {
-        None
-    };
     let seiri_mtime = seiri_sidecar_mtime(&file.absolute);
     let seiri_doc = if seiri_mtime.is_some() {
         read_seiri_sidecar(&seiri_sidecar_path_for(&file.absolute)).ok()
@@ -535,9 +451,6 @@ fn prepare_ingest<'a>(
         rel,
         existing,
         probe,
-        sidecar_rel,
-        sidecar_mtime,
-        sidecar_payload,
         seiri_mtime,
         seiri_doc,
     })
@@ -549,38 +462,24 @@ fn apply_ingest_op(
     op: PreparedIngestOp<'_>,
     missing_by_hash: &mut HashMap<&str, Vec<&MediaStamp>>,
 ) -> Result<Ingest, seiri_db::DbError> {
-    let item = media_upsert(
-        folder_id,
-        op.file,
-        &op.rel,
-        &op.probe,
-        op.sidecar_rel,
-        op.sidecar_mtime,
-    );
+    let item = media_upsert(folder_id, op.file, &op.rel, &op.probe, None, None);
     if op.existing.is_none()
         && let Some(old) = take_missing_by_hash(missing_by_hash, &op.probe.content_hash, &op.rel)
     {
         db.rebind_media(old.id, &item)?;
         db.set_color_bucket(old.id, op.probe.color_bucket.as_deref())?;
-        let prev_had_sidecar = old.sidecar_rel.is_some() || old.has_sidecar_tags;
-        if let Some(payload) = op.sidecar_payload {
-            write_sidecar_payload(db, old.id, payload)?;
-        } else if prev_had_sidecar {
-            db.replace_tags(old.id, TagSource::Sidecar, None, &[])?;
+        if op.seiri_doc.is_some() || old.seiri_mtime.is_some() {
+            apply_seiri_sync_op(
+                db,
+                PreparedSeiriSync {
+                    media_id: old.id,
+                    seiri_mtime: op.seiri_mtime,
+                    doc: op.seiri_doc,
+                },
+            )?;
         }
-        apply_seiri_sync_op(
-            db,
-            PreparedSeiriSync {
-                media_id: old.id,
-                seiri_mtime: op.seiri_mtime,
-                doc: op.seiri_doc,
-            },
-        )?;
         return Ok(Ingest::Updated);
     }
-    let prev_had_sidecar = op
-        .existing
-        .is_some_and(|old| old.sidecar_rel.is_some() || old.has_sidecar_tags);
     let id = if let Some(old) = op.existing {
         db.rebind_media(old.id, &item)?;
         old.id
@@ -588,11 +487,6 @@ fn apply_ingest_op(
         db.upsert_media(&item)?
     };
     db.set_color_bucket(id, op.probe.color_bucket.as_deref())?;
-    if let Some(payload) = op.sidecar_payload {
-        write_sidecar_payload(db, id, payload)?;
-    } else if prev_had_sidecar {
-        db.replace_tags(id, TagSource::Sidecar, None, &[])?;
-    }
     if op.seiri_doc.is_some() || op.existing.is_some_and(|old| old.seiri_mtime.is_some()) {
         apply_seiri_sync_op(
             db,
@@ -688,7 +582,7 @@ pub fn sync_paths(
                 Ok(walked) => ingest.extend(walked.files),
                 Err(err) => gone.push(path_rel(&root, &path).unwrap_or_else(|| err.to_string())),
             }
-        } else if is_sidecar_txt(&path) || is_seiri_json(&path) {
+        } else if is_seiri_json(&path) {
             if !sidecars.iter().any(|seen| seen == &path) {
                 sidecars.push(path);
             }
@@ -717,18 +611,14 @@ pub fn sync_paths(
         changes.extend(mark_gone(db, &root, folder_id, &rel)?);
     }
     for sidecar_path in sidecars {
-        if is_seiri_json(&sidecar_path) {
-            sync_seiri_json_path(db, &root, folder_id, &sidecar_path, &mut changes)?;
-        } else {
-            sync_sidecar_path(db, &root, folder_id, &sidecar_path, &mut changes)?;
-        }
+        sync_seiri_json_path(db, &root, folder_id, &sidecar_path, &mut changes)?;
     }
     Ok(changes)
 }
 
 fn sync_one(
     db: &LibraryDb,
-    root: &Path,
+    _root: &Path,
     folder_id: i64,
     file: &WalkedFile,
 ) -> Result<Option<LibraryChange>, MediaError> {
@@ -758,15 +648,6 @@ fn sync_one(
             seiri_mtime: prev_seiri_mtime.clone(),
         };
         if is_unchanged(&stamp, file) {
-            let sidecar_changed = sync_media_sidecar(
-                db,
-                root,
-                &file.absolute,
-                row.id,
-                row.sidecar_rel.as_deref(),
-                row.sidecar_mtime.as_deref(),
-                has_sidecar_tags,
-            )?;
             let seiri_changed = if let Some(op) =
                 prepare_seiri_sync(&file.absolute, row.id, prev_seiri_mtime.as_deref())?
             {
@@ -782,7 +663,7 @@ fn sync_one(
                     rel_path: row.rel_path.clone(),
                 }));
             }
-            if sidecar_changed || seiri_changed {
+            if seiri_changed {
                 return Ok(Some(LibraryChange::Modified {
                     id: row.id,
                     rel_path: row.rel_path.clone(),
@@ -792,8 +673,6 @@ fn sync_one(
         }
     }
     let probe = probe_file(&file.absolute, file.kind)?;
-    let (sidecar_rel, sidecar_mtime) = sidecar_facts(root, &file.absolute);
-    let sidecar_present = sidecar_rel.is_some();
     let same_folder = existing
         .as_ref()
         .is_some_and(|row| row.folder_id == Some(folder_id));
@@ -802,23 +681,9 @@ fn sync_one(
             rename_candidate(db, folder_id, &probe.content_hash, &file.relative_unix)?
     {
         let from = old.rel_path.clone();
-        let item = media_upsert(
-            folder_id,
-            file,
-            &file.relative_unix,
-            &probe,
-            sidecar_rel,
-            sidecar_mtime,
-        );
+        let item = media_upsert(folder_id, file, &file.relative_unix, &probe, None, None);
         db.rebind_media(old.id, &item)?;
         db.set_color_bucket(old.id, probe.color_bucket.as_deref())?;
-        apply_sidecar_after_upsert(
-            db,
-            &file.absolute,
-            old.id,
-            sidecar_present,
-            old.sidecar_rel.is_some() || old.has_sidecar_tags,
-        )?;
         if let Some(op) = prepare_seiri_sync(&file.absolute, old.id, old.seiri_mtime.as_deref())? {
             apply_seiri_sync_op(db, op)?;
         }
@@ -828,22 +693,9 @@ fn sync_one(
             to: file.relative_unix.clone(),
         }));
     }
-    let prev_had_sidecar = if let Some(row) = existing.as_ref() {
-        row.sidecar_rel.is_some() || db.media_has_sidecar_tags(row.id)?
-    } else {
-        false
-    };
-    let item = media_upsert(
-        folder_id,
-        file,
-        &file.relative_unix,
-        &probe,
-        sidecar_rel,
-        sidecar_mtime,
-    );
+    let item = media_upsert(folder_id, file, &file.relative_unix, &probe, None, None);
     let id = db.upsert_media(&item)?;
     db.set_color_bucket(id, probe.color_bucket.as_deref())?;
-    apply_sidecar_after_upsert(db, &file.absolute, id, sidecar_present, prev_had_sidecar)?;
     if let Some(op) = prepare_seiri_sync(&file.absolute, id, None)? {
         apply_seiri_sync_op(db, op)?;
     }
@@ -960,113 +812,6 @@ fn media_upsert(
     }
 }
 
-fn sidecar_facts(root: &Path, media: &Path) -> (Option<String>, Option<String>) {
-    let sidecar = sidecar_path_for(media);
-    let Ok(meta) = std::fs::metadata(&sidecar) else {
-        return (None, None);
-    };
-    if !meta.is_file() {
-        return (None, None);
-    }
-    let rel = relative_unix(root, &sidecar)
-        .unwrap_or_else(|| sidecar_rel_for(&media.display().to_string()));
-    let mtime = meta.modified().ok().map(format_system_time);
-    (Some(rel), mtime)
-}
-
-fn parse_sidecar_payload(sidecar_path: &Path) -> Result<SidecarPayload, MediaError> {
-    let parsed = read_sidecar(sidecar_path)?;
-    let mut rating: Option<Rating> = None;
-    let mut scored = Vec::with_capacity(parsed.len());
-    for tag in parsed {
-        if tag.category == TagCategory::Rating {
-            if let Some(parsed_rating) = Rating::parse(&tag.name) {
-                rating = Some(parsed_rating);
-            }
-            continue;
-        }
-        scored.push(ScoredTag {
-            name: tag.name,
-            category: tag.category,
-            confidence: Some(1.0),
-            model_id: None,
-        });
-    }
-    Ok((scored, rating))
-}
-
-fn write_sidecar_payload(
-    db: &LibraryDb,
-    media_id: i64,
-    (scored, rating): SidecarPayload,
-) -> Result<(), seiri_db::DbError> {
-    db.replace_tags(media_id, TagSource::Sidecar, None, &scored)?;
-    if let Some(rating) = rating {
-        db.set_rating(media_id, Some(rating.as_str()))?;
-    }
-    Ok(())
-}
-
-fn import_sidecar_for_media(
-    db: &LibraryDb,
-    media_id: i64,
-    sidecar_path: &Path,
-) -> Result<(), MediaError> {
-    let payload = parse_sidecar_payload(sidecar_path)?;
-    write_sidecar_payload(db, media_id, payload)?;
-    Ok(())
-}
-
-fn apply_sidecar_after_upsert(
-    db: &LibraryDb,
-    media_abs: &Path,
-    media_id: i64,
-    sidecar_present: bool,
-    prev_had_sidecar: bool,
-) -> Result<(), MediaError> {
-    if sidecar_present {
-        import_sidecar_for_media(db, media_id, &sidecar_path_for(media_abs))?;
-    } else if prev_had_sidecar {
-        db.replace_tags(media_id, TagSource::Sidecar, None, &[])?;
-    }
-    Ok(())
-}
-
-fn sync_media_sidecar(
-    db: &LibraryDb,
-    root: &Path,
-    media_abs: &Path,
-    media_id: i64,
-    prev_rel: Option<&str>,
-    prev_mtime: Option<&str>,
-    prev_has_tags: bool,
-) -> Result<bool, MediaError> {
-    let (sidecar_rel, sidecar_mtime) = sidecar_facts(root, media_abs);
-    if let Some(rel) = sidecar_rel {
-        let needs_import = prev_rel != Some(rel.as_str())
-            || prev_mtime != sidecar_mtime.as_deref()
-            || !prev_has_tags;
-        if !needs_import {
-            return Ok(false);
-        }
-        import_sidecar_for_media(db, media_id, &sidecar_path_for(media_abs))?;
-        db.set_sidecar_meta(media_id, Some(&rel), sidecar_mtime.as_deref())?;
-        return Ok(true);
-    }
-    let needs_clear = prev_rel.is_some() || prev_mtime.is_some() || prev_has_tags;
-    if !needs_clear {
-        return Ok(false);
-    }
-    db.replace_tags(media_id, TagSource::Sidecar, None, &[])?;
-    db.set_sidecar_meta(media_id, None, None)?;
-    Ok(true)
-}
-
-fn is_sidecar_txt(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| extension_of(&name.to_string_lossy()) == "txt")
-}
-
 fn is_seiri_json(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
         name.to_string_lossy()
@@ -1122,60 +867,9 @@ fn sync_seiri_json_path(
     Ok(())
 }
 
-fn sync_sidecar_path(
-    db: &LibraryDb,
-    root: &Path,
-    folder_id: i64,
-    sidecar_path: &Path,
-    changes: &mut Vec<LibraryChange>,
-) -> Result<(), MediaError> {
-    let norm_txt = sidecar_path.with_extension("txt");
-    let Some(sidecar_rel) = path_rel(root, &norm_txt) else {
-        return Ok(());
-    };
-    let stem_rel = sidecar_rel.strip_suffix(".txt").unwrap_or(&sidecar_rel);
-    let root_name = root
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "root".to_string());
-    let tag = &blake3::hash(root.to_string_lossy().as_bytes())
-        .to_hex()
-        .to_string()[..8];
-    let prefixes = [
-        stem_rel.to_string(),
-        format!("{root_name}/{stem_rel}"),
-        format!("{root_name}-{tag}/{stem_rel}"),
-    ];
-    for stamp in db.media_stamps_for_sidecar(folder_id, &sidecar_rel, &prefixes)? {
-        if stamp.is_missing {
-            continue;
-        }
-        let media_abs = resolve_media_path(root, &stamp.rel_path);
-        if !media_abs.is_file() || !paths_match(&sidecar_path_for(&media_abs), &norm_txt) {
-            continue;
-        }
-        if sync_media_sidecar(
-            db,
-            root,
-            &media_abs,
-            stamp.id,
-            stamp.sidecar_rel.as_deref(),
-            stamp.sidecar_mtime.as_deref(),
-            stamp.has_sidecar_tags,
-        )? && !changes
-            .iter()
-            .any(|change| change_media_id(change) == stamp.id)
-        {
-            changes.push(LibraryChange::Modified {
-                id: stamp.id,
-                rel_path: stamp.rel_path,
-            });
-        }
-    }
-    Ok(())
-}
-
 fn paths_match(a: &Path, b: &Path) -> bool {
+    let a = seiri_core::strip_verbatim_path(a);
+    let b = seiri_core::strip_verbatim_path(b);
     #[cfg(windows)]
     {
         a.to_string_lossy()
@@ -1238,6 +932,7 @@ fn join_rel(root: &Path, rel: &str) -> PathBuf {
 mod tests {
     use super::*;
     use image::{ImageBuffer, Rgb};
+    use seiri_core::TagCategory;
 
     fn temp_dir(name: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -1291,9 +986,24 @@ mod tests {
 
     #[test]
     fn rescan_skips_unchanged_files_and_keeps_tags_across_rename() {
+        use crate::sidecar::apply_model_tags_to_seiri;
+
         let root = temp_dir("one");
-        write_png(&root.join("red.png"), [255, 0, 0], 8, 4);
-        std::fs::write(root.join("red.txt"), "smile, black_hair").unwrap();
+        let red_png = root.join("red.png");
+        write_png(&red_png, [255, 0, 0], 8, 4);
+        apply_model_tags_to_seiri(
+            &red_png,
+            Some(("general", 0.96)),
+            &[
+                ("black hair".to_string(), TagCategory::General, 0.82),
+                ("original".to_string(), TagCategory::Franchise, 0.77),
+            ],
+            &["pixai-tagger-v1.0".to_string()],
+            "2026-12-31T10:00:00Z",
+            true,
+        )
+        .unwrap();
+
         let db = LibraryDb::open_in_memory().unwrap();
         let first = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
         assert_eq!(first.added, 1);
@@ -1302,21 +1012,9 @@ mod tests {
         assert_eq!(row.width, Some(8));
         assert_eq!(row.height, Some(4));
         assert_eq!(row.color_bucket.as_deref(), Some("red"));
-        assert_eq!(row.sidecar_rel.as_deref(), Some("red.txt"));
+        assert_eq!(row.rating.as_deref(), Some("general"));
         assert!(!row.content_hash.as_deref().unwrap_or("").is_empty());
         db.set_color_bucket(row.id, Some("sentinel")).unwrap();
-        db.replace_tags(
-            row.id,
-            seiri_core::TagSource::Manual,
-            None,
-            &[seiri_db::ScoredTag {
-                name: "smile".to_string(),
-                category: seiri_core::TagCategory::General,
-                confidence: None,
-                model_id: None,
-            }],
-        )
-        .unwrap();
 
         let second = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
         assert_eq!(second.skipped, 1);
@@ -1331,21 +1029,21 @@ mod tests {
         );
 
         std::fs::rename(root.join("red.png"), root.join("moved.png")).unwrap();
-        std::fs::rename(root.join("red.txt"), root.join("moved.txt")).unwrap();
+        std::fs::rename(root.join("red.seiri.json"), root.join("moved.seiri.json")).unwrap();
         let third = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
         assert_eq!(third.added, 0);
         let moved = db.media_by_path("moved.png").unwrap().unwrap();
         assert_eq!(moved.id, row.id);
         let moved_tags = db.tags_for(moved.id).unwrap();
+        assert!(moved_tags.iter().any(|t| {
+            t.name == "black hair"
+                && t.source == TagSource::Model
+                && (t.confidence.unwrap_or(0.0) - 0.82).abs() < 1e-4
+        }));
         assert!(
             moved_tags
                 .iter()
-                .any(|t| t.name == "smile" && t.source == TagSource::Manual)
-        );
-        assert!(
-            moved_tags
-                .iter()
-                .any(|t| t.name == "black hair" && t.source == TagSource::Sidecar)
+                .any(|t| t.name == "original" && t.category == TagCategory::Franchise)
         );
         assert!(db.media_by_path("red.png").unwrap().is_none());
         assert!(!moved.is_missing);
@@ -1358,12 +1056,32 @@ mod tests {
     }
 
     #[test]
-    fn initial_scan_imports_legacy_sidecar_tags_and_rating() {
+    fn initial_scan_imports_seiri_json_model_and_manual_tags_and_ignores_txt() {
+        use crate::sidecar::{apply_model_tags_to_seiri, sync_manual_edits_to_seiri};
+
         let root = temp_dir("import");
-        write_png(&root.join("miku.png"), [0, 128, 255], 8, 8);
-        std::fs::write(
-            root.join("miku.txt"),
-            "rating: sensitive\ncharacter: hatsune_miku\nmeta: highres\n1girl, solo, blue_hair\n",
+        let miku = root.join("miku.png");
+        write_png(&miku, [0, 128, 255], 8, 8);
+        // Legacy .txt must be ignored.
+        std::fs::write(root.join("miku.txt"), "should_be_ignored, legacy_tag").unwrap();
+        apply_model_tags_to_seiri(
+            &miku,
+            Some(("general", 0.99)),
+            &[
+                ("hatsune miku".to_string(), TagCategory::Character, 0.91),
+                ("highres".to_string(), TagCategory::Meta, 0.54),
+                ("blue hair".to_string(), TagCategory::General, 0.77),
+            ],
+            &["pixai-tagger-v1.0".to_string()],
+            "2026-12-31T15:10:00Z",
+            true,
+        )
+        .unwrap();
+        sync_manual_edits_to_seiri(
+            &miku,
+            &[("custom tag".to_string(), TagCategory::General)],
+            &[],
+            Some(Some("sensitive")),
         )
         .unwrap();
 
@@ -1374,110 +1092,53 @@ mod tests {
 
         let item = db.media_by_path("miku.png").unwrap().unwrap();
         assert_eq!(item.rating.as_deref(), Some("sensitive"));
-        assert_eq!(item.tag_count, 5);
+        assert_eq!(item.tag_count, 4);
 
         let tags = db.tags_for(item.id).unwrap();
-        assert_eq!(tags.len(), 5);
-        assert!(tags.iter().all(|t| t.source == TagSource::Sidecar));
-        assert!(tags.iter().all(|t| t.confidence == Some(1.0)));
-        assert!(tags.iter().all(|t| t.category != TagCategory::Rating));
+        assert!(!tags.iter().any(|t| t.name == "should be ignored"));
         assert!(
             tags.iter()
-                .any(|t| t.name == "hatsune miku" && t.category == TagCategory::Character)
+                .any(|t| t.name == "custom tag" && t.source == TagSource::Manual)
         );
-        assert!(
-            tags.iter()
-                .any(|t| t.name == "highres" && t.category == TagCategory::Meta)
-        );
-        assert!(
-            tags.iter()
-                .any(|t| t.name == "blue hair" && t.category == TagCategory::General)
-        );
+        assert!(tags.iter().any(|t| {
+            t.name == "hatsune miku"
+                && t.category == TagCategory::Character
+                && (t.confidence.unwrap_or(0.0) - 0.91).abs() < 1e-4
+        }));
 
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn rescan_backfills_sidecar_when_mtime_unchanged_and_no_sidecar_tags_exist() {
-        let root = temp_dir("backfill");
-        write_png(&root.join("card.png"), [20, 200, 80], 6, 6);
-        std::fs::write(
-            root.join("card.txt"),
-            "rating: questionable\nartist: some_artist\n1girl, smile\n",
+    fn editing_and_deleting_seiri_json_syncs_tags_and_captions() {
+        use crate::sidecar::{apply_model_tags_to_seiri, seiri_sidecar_path_for};
+
+        let root = temp_dir("edit-del");
+        let art = root.join("art.png");
+        write_png(&art, [255, 180, 0], 10, 10);
+        apply_model_tags_to_seiri(
+            &art,
+            Some(("general", 0.95)),
+            &[("smile".to_string(), TagCategory::General, 0.80)],
+            &["wd-swinv2-tagger-v3".to_string()],
+            "2026-12-31T10:00:00Z",
+            true,
         )
         .unwrap();
-
-        let db = LibraryDb::open_in_memory().unwrap();
-        let first = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
-        assert_eq!(first.added, 1);
-        let item = db.media_by_path("card.png").unwrap().unwrap();
-        assert_eq!(item.tag_count, 3);
-
-        // Simulate a library originally scanned on v0.1.0-alpha.5 / v0.2.0-beta.0:
-        // sidecar_rel and sidecar_mtime are populated, but media_tags has no 'sidecar' rows.
-        db.replace_tags(item.id, TagSource::Sidecar, None, &[])
-            .unwrap();
-        db.set_rating(item.id, None).unwrap();
-        let cleared = db.media_by_id(item.id).unwrap().unwrap();
-        assert_eq!(cleared.tag_count, 0);
-        assert!(cleared.sidecar_rel.is_some());
-        assert!(cleared.sidecar_mtime.is_some());
-
-        let second = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
-        assert_eq!(second.updated, 1);
-        assert_eq!(second.skipped, 0);
-        let backfilled = db.media_by_id(item.id).unwrap().unwrap();
-        assert_eq!(backfilled.rating.as_deref(), Some("questionable"));
-        assert_eq!(backfilled.tag_count, 3);
-
-        // Subsequent rescan skips with zero redundant writes.
-        let third = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
-        assert_eq!(third.skipped, 1);
-        assert_eq!(third.updated, 0);
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn editing_and_deleting_sidecar_updates_only_sidecar_tags() {
-        let root = temp_dir("edit-del");
-        write_png(&root.join("art.png"), [255, 180, 0], 10, 10);
-        std::fs::write(root.join("art.txt"), "1girl, smile").unwrap();
 
         let db = LibraryDb::open_in_memory().unwrap();
         scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
         let item = db.media_by_path("art.png").unwrap().unwrap();
+        assert_eq!(item.tag_count, 1);
 
-        db.replace_tags(
-            item.id,
-            TagSource::Manual,
-            None,
-            &[ScoredTag {
-                name: "favorite_pose".to_string(),
-                category: TagCategory::General,
-                confidence: None,
-                model_id: None,
-            }],
-        )
-        .unwrap();
-        db.replace_tags(
-            item.id,
-            TagSource::Model,
-            Some("wd-eva02-large-v3"),
-            &[ScoredTag {
-                name: "open_mouth".to_string(),
-                category: TagCategory::General,
-                confidence: Some(0.91),
-                model_id: Some("wd-eva02-large-v3".to_string()),
-            }],
-        )
-        .unwrap();
-
-        // Ensure sidecar mtime changes cleanly even on coarse filesystems.
         std::thread::sleep(std::time::Duration::from_millis(50));
-        std::fs::write(
-            root.join("art.txt"),
-            "rating: explicit\ncharacter: rem\n1girl, winking\n",
+        apply_model_tags_to_seiri(
+            &art,
+            Some(("explicit", 0.88)),
+            &[("winking".to_string(), TagCategory::General, 0.72)],
+            &["wd-swinv2-tagger-v3".to_string()],
+            "2026-12-31T11:00:00Z",
+            true,
         )
         .unwrap();
         let edited = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
@@ -1486,60 +1147,38 @@ mod tests {
         let after_edit = db.media_by_id(item.id).unwrap().unwrap();
         assert_eq!(after_edit.rating.as_deref(), Some("explicit"));
         let tags = db.tags_for(item.id).unwrap();
-        assert!(
-            tags.iter()
-                .any(|t| t.name == "favorite pose" && t.source == TagSource::Manual)
-        );
-        assert!(
-            tags.iter()
-                .any(|t| t.name == "open mouth" && t.source == TagSource::Model)
-        );
-        assert!(
-            tags.iter()
-                .any(|t| t.name == "winking" && t.source == TagSource::Sidecar)
-        );
-        assert!(
-            !tags
-                .iter()
-                .any(|t| t.name == "smile" && t.source == TagSource::Sidecar)
-        );
+        assert!(tags.iter().any(|t| t.name == "winking"));
+        assert!(!tags.iter().any(|t| t.name == "smile"));
 
-        // Deleting the .txt sidecar clears sidecar_rel/mtime and removes only 'sidecar' tags.
-        std::fs::remove_file(root.join("art.txt")).unwrap();
+        std::fs::remove_file(seiri_sidecar_path_for(&art)).unwrap();
         let deleted = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
         assert_eq!(deleted.updated, 1);
-
         let after_del = db.media_by_id(item.id).unwrap().unwrap();
-        assert!(after_del.sidecar_rel.is_none());
-        assert!(after_del.sidecar_mtime.is_none());
-        let tags = db.tags_for(item.id).unwrap();
-        assert!(!tags.iter().any(|t| t.source == TagSource::Sidecar));
-        assert!(
-            tags.iter()
-                .any(|t| t.name == "favorite pose" && t.source == TagSource::Manual)
-        );
-        assert!(
-            tags.iter()
-                .any(|t| t.name == "open mouth" && t.source == TagSource::Model)
-        );
+        assert_eq!(after_del.rating, None);
+        assert_eq!(after_del.tag_count, 0);
 
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn chunked_scan_imports_over_550_items_and_reconciles_rename_and_missing() {
+        use crate::sidecar::apply_model_tags_to_seiri;
+
         let root = temp_dir("chunked");
         const COUNT: usize = 550;
         for i in 0..COUNT {
-            write_png(
-                &root.join(format!("img_{i:04}.png")),
-                [(i % 255) as u8, 64, 128],
-                4,
-                4,
-            );
-            std::fs::write(
-                root.join(format!("img_{i:04}.txt")),
-                "rating: general\n1girl, solo, long_hair\n",
+            let p = root.join(format!("img_{i:04}.png"));
+            write_png(&p, [(i % 255) as u8, 64, 128], 4, 4);
+            apply_model_tags_to_seiri(
+                &p,
+                Some(("general", 0.99)),
+                &[
+                    ("1girl".to_string(), TagCategory::General, 0.95),
+                    ("solo".to_string(), TagCategory::General, 0.90),
+                ],
+                &["wd-swinv2-tagger-v3".to_string()],
+                "2026-12-31T10:00:00Z",
+                true,
             )
             .unwrap();
         }
@@ -1560,15 +1199,17 @@ mod tests {
             .unwrap();
         assert_eq!(one_girl.use_count, COUNT as i64);
 
-        // Rescan unchanged skips everything without mutating counts.
         let second = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
         assert_eq!(second.skipped, COUNT);
         assert_eq!(second.updated, 0);
         assert_eq!(second.missing, 0);
 
-        // Rename across chunk boundaries and remove two files -> reconciled cleanly.
         std::fs::rename(root.join("img_0001.png"), root.join("img_9999.png")).unwrap();
-        std::fs::rename(root.join("img_0001.txt"), root.join("img_9999.txt")).unwrap();
+        std::fs::rename(
+            root.join("img_0001.seiri.json"),
+            root.join("img_9999.seiri.json"),
+        )
+        .unwrap();
         std::fs::remove_file(root.join("img_0549.png")).unwrap();
         let third = scan_roots(&db, &[ScanRoot::new(&root)]).unwrap();
         assert_eq!(third.missing, 1);

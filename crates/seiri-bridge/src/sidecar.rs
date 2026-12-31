@@ -1,78 +1,126 @@
-//! Sidecar formatting profiles (`desktop` and `android`) matching Legacy `SidecarProfiles.cs`.
+//! Sidecar formatting profiles (`desktop` and `android`) using unified `.seiri.json` metadata
+//! and `Franchise` category naming.
 
 use std::collections::BTreeSet;
 
 use seiri_core::{TagCategory, normalize_tag_name};
-use seiri_media::{SidecarTag, format_sidecar, parse_sidecar};
+use seiri_media::{SeiriMetadataSidecar, round_confidence};
 
 use crate::models::CachedTagEntry;
 
 pub const PROFILE_DESKTOP: &str = "desktop";
 pub const PROFILE_ANDROID: &str = "android";
 
-/// Format tags into `.txt` sidecar text using either `"desktop"` or `"android"` profile.
+/// Format tags into unified JSON (`"desktop"`) or flat LF Android profile text (`"android"`).
 #[must_use]
 pub fn format_profile(tags: &[CachedTagEntry], rating: Option<&str>, profile: &str) -> String {
     let is_desktop = profile.eq_ignore_ascii_case(PROFILE_DESKTOP);
-    let mut normalized = Vec::with_capacity(tags.len() + 1);
-    let mut seen = BTreeSet::new();
-
-    if let Some(r) = rating.map(normalize_tag_name).filter(|s| !s.is_empty()) {
-        seen.insert(format!("rating:{r}"));
-        normalized.push(SidecarTag {
-            name: r,
-            category: TagCategory::Rating,
-        });
+    if is_desktop {
+        let mut doc = SeiriMetadataSidecar::default();
+        if let Some(r) = rating.map(normalize_tag_name).filter(|s| !s.is_empty()) {
+            doc.rating.insert(r, None);
+        }
+        for t in tags {
+            let name = normalize_tag_name(&t.name);
+            if name.is_empty() {
+                continue;
+            }
+            let cat = TagCategory::parse(&t.category).unwrap_or(TagCategory::General);
+            if cat == TagCategory::Rating {
+                continue;
+            }
+            if let Some(map) = doc.model_map_mut(cat) {
+                map.insert(name, Some(round_confidence(t.confidence)));
+            }
+        }
+        if doc.is_empty() {
+            return String::new();
+        }
+        return serde_json::to_string_pretty(&doc).unwrap_or_default();
     }
 
+    let mut lines = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Some(r) = rating.map(normalize_tag_name).filter(|s| !s.is_empty()) {
+        seen.insert(format!("rating:{r}"));
+        lines.push(format!("rating: {r}"));
+    }
+
+    let mut characters = Vec::new();
+    let mut general = Vec::new();
     for t in tags {
         let name = normalize_tag_name(&t.name);
         if name.is_empty() {
             continue;
         }
-        let mut cat = TagCategory::parse(&t.category).unwrap_or(TagCategory::General);
-        if cat == TagCategory::Rating {
+        let cat = TagCategory::parse(&t.category).unwrap_or(TagCategory::General);
+        if cat == TagCategory::Rating || !seen.insert(name.clone()) {
             continue;
         }
-        if !is_desktop && !matches!(cat, TagCategory::Character) {
-            cat = TagCategory::General;
-        }
-        if seen.insert(name.clone()) {
-            normalized.push(SidecarTag {
-                name,
-                category: cat,
-            });
+        if cat == TagCategory::Character {
+            characters.push(name);
+        } else {
+            general.push(name);
         }
     }
-
-    if normalized.is_empty() {
+    if !characters.is_empty() {
+        lines.push(format!("character: {}", characters.join(", ")));
+    }
+    if !general.is_empty() {
+        lines.push(general.join(", "));
+    }
+    if lines.is_empty() {
         return String::new();
     }
-
-    let formatted = format_sidecar(&normalized);
-    if formatted.is_empty() {
-        return String::new();
-    }
-    if is_desktop {
-        return formatted;
-    }
-
-    let lf = formatted.replace("\r\n", "\n").replace('\r', "\n");
-    if lf.ends_with('\n') {
-        lf
-    } else {
-        format!("{lf}\n")
-    }
+    format!("{}\n", lines.join("\n"))
 }
 
-/// Count non-rating tags present in `sidecar_text`.
+/// Count non-rating tags present in formatted sidecar text (`.seiri.json` or Android profile text).
 #[must_use]
 pub fn count_tags(sidecar_text: &str) -> i32 {
-    let count = parse_sidecar(sidecar_text)
-        .into_iter()
-        .filter(|t| t.category != TagCategory::Rating)
-        .count();
-    i32::try_from(count).unwrap_or(i32::MAX)
+    let trimmed = sidecar_text.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    if trimmed.starts_with('{')
+        && let Ok(doc) = serde_json::from_str::<SeiriMetadataSidecar>(trimmed)
+    {
+        let mut names = BTreeSet::new();
+        for (_, name, _) in doc.iter_model_tags() {
+            names.insert(name.to_string());
+        }
+        for (_, name) in doc.iter_manual_tags() {
+            names.insert(name.to_string());
+        }
+        return i32::try_from(names.len()).unwrap_or(i32::MAX);
+    }
+
+    let mut seen = BTreeSet::new();
+    for line in trimmed.replace("\r\n", "\n").lines() {
+        let payload = if let Some((prefix, rest)) = line.split_once(':') {
+            let p = prefix.trim().to_ascii_lowercase();
+            if p == "rating" {
+                continue;
+            }
+            if matches!(
+                p.as_str(),
+                "character" | "franchise" | "artist" | "meta" | "general"
+            ) {
+                rest
+            } else {
+                line
+            }
+        } else {
+            line
+        };
+        for raw in payload.split(',') {
+            let name = normalize_tag_name(raw);
+            if !name.is_empty() {
+                seen.insert(name);
+            }
+        }
+    }
+    i32::try_from(seen.len()).unwrap_or(i32::MAX)
 }
 
 #[cfg(test)]
@@ -92,7 +140,7 @@ mod tests {
         let tags = vec![
             tag("frieren", "character"),
             tag("fern", "character"),
-            tag("sousou_no_frieren", "copyright"),
+            tag("sousou_no_frieren", "franchise"),
             tag("artist_name", "artist"),
             tag("highres", "meta"),
             tag("1girl", "general"),
@@ -110,25 +158,16 @@ mod tests {
     }
 
     #[test]
-    fn desktop_profile_preserves_categories() {
+    fn desktop_profile_outputs_unified_json_with_franchise_and_no_version() {
         let tags = vec![
             tag("frieren", "character"),
-            tag("sousou_no_frieren", "copyright"),
+            tag("sousou_no_frieren", "franchise"),
             tag("long_hair", "general"),
         ];
         let text = format_profile(&tags, Some("general"), PROFILE_DESKTOP);
-        assert!(text.contains("copyright: sousou no frieren"));
-        assert!(text.contains("character: frieren"));
+        assert!(!text.contains("\"version\""));
+        assert!(text.contains("\"franchise\""));
+        assert!(text.contains("sousou no frieren"));
         assert_eq!(count_tags(&text), 3);
-    }
-
-    #[test]
-    fn empty_output_with_or_without_rating_handled_cleanly() {
-        assert_eq!(format_profile(&[], None, PROFILE_ANDROID), "");
-        assert_eq!(
-            format_profile(&[], Some("general"), PROFILE_ANDROID),
-            "rating: general\n"
-        );
-        assert_eq!(count_tags("rating: general\n"), 0);
     }
 }

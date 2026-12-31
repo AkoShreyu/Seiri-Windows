@@ -8,8 +8,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use seiri_core::{Settings, TagSource};
-use seiri_db::{LibraryDb, ScoredTag, dedup_tag_links};
-use seiri_media::{SidecarTag, sidecar_path_for, write_sidecar};
+use seiri_db::{LibraryDb, ScoredTag};
+use seiri_media::{
+    apply_model_tags_to_seiri, read_seiri_sidecar_or_default, seiri_sidecar_path_for,
+};
 
 use crate::catalog::{
     MediaTargets, ModelCatalogEntry, TagMediaKind, is_model_installed, merged_catalog,
@@ -361,12 +363,13 @@ pub fn run_tagging_batch(
     let thresholds = TagThresholdConfig {
         general: cfg.settings.tagger.general_threshold,
         character: cfg.settings.tagger.character_threshold,
-        copyright: cfg.settings.tagger.copyright_threshold,
+        franchise: cfg.settings.tagger.franchise_threshold,
         artist: cfg.settings.tagger.artist_threshold,
         meta: cfg.settings.tagger.meta_threshold,
         max_tags: cfg.settings.tagger.max_tags.clamp(1, 128) as usize,
     };
 
+    let model_ids_used: Vec<String> = routed.iter().map(|(m, _)| m.id.clone()).collect();
     let models_dir = models_directory(&cfg.data_dir);
     let log_dir = cfg.data_dir.join("logs");
     let active_targets: Vec<MediaTargets> = routed.iter().map(|(_, tgt)| *tgt).collect();
@@ -547,7 +550,14 @@ pub fn run_tagging_batch(
                 &handle.inner.cancel,
             ) {
                 Ok(output) => {
-                    persist_tag_output(&db, &item, &output, cfg.settings.tagger.write_sidecar)?;
+                    persist_tag_output(
+                        &db,
+                        &item,
+                        &output,
+                        &model_ids_used,
+                        cfg.settings.tagger.write_sidecar,
+                        cfg.settings.tagger.save_tag_confidences,
+                    )?;
                     tagged += 1;
                     done += 1;
                     on_progress(QueueProgress {
@@ -852,33 +862,156 @@ pub fn run_clip_embedding_batch(
     })
 }
 
-/// Apply scored tags (`source = 'model'`) while preserving all `source = 'manual'` and `sidecar` tags.
+/// Result returned by [`run_single_test_tag`] for the Settings Testing Lab (no DB or sidecar writes).
+#[derive(Debug, Clone)]
+pub struct LabTagOutput {
+    pub rating: Option<crate::labels::RatingScore>,
+    pub tags: Vec<crate::labels::ModelScoredTag>,
+    pub model_ids: Vec<String>,
+    pub provider: String,
+    pub elapsed_ms: u64,
+}
+
+/// Run one isolated test inference pass on a single image with a low confidence floor (`0.05`)
+/// and high cap (`500`) so Testing Lab sliders can filter included vs excluded tags instantaneously.
+///
+/// Never opens `library.db` and never writes `<stem>.seiri.json`.
+///
+/// # Errors
+///
+/// Returns [`TaggerError`] if no models are selected or worker startup/inference fails.
+pub fn run_single_test_tag(
+    data_dir: &Path,
+    worker_exe: &Path,
+    settings: &Settings,
+    model_ids: &[String],
+    image_path: &Path,
+) -> Result<LabTagOutput, TaggerError> {
+    let catalog = merged_catalog(&settings.tagger.custom_models);
+    let models_dir = models_directory(data_dir);
+    let mut selected = Vec::new();
+    for id in model_ids {
+        if let Some(entry) = catalog.iter().find(|m| m.id.eq_ignore_ascii_case(id))
+            && entry.is_tagger()
+            && is_model_installed(&models_dir, entry)
+        {
+            selected.push(entry.clone());
+        }
+    }
+    if selected.is_empty() {
+        return Err(TaggerError::InvalidModel(
+            "Select at least one installed image tagger model to run a test.".to_string(),
+        ));
+    }
+
+    let floor_thresholds = TagThresholdConfig {
+        general: 0.05,
+        character: 0.05,
+        franchise: 0.05,
+        artist: 0.05,
+        meta: 0.05,
+        max_tags: 500,
+    };
+    let hello_models: Vec<HelloModelSpec> = selected
+        .iter()
+        .map(|m| HelloModelSpec {
+            id: m.id.clone(),
+            preprocess: m.preprocess,
+            thresholds: floor_thresholds,
+            targets: m.targets,
+        })
+        .collect();
+    let hello = WorkerRequest::Hello {
+        models_dir,
+        log_dir: Some(data_dir.join("logs")),
+        provider: settings.tagger.execution_provider,
+        max_tags: 500,
+        video_keyframes: 1,
+        models: hello_models,
+    };
+    let mut supervisor = WorkerSupervisor::new(worker_exe.to_path_buf(), hello);
+    let cancel = AtomicBool::new(false);
+    let started = Instant::now();
+    let ready = supervisor.start(&cancel).map_err(|e| {
+        TaggerError::InvalidModel(format!("Testing Lab worker failed to start: {e}"))
+    })?;
+    let provider = ready
+        .first()
+        .map(|r| r.provider.clone())
+        .unwrap_or_else(|| "Unknown".to_string());
+    let output = supervisor
+        .tag_item_with_overrides(
+            "lab-test",
+            image_path,
+            TagMediaKind::from_path(image_path),
+            Some(0.05),
+            Some(500),
+            &cancel,
+        )
+        .map_err(|e| {
+            supervisor.stop();
+            TaggerError::InvalidModel(format!("Testing Lab inference failed: {e}"))
+        })?;
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    supervisor.stop();
+
+    Ok(LabTagOutput {
+        rating: output.rating,
+        tags: output.tags,
+        model_ids: selected.into_iter().map(|m| m.id).collect(),
+        provider,
+        elapsed_ms,
+    })
+}
+
+/// Apply scored tags (`source = 'model'`) while preserving all `source = 'manual'` tags
+/// and updating `<stem>.seiri.json` (respecting `manual_tags` and `manual_tags.rating`).
 pub(crate) fn persist_tag_output(
     db: &LibraryDb,
     item: &TagWorkItem,
     output: &WorkerTagOutput,
+    models_used: &[String],
     export_sidecar: bool,
+    save_confidences: bool,
 ) -> Result<(), TaggerError> {
     let scored: Vec<ScoredTag> = output.tags.iter().map(ScoredTag::from).collect();
-    // Passing `model_id = None` clears old `source = 'model'` rows cleanly for Union-Max
-    // replacement without ever deleting `source = 'manual'` or `source = 'sidecar'`.
     db.replace_tags(item.media_id, TagSource::Model, None, &scored)?;
-    if let Some(ref rating) = output.rating {
+
+    let existing_manual_rating = read_seiri_sidecar_or_default(&seiri_sidecar_path_for(&item.path))
+        .ok()
+        .and_then(|d| d.manual_tags.rating);
+    if existing_manual_rating.is_none()
+        && let Some(ref rating) = output.rating
+    {
         db.set_rating(item.media_id, Some(&rating.name))?;
     }
     db.set_tag_error(item.media_id, None)?;
 
     if export_sidecar {
-        let links = dedup_tag_links(db.tags_for(item.media_id)?);
-        let sidecar_tags: Vec<SidecarTag> = links
-            .into_iter()
-            .map(|l| SidecarTag {
-                name: l.name,
-                category: l.category,
-            })
+        let model_tags_for_json: Vec<(String, seiri_core::TagCategory, f32)> = output
+            .tags
+            .iter()
+            .map(|t| (t.name.clone(), t.category, t.score))
             .collect();
-        let sidecar = sidecar_path_for(&item.path);
-        let _ = write_sidecar(&sidecar, &sidecar_tags);
+        let rating_for_json = output.rating.as_ref().map(|r| (r.name.as_str(), r.score));
+        let now_iso = crate::vlm_whisper::current_utc_iso_string();
+        if let Ok(doc) = apply_model_tags_to_seiri(
+            &item.path,
+            rating_for_json,
+            &model_tags_for_json,
+            models_used,
+            &now_iso,
+            save_confidences,
+        ) && let Ok(meta) = std::fs::metadata(seiri_sidecar_path_for(&item.path))
+            && let Ok(mod_t) = meta.modified()
+            && let Ok(dur) = mod_t.duration_since(std::time::UNIX_EPOCH)
+        {
+            let _ = db.set_seiri_mtime(
+                item.media_id,
+                Some(&crate::vlm_whisper::format_unix_utc(dur.as_secs())),
+            );
+            let _ = doc;
+        }
     }
     Ok(())
 }

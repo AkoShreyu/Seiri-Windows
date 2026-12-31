@@ -222,7 +222,9 @@ pub enum QuickAction {
     TagRetag,
     MoveToTrash,
     DeletePermanently,
-    ExportSidecar,
+    CopyJson,
+    OpenJson,
+    ClearTags,
     CopyPath,
 }
 
@@ -237,7 +239,9 @@ impl QuickAction {
         Self::TagRetag,
         Self::MoveToTrash,
         Self::DeletePermanently,
-        Self::ExportSidecar,
+        Self::CopyJson,
+        Self::OpenJson,
+        Self::ClearTags,
         Self::CopyPath,
     ];
 
@@ -253,7 +257,9 @@ impl QuickAction {
             Self::TagRetag => "Tag / Retag",
             Self::MoveToTrash => "Move to Trash",
             Self::DeletePermanently => "Delete permanently",
-            Self::ExportSidecar => "Export .txt",
+            Self::CopyJson => "Copy JSON",
+            Self::OpenJson => "Open JSON",
+            Self::ClearTags => "Clear tags",
             Self::CopyPath => "Copy path",
         }
     }
@@ -285,7 +291,7 @@ impl QuickAction {
             Self::Favorite,
             Self::Copy,
             Self::TagRetag,
-            Self::ExportSidecar,
+            Self::ClearTags,
             Self::MoveToTrash,
         ]
     }
@@ -309,7 +315,7 @@ impl QuickAction {
                 | Self::TagRetag
                 | Self::MoveToTrash
                 | Self::DeletePermanently
-                | Self::ExportSidecar
+                | Self::ClearTags
                 | Self::CopyPath
         )
     }
@@ -1060,6 +1066,31 @@ impl Default for CustomModelSetting {
     }
 }
 
+/// User-saved confidence threshold preset persisted in `settings.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomThresholdPreset {
+    pub name: String,
+    pub general: f32,
+    pub character: f32,
+    pub franchise: f32,
+    pub artist: f32,
+    pub meta: f32,
+}
+
+impl Default for CustomThresholdPreset {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            general: 0.35,
+            character: 0.85,
+            franchise: 0.35,
+            artist: 0.35,
+            meta: 0.35,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TaggerSettings {
@@ -1074,13 +1105,17 @@ pub struct TaggerSettings {
     pub custom_models: Vec<CustomModelSetting>,
     pub general_threshold: f32,
     pub character_threshold: f32,
-    pub copyright_threshold: f32,
+    pub franchise_threshold: f32,
     pub artist_threshold: f32,
     pub meta_threshold: f32,
     pub max_tags: u32,
     pub overwrite_existing: bool,
     #[serde(default = "default_true")]
     pub write_sidecar: bool,
+    #[serde(default = "default_true")]
+    pub save_tag_confidences: bool,
+    #[serde(default)]
+    pub custom_presets: Vec<CustomThresholdPreset>,
     pub video_keyframes: u32,
     pub use_danbooru_aliases: bool,
 }
@@ -1096,12 +1131,14 @@ impl Default for TaggerSettings {
             custom_models: Vec::new(),
             general_threshold: 0.35,
             character_threshold: 0.85,
-            copyright_threshold: 0.35,
+            franchise_threshold: 0.35,
             artist_threshold: 0.35,
             meta_threshold: 0.35,
             max_tags: 128,
             overwrite_existing: false,
             write_sidecar: true,
+            save_tag_confidences: true,
+            custom_presets: Vec::new(),
             video_keyframes: 8,
             use_danbooru_aliases: true,
         }
@@ -1384,7 +1421,7 @@ mod tests {
             TagCategory::Character,
             TagCategory::Artist,
             TagCategory::General,
-            TagCategory::Copyright,
+            TagCategory::Franchise,
             TagCategory::Meta,
             TagCategory::Rating,
         ];
@@ -1405,6 +1442,26 @@ mod tests {
         assert!(parsed.gallery.inspector_overflow_actions.is_empty());
         assert!(parsed.gallery.selection_bar_overflow_actions.is_empty());
         assert!(parsed.tagger.write_sidecar);
+        assert!(parsed.tagger.save_tag_confidences);
+        assert!(parsed.tagger.custom_presets.is_empty());
+
+        let mut with_preset = parsed;
+        with_preset
+            .tagger
+            .custom_presets
+            .push(CustomThresholdPreset {
+                name: "Anime strict".to_string(),
+                general: 0.42,
+                character: 0.88,
+                franchise: 0.50,
+                artist: 0.30,
+                meta: 0.45,
+            });
+        let p_toml = with_preset.to_toml().expect("serialize preset");
+        let p_back = Settings::from_toml(&p_toml).expect("reparse preset");
+        assert_eq!(p_back.tagger.custom_presets.len(), 1);
+        assert_eq!(p_back.tagger.custom_presets[0].name, "Anime strict");
+        assert!((p_back.tagger.custom_presets[0].franchise - 0.50).abs() < 1e-6);
     }
 
     #[test]

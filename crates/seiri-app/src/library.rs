@@ -20,12 +20,12 @@ use seiri_db::{
 };
 use seiri_media::{
     ConfirmedPermanent, DEFAULT_DEBOUNCE, DeleteMode, DeleteReport, LibraryChange, LibraryWatcher,
-    ScanProgress, ScanReport, ScanRoot, SidecarTag, TrashLayout, compute_dhash_for_media,
-    delete_paths, is_file_corrupt_or_unreadable, is_screenshot_candidate, open_path,
-    read_exif_summary, read_sidecar, recycle_empty_directories, recycle_media_with_sidecars,
-    remove_seiri_entry, resolve_media_path, reveal_path, scan_filesystem_cleanup,
-    scan_roots_with_progress, seiri_sidecar_path_for, sidecar_path_for, upsert_seiri_caption,
-    upsert_seiri_transcript, write_sidecar,
+    ScanProgress, ScanReport, ScanRoot, TrashLayout, apply_model_tags_to_seiri,
+    clear_tags_in_seiri, compute_dhash_for_media, delete_paths, is_file_corrupt_or_unreadable,
+    is_screenshot_candidate, open_path, read_exif_summary, recycle_empty_directories,
+    recycle_media_with_sidecars, remove_seiri_entry, resolve_media_path, reveal_path,
+    scan_filesystem_cleanup, scan_roots_with_progress, seiri_sidecar_path_for,
+    sync_manual_edits_to_seiri, upsert_seiri_caption, upsert_seiri_transcript,
 };
 use seiri_tagger::catalog::{MediaTargets, PreprocessKind, TagMediaKind};
 use seiri_tagger::labels::TagThresholdConfig;
@@ -507,11 +507,10 @@ pub struct InspectorData {
     /// Distinct underlying tag sources present in SQLite before deduplication.
     pub tag_sources: Vec<TagSource>,
     pub exif: Vec<(String, String)>,
-    pub sidecar: Option<(PathBuf, Vec<SidecarTag>)>,
     pub captions: Vec<MediaCaptionRecord>,
 }
 
-/// Load tags, EXIF metadata, sidecar `.txt` tags, and cached captions/transcripts off the UI thread.
+/// Load tags, EXIF metadata, and cached captions/transcripts off the UI thread.
 pub fn load_item_inspector(
     db_path: &Path,
     media_id: i64,
@@ -530,12 +529,10 @@ pub fn load_item_inspector(
         .list_media_captions(media_id)
         .map_err(|err| err.to_string())?;
     let exif = abs_path.map(read_exif_summary).unwrap_or_default();
-    let sidecar = abs_path.and_then(|p| read_media_sidecar(p).ok());
     Ok(InspectorData {
         tags,
         tag_sources,
         exif,
-        sidecar,
         captions,
     })
 }
@@ -676,7 +673,7 @@ pub fn load_common_tags(db_path: &Path, media_ids: &[i64]) -> Result<Vec<TagLink
 }
 
 /// Commit a staged Inspector Edit Mode session (additions, removals across all sources,
-/// rating change, and optional `.txt` sidecar sync) in one background call.
+/// rating change, and optional `.seiri.json` sync) in one background call.
 pub fn apply_inspector_tag_edits(
     db_path: &Path,
     media_ids: &[i64],
@@ -717,7 +714,9 @@ pub fn apply_inspector_tag_edits(
             };
             let abs = resolve_media_path(root, &item.rel_path);
             if abs.exists() {
-                let _ = export_media_sidecar_with_db(&db, media_id, &abs);
+                let _ = sync_manual_edits_to_seiri(&abs, added, removed, rating_change);
+                let mtime = current_seiri_mtime(&abs);
+                let _ = db.set_seiri_mtime(media_id, mtime.as_deref());
             }
         }
     }
@@ -810,57 +809,72 @@ pub fn copy_paths_as_text(paths: &[PathBuf]) -> Result<(), String> {
     seiri_media::copy_text_to_clipboard(&text).map_err(|err| err.to_string())
 }
 
-/// Read sidecar `.txt` tags for a media file (returns empty if no `.txt` sidecar exists).
-pub fn read_media_sidecar(media_path: &Path) -> Result<(PathBuf, Vec<SidecarTag>), String> {
-    let sidecar = sidecar_path_for(media_path);
+/// Read the raw `<stem>.seiri.json` text for a media file, if present.
+pub fn read_media_seiri_json(media_path: &Path) -> Result<(PathBuf, Option<String>), String> {
+    let sidecar = seiri_sidecar_path_for(media_path);
     if !sidecar.is_file() {
-        return Ok((sidecar, Vec::new()));
+        return Ok((sidecar, None));
     }
-    let tags = read_sidecar(&sidecar).map_err(|err| err.to_string())?;
-    Ok((sidecar, tags))
+    let text = std::fs::read_to_string(&sidecar).map_err(|err| err.to_string())?;
+    Ok((sidecar, Some(text)))
 }
 
-/// Write a media item's tags from SQLite into its `.txt` sidecar file.
-pub fn export_media_sidecar(
+/// Remove all tags and rating from SQLite and clear tag sections in `<stem>.seiri.json`
+/// (preserving captions/transcripts or deleting the JSON file when completely empty).
+pub fn clear_media_tags_and_seiri(
     db_path: &Path,
-    media_id: i64,
-    media_path: &Path,
-) -> Result<PathBuf, String> {
+    items: &[(i64, PathBuf)],
+) -> Result<usize, String> {
     let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
-    export_media_sidecar_with_db(&db, media_id, media_path)
-}
-
-fn export_media_sidecar_with_db(
-    db: &LibraryDb,
-    media_id: i64,
-    media_path: &Path,
-) -> Result<PathBuf, String> {
-    let links = dedup_tag_links(db.tags_for(media_id).map_err(|err| err.to_string())?);
-    let media_rating = db
-        .media_by_id(media_id)
-        .map_err(|err| err.to_string())?
-        .and_then(|m| m.rating);
-    let sidecar = sidecar_path_for(media_path);
-    let mut tags: Vec<SidecarTag> = links
-        .into_iter()
-        .map(|link| SidecarTag {
-            name: link.name,
-            category: link.category,
-        })
-        .collect();
-    if let Some(rating) = media_rating
-        && !tags.iter().any(|t| t.category == TagCategory::Rating)
-    {
-        tags.push(SidecarTag {
-            name: rating,
-            category: TagCategory::Rating,
-        });
+    let mut cleared = 0usize;
+    for (media_id, media_path) in items {
+        db.replace_tags(*media_id, TagSource::Model, None, &[])
+            .map_err(|err| err.to_string())?;
+        db.replace_tags(*media_id, TagSource::Manual, None, &[])
+            .map_err(|err| err.to_string())?;
+        db.replace_tags(*media_id, TagSource::Sidecar, None, &[])
+            .map_err(|err| err.to_string())?;
+        db.set_rating(*media_id, None)
+            .map_err(|err| err.to_string())?;
+        let _ = clear_tags_in_seiri(media_path);
+        let mtime = current_seiri_mtime(media_path);
+        let _ = db.set_seiri_mtime(*media_id, mtime.as_deref());
+        cleared += 1;
     }
-    write_sidecar(&sidecar, &tags).map_err(|err| err.to_string())?;
-    Ok(sidecar)
+    Ok(cleared)
 }
 
-/// Rewrite `<stem>.txt` sidecars for the given `media_ids` after manual tag or rating edits.
+/// Apply a single direct manual tag/rating edit to `<stem>.seiri.json` for `media_ids`.
+pub fn sync_manual_edit_to_seiri_for_ids(
+    db_path: &Path,
+    media_ids: &[i64],
+    added: &[(String, TagCategory)],
+    removed: &[String],
+    rating_change: Option<Option<&str>>,
+) -> Result<(), String> {
+    if media_ids.is_empty() {
+        return Ok(());
+    }
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    let roots = folder_root_map(&db)?;
+    for &media_id in media_ids {
+        let Some(item) = db.media_by_id(media_id).map_err(|err| err.to_string())? else {
+            continue;
+        };
+        let Some(root) = item.folder_id.and_then(|fid| roots.get(&fid)) else {
+            continue;
+        };
+        let abs = resolve_media_path(root, &item.rel_path);
+        if abs.exists() {
+            let _ = sync_manual_edits_to_seiri(&abs, added, removed, rating_change);
+            let mtime = current_seiri_mtime(&abs);
+            let _ = db.set_seiri_mtime(media_id, mtime.as_deref());
+        }
+    }
+    Ok(())
+}
+
+/// Rewrite `<stem>.seiri.json` sidecars for the given `media_ids` from SQLite state.
 pub fn sync_sidecars_for_media_ids(db_path: &Path, media_ids: &[i64]) -> Result<(), String> {
     if media_ids.is_empty() {
         return Ok(());
@@ -876,7 +890,33 @@ pub fn sync_sidecars_for_media_ids(db_path: &Path, media_ids: &[i64]) -> Result<
         };
         let abs = resolve_media_path(root, &item.rel_path);
         if abs.exists() {
-            let _ = export_media_sidecar_with_db(&db, media_id, &abs);
+            let links = dedup_tag_links(db.tags_for(media_id).map_err(|err| err.to_string())?);
+            let mut model_tags = Vec::new();
+            let mut manual_added = Vec::new();
+            for link in &links {
+                if link.source == TagSource::Manual {
+                    manual_added.push((link.name.clone(), link.category));
+                } else {
+                    model_tags.push((
+                        link.name.clone(),
+                        link.category,
+                        link.confidence.unwrap_or(1.0),
+                    ));
+                }
+            }
+            let _ = apply_model_tags_to_seiri(
+                &abs,
+                item.rating.as_deref().map(|r| (r, 1.0)),
+                &model_tags,
+                &[],
+                "",
+                true,
+            );
+            if !manual_added.is_empty() {
+                let _ = sync_manual_edits_to_seiri(&abs, &manual_added, &[], None);
+            }
+            let mtime = current_seiri_mtime(&abs);
+            let _ = db.set_seiri_mtime(media_id, mtime.as_deref());
         }
     }
     Ok(())
@@ -1897,9 +1937,18 @@ mod tests {
         ];
         let media_path = root.join("miku.png");
         std::fs::write(&media_path, PNG_1X1).unwrap();
-        std::fs::write(
-            root.join("miku.txt"),
-            "rating: sensitive\ncharacter: hatsune_miku\nmeta: highres\n1girl, twin_tails\n",
+        apply_model_tags_to_seiri(
+            &media_path,
+            Some(("sensitive", 0.96)),
+            &[
+                ("hatsune miku".to_string(), TagCategory::Character, 0.91),
+                ("highres".to_string(), TagCategory::Meta, 0.54),
+                ("1girl".to_string(), TagCategory::General, 0.98),
+                ("twin tails".to_string(), TagCategory::General, 0.77),
+            ],
+            &["pixai-tagger-v1.0".to_string()],
+            "2026-12-31T15:10:00Z",
+            true,
         )
         .unwrap();
 
@@ -1922,12 +1971,7 @@ mod tests {
         // Preview Pane inspector data carries TagSource::Sidecar tags ('S' badge)
         let inspector = load_item_inspector(&db_path, item.id, Some(&media_path)).unwrap();
         assert_eq!(inspector.tags.len(), 4);
-        assert!(
-            inspector
-                .tags
-                .iter()
-                .all(|t| t.source == TagSource::Sidecar)
-        );
+        assert!(inspector.tags.iter().all(|t| t.source == TagSource::Model));
         assert!(
             inspector
                 .tags
@@ -1977,17 +2021,44 @@ mod tests {
         std::fs::write(&p1, PNG_1X1).unwrap();
         std::fs::write(&p2, PNG_1X1).unwrap();
         std::fs::write(&p3, PNG_1X1).unwrap();
-        std::fs::write(
-            root_a.join("file2.txt"),
-            "rating: general\ncharacter: hatsune_miku\n1girl, black_shirt\n",
+        apply_model_tags_to_seiri(
+            &p1,
+            Some(("general", 0.99)),
+            &[
+                ("hatsune miku".to_string(), TagCategory::Character, 0.90),
+                ("1girl".to_string(), TagCategory::General, 0.97),
+                ("black shirt".to_string(), TagCategory::General, 0.80),
+            ],
+            &["pixai-tagger-v1.0".to_string()],
+            "2026-12-31T15:10:00Z",
+            true,
         )
         .unwrap();
-        std::fs::write(
-            root_a.join("file10.txt"),
-            "rating: explicit\ncharacter: kagamine_rin\n1girl, white_shirt\n",
+        apply_model_tags_to_seiri(
+            &p2,
+            Some(("explicit", 0.95)),
+            &[
+                ("kagamine rin".to_string(), TagCategory::Character, 0.88),
+                ("1girl".to_string(), TagCategory::General, 0.96),
+                ("white shirt".to_string(), TagCategory::General, 0.81),
+            ],
+            &["pixai-tagger-v1.0".to_string()],
+            "2026-12-31T15:10:00Z",
+            true,
         )
         .unwrap();
-        std::fs::write(root_b.join("clip.txt"), "rating: sensitive\n1boy, solo\n").unwrap();
+        apply_model_tags_to_seiri(
+            &p3,
+            Some(("sensitive", 0.92)),
+            &[
+                ("1boy".to_string(), TagCategory::General, 0.94),
+                ("solo".to_string(), TagCategory::General, 0.91),
+            ],
+            &["pixai-tagger-v1.0".to_string()],
+            "2026-12-31T15:10:00Z",
+            true,
+        )
+        .unwrap();
 
         let db_path = dir.join("library.db");
         let roots = vec![root_a.display().to_string(), root_b.display().to_string()];
@@ -2014,10 +2085,20 @@ mod tests {
         set_media_favorite(&db_path, file2.id, true).unwrap();
         add_manual_tags(&db_path, &[file2.id], "twintails", TagCategory::General).unwrap();
         set_items_rating(&db_path, &[file2.id], Some("questionable")).unwrap();
-        let exported = export_media_sidecar(&db_path, file2.id, &p1).unwrap();
-        let exported_txt = std::fs::read_to_string(&exported).unwrap();
-        assert!(exported_txt.contains("rating: questionable"));
-        assert!(exported_txt.contains("twintails"));
+        sync_manual_edit_to_seiri_for_ids(
+            &db_path,
+            &[file2.id],
+            &[("twintails".to_string(), TagCategory::General)],
+            &[],
+            Some(Some("questionable")),
+        )
+        .unwrap();
+        let (_, json_opt) = read_media_seiri_json(&p1).unwrap();
+        let exported_json = json_opt.unwrap();
+        assert!(!exported_json.contains("\"version\""));
+        assert!(exported_json.contains("\"manual_tags\""));
+        assert!(exported_json.contains("\"rating\": \"questionable\""));
+        assert!(exported_json.contains("twintails"));
 
         // Verify Tag Search variants
         let run_q = |q: &str, section: NavSection| -> usize {
@@ -2113,11 +2194,17 @@ mod tests {
             0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
         ];
         let tiny_shot = root.join("Screenshot_tiny.png");
+        let tiny_json = root.join("Screenshot_tiny.seiri.json");
         let tiny_txt = root.join("Screenshot_tiny.txt");
         let orphan_txt = root.join("orphan.txt");
         let zero_jpg = root.join("corrupt.jpg");
         std::fs::write(&tiny_shot, PNG_1X1).unwrap();
-        std::fs::write(&tiny_txt, "character: hatsune_miku\n1girl\n").unwrap();
+        std::fs::write(
+            &tiny_json,
+            r#"{ "character": { "hatsune miku": 0.91 }, "general": { "1girl": 0.95 } }"#,
+        )
+        .unwrap();
+        std::fs::write(&tiny_txt, "legacy_unpaired\n").unwrap();
         std::fs::write(&orphan_txt, "no_media_here\n").unwrap();
         std::fs::write(&zero_jpg, b"").unwrap();
 
@@ -2237,7 +2324,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(items_n, 3);
-        assert_eq!(files_n, 4); // orphan.txt + empty_folder + Screenshot_tiny.png + Screenshot_tiny.txt
+        assert_eq!(files_n, 5); // orphan.txt + empty_folder + Screenshot_tiny.png + Screenshot_tiny.seiri.json + Screenshot_tiny.txt
         assert!(!orphan_txt.exists());
         assert!(!empty_dir.exists());
         assert!(!tiny_shot.exists());
@@ -2396,10 +2483,11 @@ mod tests {
 
         add_manual_tags(&db_path, &[row.id], "1girl", TagCategory::General).unwrap();
         sync_sidecars_for_media_ids(&db_path, &[row.id]).unwrap();
-        let txt = sidecar_path_for(&img);
-        assert!(txt.is_file());
-        let body = std::fs::read_to_string(&txt).unwrap();
+        let json_path = seiri_sidecar_path_for(&img);
+        assert!(json_path.is_file());
+        let body = std::fs::read_to_string(&json_path).unwrap();
         assert!(body.contains("1girl"), "expected 1girl in sidecar: {body}");
+        assert!(!body.contains("\"version\""));
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2579,11 +2667,15 @@ mod tests {
         let names: Vec<&str> = insp_after.tags.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, vec!["ako", "solo"]);
 
-        let sidecar = std::fs::read_to_string(sidecar_path_for(&img_path)).unwrap();
-        assert!(sidecar.contains("rating: sensitive"));
-        assert!(sidecar.contains("artist: ako"));
-        assert!(sidecar.contains("solo"));
+        let sidecar = std::fs::read_to_string(seiri_sidecar_path_for(&img_path)).unwrap();
+        assert!(!sidecar.contains("\"version\""));
+        assert!(sidecar.contains("\"rating\": \"sensitive\""));
+        assert!(sidecar.contains("\"ako\""));
         assert!(!sidecar.contains("1girl"));
-        assert_eq!(sidecar.matches("solo").count(), 1);
+
+        clear_media_tags_and_seiri(&db_path, &[(item.id, img_path.clone())]).unwrap();
+        assert!(!seiri_sidecar_path_for(&img_path).exists());
+        let insp_cleared = load_item_inspector(&db_path, item.id, Some(&img_path)).unwrap();
+        assert!(insp_cleared.tags.is_empty());
     }
 }

@@ -378,12 +378,17 @@ fn watcher_syncs_sidecar_create_edit_and_delete_within_500ms() {
     let watcher =
         LibraryWatcher::spawn(&db_path, &canonical, folder_id, DEFAULT_DEBOUNCE, tx).unwrap();
 
-    // 1. Create .txt sidecar beside existing media
-    let txt_path = canonical.join("pic.txt");
+    // 1. Create .seiri.json sidecar beside existing media
+    let json_path = canonical.join("pic.seiri.json");
     let started = Instant::now();
     std::fs::write(
-        &txt_path,
-        "rating: sensitive\ncharacter: rem\n1girl, smile\n",
+        &json_path,
+        r#"{
+  "rating": { "sensitive": 0.92 },
+  "character": { "rem": 0.88 },
+  "general": { "1girl": 0.95, "smile": 0.72 },
+  "manual_tags": { "general": ["keep manual"] }
+}"#,
     )
     .unwrap();
     let created = wait_change(&rx, started, |events| {
@@ -398,7 +403,7 @@ fn watcher_syncs_sidecar_create_edit_and_delete_within_500ms() {
     let tags = db.tags_for(item.id).unwrap();
     assert!(
         tags.iter()
-            .any(|t| t.name == "rem" && t.source == TagSource::Sidecar)
+            .any(|t| t.name == "rem" && t.source == TagSource::Model)
     );
     assert!(
         tags.iter()
@@ -406,10 +411,18 @@ fn watcher_syncs_sidecar_create_edit_and_delete_within_500ms() {
     );
     drop(db);
 
-    // 2. Edit .txt sidecar
+    // 2. Edit .seiri.json sidecar
     std::thread::sleep(Duration::from_millis(50));
     let started = Instant::now();
-    std::fs::write(&txt_path, "rating: explicit\n1girl, winking\n").unwrap();
+    std::fs::write(
+        &json_path,
+        r#"{
+  "rating": { "explicit": 0.95 },
+  "general": { "1girl": 0.95, "winking": 0.81 },
+  "manual_tags": { "general": ["keep manual"] }
+}"#,
+    )
+    .unwrap();
     let edited = wait_change(&rx, started, |events| {
         events
             .iter()
@@ -422,12 +435,12 @@ fn watcher_syncs_sidecar_create_edit_and_delete_within_500ms() {
     let tags = db.tags_for(item.id).unwrap();
     assert!(
         tags.iter()
-            .any(|t| t.name == "winking" && t.source == TagSource::Sidecar)
+            .any(|t| t.name == "winking" && t.source == TagSource::Model)
     );
     assert!(
         !tags
             .iter()
-            .any(|t| t.name == "rem" && t.source == TagSource::Sidecar)
+            .any(|t| t.name == "rem" && t.source == TagSource::Model)
     );
     assert!(
         tags.iter()
@@ -435,9 +448,9 @@ fn watcher_syncs_sidecar_create_edit_and_delete_within_500ms() {
     );
     drop(db);
 
-    // 3. Delete .txt sidecar
+    // 3. Delete .seiri.json sidecar
     let started = Instant::now();
-    std::fs::remove_file(&txt_path).unwrap();
+    std::fs::remove_file(&json_path).unwrap();
     let deleted = wait_change(&rx, started, |events| {
         events
             .iter()
@@ -449,11 +462,9 @@ fn watcher_syncs_sidecar_create_edit_and_delete_within_500ms() {
     assert!(row.sidecar_rel.is_none());
     assert!(row.sidecar_mtime.is_none());
     let tags = db.tags_for(item.id).unwrap();
+    assert!(!tags.iter().any(|t| t.source == TagSource::Model));
     assert!(!tags.iter().any(|t| t.source == TagSource::Sidecar));
-    assert!(
-        tags.iter()
-            .any(|t| t.name == "keep manual" && t.source == TagSource::Manual)
-    );
+    assert!(!tags.iter().any(|t| t.source == TagSource::Manual));
 
     drop(watcher);
     let _ = std::fs::remove_dir_all(root);

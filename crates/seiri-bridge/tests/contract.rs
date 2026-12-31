@@ -939,10 +939,11 @@ async fn backup_gates_resume_dedupe_collision_disk_full_and_large_original() {
         .join("Pictures")
         .join("Reddit")
         .join("IMG_0001.png");
-    let expected_txt = expected_img.with_extension("txt");
+    let expected_sidecar = expected_img.with_extension("seiri.json");
     assert_eq!(std::fs::read(&expected_img).unwrap(), orig1);
-    let sidecar_text = std::fs::read_to_string(&expected_txt).unwrap();
+    let sidecar_text = std::fs::read_to_string(&expected_sidecar).unwrap();
     assert!(sidecar_text.contains("hatsune miku"));
+    assert!(!sidecar_text.contains("\"version\""));
 
     // Deduplicate same SHA in another album without writing a duplicate image
     let job2: CreateJobResponseDto = client
