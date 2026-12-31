@@ -1371,3 +1371,60 @@ fn folder_stats_all_aggregates_kinds_tags_bytes_and_rescan_timestamp() {
     assert_eq!(s2.total_bytes, 0);
     assert_eq!(s2.last_rescanned_at, None);
 }
+
+#[test]
+fn dedup_tag_links_prefers_manual_then_model_then_sidecar() {
+    let input = vec![
+        seiri_db::TagLink {
+            name: "1girl".to_string(),
+            category: TagCategory::General,
+            source: TagSource::Sidecar,
+            model_id: None,
+            confidence: Some(1.0),
+        },
+        seiri_db::TagLink {
+            name: "1girl".to_string(),
+            category: TagCategory::General,
+            source: TagSource::Model,
+            model_id: Some("wd-v3".to_string()),
+            confidence: Some(0.92),
+        },
+        seiri_db::TagLink {
+            name: "hatsune miku".to_string(),
+            category: TagCategory::Character,
+            source: TagSource::Sidecar,
+            model_id: None,
+            confidence: Some(1.0),
+        },
+        seiri_db::TagLink {
+            name: "hatsune miku".to_string(),
+            category: TagCategory::Character,
+            source: TagSource::Manual,
+            model_id: None,
+            confidence: None,
+        },
+        seiri_db::TagLink {
+            name: "hatsune miku".to_string(),
+            category: TagCategory::Character,
+            source: TagSource::Model,
+            model_id: Some("wd-v3".to_string()),
+            confidence: Some(0.88),
+        },
+        seiri_db::TagLink {
+            name: "solo".to_string(),
+            category: TagCategory::General,
+            source: TagSource::Sidecar,
+            model_id: None,
+            confidence: Some(1.0),
+        },
+    ];
+    let deduped = seiri_db::dedup_tag_links(input);
+    assert_eq!(deduped.len(), 3);
+    assert_eq!(deduped[0].name, "1girl");
+    assert_eq!(deduped[0].source, TagSource::Model);
+    assert_eq!(deduped[0].confidence, Some(0.92));
+    assert_eq!(deduped[1].name, "hatsune miku");
+    assert_eq!(deduped[1].source, TagSource::Manual);
+    assert_eq!(deduped[2].name, "solo");
+    assert_eq!(deduped[2].source, TagSource::Sidecar);
+}

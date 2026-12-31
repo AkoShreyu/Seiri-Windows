@@ -16,7 +16,7 @@ use seiri_db::{
     CaptionKind, DuplicateItem, ExactDuplicateGroup, FolderCoverage, FolderDirectoryTree,
     FolderRecord, FolderStats, LibraryCounts, LibraryDb, MediaCaptionRecord, NearDuplicateGroup,
     SimilarImageGroup, SmartAlbumQuery, SmartAlbumSummary, TagExplorerRow, TagFailureRecord,
-    TagHit, TagLink, TagSuggestion, TaggingDashboardItem, TaggingListFilter,
+    TagHit, TagLink, TagSuggestion, TaggingDashboardItem, TaggingListFilter, dedup_tag_links,
 };
 use seiri_media::{
     ConfirmedPermanent, DEFAULT_DEBOUNCE, DeleteMode, DeleteReport, LibraryChange, LibraryWatcher,
@@ -502,7 +502,10 @@ pub fn load_tags_directory(
 /// Full inspector data loaded off the UI thread for one selected media item (`M5-T01`).
 #[derive(Debug, Clone, Default)]
 pub struct InspectorData {
+    /// Deduplicated tags for UI display (`Manual > Model > Sidecar` precedence).
     pub tags: Vec<TagLink>,
+    /// Distinct underlying tag sources present in SQLite before deduplication.
+    pub tag_sources: Vec<TagSource>,
     pub exif: Vec<(String, String)>,
     pub sidecar: Option<(PathBuf, Vec<SidecarTag>)>,
     pub captions: Vec<MediaCaptionRecord>,
@@ -515,7 +518,14 @@ pub fn load_item_inspector(
     abs_path: Option<&Path>,
 ) -> Result<InspectorData, String> {
     let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
-    let tags = db.tags_for(media_id).map_err(|err| err.to_string())?;
+    let raw_tags = db.tags_for(media_id).map_err(|err| err.to_string())?;
+    let mut tag_sources = Vec::with_capacity(3);
+    for src in [TagSource::Manual, TagSource::Sidecar, TagSource::Model] {
+        if raw_tags.iter().any(|t| t.source == src) {
+            tag_sources.push(src);
+        }
+    }
+    let tags = dedup_tag_links(raw_tags);
     let captions = db
         .list_media_captions(media_id)
         .map_err(|err| err.to_string())?;
@@ -523,6 +533,7 @@ pub fn load_item_inspector(
     let sidecar = abs_path.and_then(|p| read_media_sidecar(p).ok());
     Ok(InspectorData {
         tags,
+        tag_sources,
         exif,
         sidecar,
         captions,
@@ -664,6 +675,55 @@ pub fn load_common_tags(db_path: &Path, media_ids: &[i64]) -> Result<Vec<TagLink
     db.common_tags_for(media_ids).map_err(|err| err.to_string())
 }
 
+/// Commit a staged Inspector Edit Mode session (additions, removals across all sources,
+/// rating change, and optional `.txt` sidecar sync) in one background call.
+pub fn apply_inspector_tag_edits(
+    db_path: &Path,
+    media_ids: &[i64],
+    added: &[(String, TagCategory)],
+    removed: &[String],
+    rating_change: Option<Option<&str>>,
+    write_sidecar: bool,
+) -> Result<(), String> {
+    if media_ids.is_empty() {
+        return Ok(());
+    }
+    let db = LibraryDb::open(db_path).map_err(|err| err.to_string())?;
+    for name in removed {
+        if media_ids.len() == 1 {
+            db.remove_media_tag(media_ids[0], name, None)
+                .map_err(|err| err.to_string())?;
+        } else {
+            db.batch_remove_tag(media_ids, name)
+                .map_err(|err| err.to_string())?;
+        }
+    }
+    for (name, category) in added {
+        db.batch_add_manual_tag(media_ids, name, *category)
+            .map_err(|err| err.to_string())?;
+    }
+    if let Some(rating) = rating_change {
+        db.batch_set_rating(media_ids, rating)
+            .map_err(|err| err.to_string())?;
+    }
+    if write_sidecar {
+        let roots = folder_root_map(&db)?;
+        for &media_id in media_ids {
+            let Some(item) = db.media_by_id(media_id).map_err(|err| err.to_string())? else {
+                continue;
+            };
+            let Some(root) = item.folder_id.and_then(|fid| roots.get(&fid)) else {
+                continue;
+            };
+            let abs = resolve_media_path(root, &item.rel_path);
+            if abs.exists() {
+                let _ = export_media_sidecar_with_db(&db, media_id, &abs);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Update rating (`Some("general")`..`Some("explicit")` or `None`) for one or more items (`M5-T02`).
 pub fn set_items_rating(
     db_path: &Path,
@@ -775,7 +835,7 @@ fn export_media_sidecar_with_db(
     media_id: i64,
     media_path: &Path,
 ) -> Result<PathBuf, String> {
-    let links = db.tags_for(media_id).map_err(|err| err.to_string())?;
+    let links = dedup_tag_links(db.tags_for(media_id).map_err(|err| err.to_string())?);
     let media_rating = db
         .media_by_id(media_id)
         .map_err(|err| err.to_string())?
@@ -2423,5 +2483,107 @@ mod tests {
             SnapshotReuse::Fresh(fresh) => assert_eq!(fresh.total_matching, 0),
             SnapshotReuse::Unchanged(_) => panic!("first load has nothing to reuse"),
         }
+    }
+
+    #[test]
+    fn inspector_dedups_overlapping_sources_and_edit_save_removes_all_sources() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("seiri-dedup-save-{nanos}"));
+        let root = dir.join("photos");
+        std::fs::create_dir_all(&root).unwrap();
+        let img_path = root.join("sample.png");
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(&img_path, PNG_1X1).unwrap();
+
+        let db_path = dir.join("library.db");
+        let root_str = root.display().to_string();
+        rescan_roots(&db_path, &[root_str]).unwrap();
+
+        let db = LibraryDb::open(&db_path).unwrap();
+        let item = db.media_by_path("sample.png").unwrap().unwrap();
+        db.replace_tags(
+            item.id,
+            TagSource::Model,
+            Some("wd-v3"),
+            &[
+                seiri_db::ScoredTag {
+                    name: "1girl".to_string(),
+                    category: TagCategory::General,
+                    confidence: Some(0.95),
+                    model_id: Some("wd-v3".to_string()),
+                },
+                seiri_db::ScoredTag {
+                    name: "solo".to_string(),
+                    category: TagCategory::General,
+                    confidence: Some(0.88),
+                    model_id: Some("wd-v3".to_string()),
+                },
+            ],
+        )
+        .unwrap();
+        db.replace_tags(
+            item.id,
+            TagSource::Sidecar,
+            None,
+            &[
+                seiri_db::ScoredTag {
+                    name: "1girl".to_string(),
+                    category: TagCategory::General,
+                    confidence: Some(1.0),
+                    model_id: None,
+                },
+                seiri_db::ScoredTag {
+                    name: "solo".to_string(),
+                    category: TagCategory::General,
+                    confidence: Some(1.0),
+                    model_id: None,
+                },
+            ],
+        )
+        .unwrap();
+        db.add_manual_tag(item.id, "solo", TagCategory::General)
+            .unwrap();
+        drop(db);
+
+        let insp = load_item_inspector(&db_path, item.id, Some(&img_path)).unwrap();
+        assert_eq!(insp.tags.len(), 2);
+        assert_eq!(insp.tags[0].name, "1girl");
+        assert_eq!(insp.tags[0].source, TagSource::Model);
+        assert_eq!(insp.tags[1].name, "solo");
+        assert_eq!(insp.tags[1].source, TagSource::Manual);
+        assert_eq!(
+            insp.tag_sources,
+            vec![TagSource::Manual, TagSource::Sidecar, TagSource::Model]
+        );
+
+        apply_inspector_tag_edits(
+            &db_path,
+            &[item.id],
+            &[("ako".to_string(), TagCategory::Artist)],
+            &["1girl".to_string()],
+            Some(Some("sensitive")),
+            true,
+        )
+        .unwrap();
+
+        let insp_after = load_item_inspector(&db_path, item.id, Some(&img_path)).unwrap();
+        let names: Vec<&str> = insp_after.tags.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["ako", "solo"]);
+
+        let sidecar = std::fs::read_to_string(sidecar_path_for(&img_path)).unwrap();
+        assert!(sidecar.contains("rating: sensitive"));
+        assert!(sidecar.contains("artist: ako"));
+        assert!(sidecar.contains("solo"));
+        assert!(!sidecar.contains("1girl"));
+        assert_eq!(sidecar.matches("solo").count(), 1);
     }
 }

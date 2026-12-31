@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Inspector Duplicate Tags (`seiri-db`, `seiri-tagger`, `seiri-app`):** Added `seiri_db::dedup_tag_links` (`Manual > Model > Sidecar` precedence, preserving model confidence) and applied it in `load_item_inspector`, `export_media_sidecar_with_db`, and `persist_tag_output` so overlapping `model`/`manual` + `sidecar` rows in `media_tags` no longer display twice or write duplicate entries to `<stem>.txt`. Retained raw distinct provenance in `InspectorData::tag_sources` for `Details → Tag Source`, and changed direct tag chip removal to clear all sources (`source = None`) so removed tags never reappear on reload.
+
+### Added
+- **Inspector Edit Mode (`seiri-core`, `seiri-app`):** Added backwards-compatible `gallery.inspector_edit_mode` (`#[serde(default = "default_true")]`, default `true`) and a toggle under **Settings → Sidebar → Tags Section**. When enabled, the Inspector and Lightbox drawer open read-only (`Edit` button replaces `+ Add tag`, only the active rating chip is shown, tag chips hide `X`). Clicking `Edit` reveals `"no changes"` + `Cancel`, a full-width dashed `+ Tag` button directly above `Rating`, all rating chips, and chip `X` buttons; edits stay staged until `Save` writes to SQLite and `<stem>.txt`, while `Reset` reverts staged changes and stays in edit mode. Turning `Edit Mode` off retains direct-edit behavior.
+- **Interactive Settings → Sidebar Live Preview (`seiri-app`):** Updated the live Inspector preview to use the demo set (`Rating: General`, `Copyright: original`, `Artist: Ako`, `General: 1other, grey background, looking up, silhouette, solo, standing`, `Meta: highres`) and support live session-only `Edit Mode` (`Edit`, `Cancel` / `"no changes"`, dashed `+ Tag`, `Reset`, `Save`) and direct-edit toggling without touching disk files.
+
+### Changed
+- **Quick Actions & Tag Category Drag-and-Drop (`seiri-app`):** Replaced arrow/hide/move micro-buttons on **Settings → Sidebar** (`Row N`, `⋯ Overflow Menu`, always-visible `Hidden actions` drop zone) and **Settings → Floating Bar** (`Main Bar`, `⋯ Overflow Menu`, always-visible `Hidden actions` drop zone) as well as **Settings → Sidebar → Tags Section** category order rows with direct native GPUI drag-and-drop using 6-dot handles, drag preview pills, and drop-target highlights.
+
 ## [0.3.0-beta.6] - 2026-12-30
 
 ### Fixed

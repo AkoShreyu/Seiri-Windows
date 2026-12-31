@@ -1273,23 +1273,21 @@ fn render_single_inspector(
 
     if details_open {
         let tag_source_summary = || -> String {
-            if inspector.tags.is_empty() {
-                return "None".to_string();
-            }
-            let has_manual = inspector.tags.iter().any(|t| t.source == TagSource::Manual);
-            let has_sidecar = inspector
-                .tags
-                .iter()
-                .any(|t| t.source == TagSource::Sidecar);
-            let has_model = inspector.tags.iter().any(|t| t.source == TagSource::Model);
+            let has = |src: TagSource| {
+                if !inspector.tag_sources.is_empty() {
+                    inspector.tag_sources.contains(&src)
+                } else {
+                    inspector.tags.iter().any(|t| t.source == src)
+                }
+            };
             let mut parts = Vec::new();
-            if has_manual {
+            if has(TagSource::Manual) {
                 parts.push("Manual");
             }
-            if has_sidecar {
+            if has(TagSource::Sidecar) {
                 parts.push("Sidecar");
             }
-            if has_model {
+            if has(TagSource::Model) {
                 parts.push("Model");
             }
             if parts.is_empty() {
@@ -1628,7 +1626,8 @@ fn render_multi_inspector(
     cx: &mut Context<SeiriShell>,
 ) -> AnyElement {
     let pairs = shell.selected_items_with_paths();
-    let ids: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
+    let mut ids: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
+    ids.sort_unstable();
     let selected_set = &shell.current_tab().selected_ids;
     let selected_items: Vec<MediaItem> = shell
         .visible_items
@@ -1699,12 +1698,212 @@ fn render_multi_inspector(
         .into_any_element()
 }
 
-pub(crate) fn render_rating_bar(
+/// Diff computed from an [`InspectorTagDraft`] relative to its initial snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TagDraftDiff {
+    pub added: Vec<(String, TagCategory)>,
+    pub removed: Vec<String>,
+    pub rating_change: Option<Option<String>>,
+}
+
+impl TagDraftDiff {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.rating_change.is_none()
+    }
+}
+
+/// Staged tag & rating edits for Inspector Edit Mode (`Save` commits, `Reset` reverts).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct InspectorTagDraft {
+    pub target_ids: Vec<i64>,
+    pub original_tags: Vec<TagLink>,
+    pub tags: Vec<TagLink>,
+    pub original_rating: Option<Option<String>>,
+    pub rating: Option<Option<String>>,
+    pub rating_touched: bool,
+}
+
+impl InspectorTagDraft {
+    #[must_use]
+    pub fn new(
+        mut target_ids: Vec<i64>,
+        current_rating: Option<Option<&str>>,
+        tags: &[TagLink],
+    ) -> Self {
+        target_ids.sort_unstable();
+        target_ids.dedup();
+        let orig_rating = current_rating.map(|opt| opt.map(str::to_string));
+        Self {
+            target_ids,
+            original_tags: tags.to_vec(),
+            tags: tags.to_vec(),
+            original_rating: orig_rating.clone(),
+            rating: orig_rating,
+            rating_touched: false,
+        }
+    }
+
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        !self.diff().is_empty()
+    }
+
+    #[must_use]
+    pub fn diff(&self) -> TagDraftDiff {
+        let orig_names: std::collections::BTreeSet<String> = self
+            .original_tags
+            .iter()
+            .map(|t| seiri_core::normalize_tag_name(&t.name))
+            .collect();
+        let cur_names: std::collections::BTreeSet<String> = self
+            .tags
+            .iter()
+            .map(|t| seiri_core::normalize_tag_name(&t.name))
+            .collect();
+
+        let added = self
+            .tags
+            .iter()
+            .filter(|t| !orig_names.contains(&seiri_core::normalize_tag_name(&t.name)))
+            .map(|t| (t.name.clone(), t.category))
+            .collect();
+        let removed = self
+            .original_tags
+            .iter()
+            .filter(|t| !cur_names.contains(&seiri_core::normalize_tag_name(&t.name)))
+            .map(|t| t.name.clone())
+            .collect();
+        let rating_change = if self.rating_touched && self.rating != self.original_rating {
+            self.rating.clone()
+        } else {
+            None
+        };
+        TagDraftDiff {
+            added,
+            removed,
+            rating_change,
+        }
+    }
+
+    pub fn add_tag(&mut self, name: &str, category: TagCategory) -> bool {
+        let canonical = seiri_core::normalize_tag_name(name);
+        if canonical.is_empty()
+            || self
+                .tags
+                .iter()
+                .any(|t| seiri_core::normalize_tag_name(&t.name) == canonical)
+        {
+            return false;
+        }
+        self.tags.push(TagLink {
+            name: canonical,
+            category,
+            source: TagSource::Manual,
+            model_id: None,
+            confidence: None,
+        });
+        true
+    }
+
+    pub fn remove_tag(&mut self, name: &str) {
+        let canonical = seiri_core::normalize_tag_name(name);
+        self.tags
+            .retain(|t| seiri_core::normalize_tag_name(&t.name) != canonical);
+    }
+
+    pub fn set_rating(&mut self, rating: Option<String>) {
+        self.rating = Some(rating);
+        self.rating_touched = true;
+    }
+
+    pub fn reset(&mut self) {
+        self.tags = self.original_tags.clone();
+        self.rating = self.original_rating.clone();
+        self.rating_touched = false;
+    }
+}
+
+/// Default demo tags for the **Settings → Sidebar** live preview.
+#[must_use]
+pub(crate) fn default_settings_preview_tags() -> Vec<TagLink> {
+    let mk = |name: &str, category: TagCategory| TagLink {
+        name: name.to_string(),
+        category,
+        source: TagSource::Manual,
+        model_id: None,
+        confidence: None,
+    };
+    vec![
+        mk("original", TagCategory::Copyright),
+        mk("Ako", TagCategory::Artist),
+        mk("1other", TagCategory::General),
+        mk("grey background", TagCategory::General),
+        mk("looking up", TagCategory::General),
+        mk("silhouette", TagCategory::General),
+        mk("solo", TagCategory::General),
+        mk("standing", TagCategory::General),
+        mk("highres", TagCategory::Meta),
+    ]
+}
+
+fn rating_display_label(current: Option<Option<&str>>) -> &'static str {
+    match current {
+        Some(Some(raw)) => match Rating::parse(raw) {
+            Some(Rating::General) => "General",
+            Some(Rating::Sensitive) => "Sensitive",
+            Some(Rating::Questionable) => "Questionable",
+            Some(Rating::Explicit) => "Explicit",
+            None => "None",
+        },
+        Some(None) => "None",
+        None => "Mixed",
+    }
+}
+
+fn render_rating_bar_inner(
     target_ids: Vec<i64>,
     current: Option<Option<&str>>,
+    readonly_only_active: bool,
+    stage_in_draft: bool,
     p: &Palette,
     cx: &mut Context<SeiriShell>,
 ) -> AnyElement {
+    let mut row = h_flex()
+        .flex_shrink_0()
+        .gap(px(4.))
+        .items_center()
+        .flex_wrap()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(p.text_secondary)
+                .pr(px(4.))
+                .child("Rating"),
+        );
+
+    if readonly_only_active {
+        let label = rating_display_label(current);
+        return row
+            .child(
+                div()
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded(radius::SMALL)
+                    .border(BORDER)
+                    .border_color(p.selection_border)
+                    .bg(p.selection)
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(p.accent)
+                    .flex()
+                    .items_center()
+                    .child(label),
+            )
+            .into_any_element();
+    }
+
     let options: &[(
         Option<&'static str>,
         &'static str,
@@ -1727,19 +1926,6 @@ pub(crate) fn render_rating_bar(
         (Some(Rating::Explicit.as_str()), "E", "Explicit", "Explicit"),
         (None, "None", "None", "Clear rating (None)"),
     ];
-    let mut row = h_flex()
-        .flex_shrink_0()
-        .gap(px(4.))
-        .items_center()
-        .flex_wrap()
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(p.text_secondary)
-                .pr(px(4.))
-                .child("Rating"),
-        );
     for (ix, &(val, short_label, full_label, tip)) in options.iter().enumerate() {
         let active = current == Some(val);
         let display_label = if active { full_label } else { short_label };
@@ -1765,18 +1951,25 @@ pub(crate) fn render_rating_bar(
                 .tooltip(move |_, cx| seiri_ui::tooltip::label(tip, cx))
                 .child(display_label)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.apply_rating_edit(ids.clone(), val.map(str::to_string), cx);
+                    if stage_in_draft {
+                        if let Some(draft) = this.preview_tag_draft.as_mut() {
+                            draft.set_rating(val.map(str::to_string));
+                            cx.notify();
+                        }
+                    } else {
+                        this.apply_rating_edit(ids.clone(), val.map(str::to_string), cx);
+                    }
                 })),
         );
     }
     row.into_any_element()
 }
 
-pub(crate) fn render_tags_section(
+fn render_tag_input_editor(
     shell: &SeiriShell,
     target_ids: Vec<i64>,
-    current_rating: Option<Option<&str>>,
-    tags: &[TagLink],
+    multi: bool,
+    draft_mode: bool,
     p: &Palette,
     cx: &mut Context<SeiriShell>,
 ) -> AnyElement {
@@ -1796,7 +1989,328 @@ pub(crate) fn render_tags_section(
             cat_cycle[(ix + 1) % cat_cycle.len()]
         });
 
+    let add_ids = target_ids.clone();
+    let rm_ids = target_ids.clone();
+    let mut input_row = h_flex()
+        .gap(px(4.))
+        .items_center()
+        .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+            if ev.keystroke.key == "escape" {
+                this.preview_add_tag_open = false;
+                this.preview_tag_suggestions.clear();
+                cx.notify();
+            }
+        }))
+        .child(
+            h_flex()
+                .id("pv-tag-cat-btn")
+                .h(px(28.))
+                .px(px(7.))
+                .items_center()
+                .rounded(radius::SMALL)
+                .border(BORDER)
+                .border_color(p.border)
+                .bg(p.hover)
+                .cursor_pointer()
+                .text_xs()
+                .text_color(p.text)
+                .tooltip(|_, cx| seiri_ui::tooltip::label("Switch tag category", cx))
+                .child(match active_cat {
+                    TagCategory::General => "gen",
+                    TagCategory::Artist => "art",
+                    TagCategory::Copyright => "copy",
+                    TagCategory::Character => "char",
+                    TagCategory::Meta => "meta",
+                    TagCategory::Rating => "rate",
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.preview_tag_category = next_cat;
+                    cx.notify();
+                })),
+        )
+        .child(
+            div().flex_1().min_w_0().child(
+                Input::new(&shell.preview_tag_input, noop_ctx_menu)
+                    .filled(px(28.), p.hover)
+                    .clear_button("Clear tag"),
+            ),
+        )
+        .child(
+            div()
+                .id("pv-tag-add-btn")
+                .h(px(28.))
+                .px(px(8.))
+                .rounded(radius::SMALL)
+                .bg(p.accent)
+                .text_xs()
+                .text_color(p.accent_text)
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .child("Add")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.submit_manual_tag_input(add_ids.clone(), window, cx);
+                })),
+        );
+
+    if multi && !draft_mode {
+        input_row = input_row.child(
+            div()
+                .id("pv-tag-rm-batch-btn")
+                .h(px(28.))
+                .px(px(7.))
+                .rounded(radius::SMALL)
+                .border(BORDER)
+                .border_color(p.border)
+                .text_xs()
+                .text_color(p.danger)
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(p.hover))
+                .child("Remove")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.remove_manual_tag_from_input(rm_ids.clone(), window, cx);
+                })),
+        );
+    }
+
+    input_row = input_row.child(
+        div()
+            .id("pv-tag-collapse-btn")
+            .role(Role::Button)
+            .aria_label("Close add tag input")
+            .size(px(24.))
+            .rounded(radius::SMALL)
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover))
+            .tooltip(|_, cx| seiri_ui::tooltip::label("Close (Esc)", cx))
+            .child(
+                Icon::new(IconName::X)
+                    .size(icon::XS)
+                    .text_color(p.text_tertiary),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.preview_add_tag_open = false;
+                this.preview_tag_suggestions.clear();
+                cx.notify();
+            })),
+    );
+
+    let mut wrap = v_flex().gap(px(6.)).child(input_row);
+    if !shell.preview_tag_suggestions.is_empty() {
+        let mut sug_wrap = h_flex().gap(px(4.)).flex_wrap();
+        for (ix, sug) in shell.preview_tag_suggestions.iter().enumerate() {
+            let sug_name = sug.name.clone();
+            let sug_cat = sug.category;
+            let ids = target_ids.clone();
+            let (tint_bg, tint_border, tint_fg) = chip_tint(sug_cat, &shell.settings.gallery, p);
+            sug_wrap = sug_wrap.child(
+                h_flex()
+                    .id(("pv-tag-sug", ix))
+                    .h(px(22.))
+                    .px(px(8.))
+                    .items_center()
+                    .rounded(px(11.))
+                    .bg(tint_bg)
+                    .border(BORDER)
+                    .border_color(tint_border)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.selection).border_color(p.selection_border))
+                    .child(div().text_xs().text_color(tint_fg).child(sug.name.clone()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.add_manual_tag_direct(ids.clone(), &sug_name, sug_cat, window, cx);
+                    })),
+            );
+        }
+        wrap = wrap.child(sug_wrap);
+    }
+    wrap.into_any_element()
+}
+
+pub(crate) fn render_tags_section(
+    shell: &SeiriShell,
+    mut target_ids: Vec<i64>,
+    current_rating: Option<Option<&str>>,
+    tags: &[TagLink],
+    p: &Palette,
+    cx: &mut Context<SeiriShell>,
+) -> AnyElement {
+    target_ids.sort_unstable();
+    target_ids.dedup();
     let multi = target_ids.len() > 1;
+    let edit_mode_enabled = shell.settings.gallery.inspector_edit_mode;
+    let active_draft = if edit_mode_enabled {
+        shell
+            .preview_tag_draft
+            .as_ref()
+            .filter(|d| d.target_ids == target_ids)
+    } else {
+        None
+    };
+    let is_editing = active_draft.is_some();
+    let is_dirty = active_draft.is_some_and(InspectorTagDraft::is_dirty);
+    let read_only = edit_mode_enabled && !is_editing;
+
+    let display_tags: &[TagLink] = active_draft.map_or(tags, |d| d.tags.as_slice());
+    let display_rating: Option<Option<&str>> =
+        active_draft.map_or(current_rating, |d| d.rating.as_ref().map(|r| r.as_deref()));
+
+    let header_actions: AnyElement = if !edit_mode_enabled {
+        if shell.preview_add_tag_open {
+            div().into_any_element()
+        } else {
+            h_flex()
+                .id("pv-expand-add-tag")
+                .role(Role::Button)
+                .h(px(24.))
+                .px(px(8.))
+                .gap(px(4.))
+                .items_center()
+                .rounded(radius::SMALL)
+                .border(BORDER)
+                .border_color(p.border)
+                .bg(p.hover.opacity(0.65))
+                .text_xs()
+                .text_color(p.text)
+                .cursor_pointer()
+                .hover(|s| s.bg(p.hover))
+                .child(
+                    Icon::new(IconName::Plus)
+                        .size(icon::XS)
+                        .text_color(p.accent),
+                )
+                .child("Add tag")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.preview_add_tag_open = true;
+                    this.preview_tag_input
+                        .update(cx, |s, cx| s.focus(window, cx));
+                    cx.notify();
+                }))
+                .into_any_element()
+        }
+    } else if !is_editing {
+        let edit_ids = target_ids.clone();
+        let edit_rating = current_rating.map(|opt| opt.map(str::to_string));
+        let edit_tags = tags.to_vec();
+        h_flex()
+            .id("pv-enter-edit-mode")
+            .role(Role::Button)
+            .h(px(24.))
+            .px(px(8.))
+            .gap(px(4.))
+            .items_center()
+            .rounded(radius::SMALL)
+            .border(BORDER)
+            .border_color(p.border)
+            .bg(p.hover.opacity(0.65))
+            .text_xs()
+            .text_color(p.text)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover))
+            .child(
+                Icon::new(IconName::Pencil)
+                    .size(icon::XS)
+                    .text_color(p.accent),
+            )
+            .child("Edit")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let rating_ref = edit_rating.as_ref().map(|r| r.as_deref());
+                this.begin_inspector_tag_edit(edit_ids.clone(), rating_ref, &edit_tags, cx);
+            }))
+            .into_any_element()
+    } else if !is_dirty {
+        h_flex()
+            .gap(px(8.))
+            .items_center()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_tertiary)
+                    .child("no changes"),
+            )
+            .child(
+                h_flex()
+                    .id("pv-edit-cancel")
+                    .role(Role::Button)
+                    .h(px(24.))
+                    .px(px(8.))
+                    .items_center()
+                    .rounded(radius::SMALL)
+                    .border(BORDER)
+                    .border_color(p.border)
+                    .bg(p.hover.opacity(0.65))
+                    .text_xs()
+                    .text_color(p.text)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .child("Cancel")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cancel_inspector_tag_edit(cx);
+                    })),
+            )
+            .into_any_element()
+    } else {
+        h_flex()
+            .gap(px(6.))
+            .items_center()
+            .child(
+                h_flex()
+                    .id("pv-edit-reset")
+                    .role(Role::Button)
+                    .h(px(24.))
+                    .px(px(8.))
+                    .gap(px(4.))
+                    .items_center()
+                    .rounded(radius::SMALL)
+                    .border(BORDER)
+                    .border_color(p.border)
+                    .bg(p.hover.opacity(0.65))
+                    .text_xs()
+                    .text_color(p.text)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .child(
+                        Icon::new(IconName::RotateCcw)
+                            .size(icon::XS)
+                            .text_color(p.text_secondary),
+                    )
+                    .child("Reset")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.reset_inspector_tag_edit(cx);
+                    })),
+            )
+            .child(
+                h_flex()
+                    .id("pv-edit-save")
+                    .role(Role::Button)
+                    .h(px(24.))
+                    .px(px(9.))
+                    .gap(px(4.))
+                    .items_center()
+                    .rounded(radius::SMALL)
+                    .bg(p.accent)
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(p.accent_text)
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.92))
+                    .child(
+                        Icon::new(IconName::Save)
+                            .size(icon::XS)
+                            .text_color(p.accent_text),
+                    )
+                    .child("Save")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.save_inspector_tag_edits(cx);
+                    })),
+            )
+            .into_any_element()
+    };
+
     let mut box_div = v_flex()
         .flex_shrink_0()
         .gap(px(8.))
@@ -1809,203 +2323,98 @@ pub(crate) fn render_tags_section(
             h_flex()
                 .justify_between()
                 .items_center()
+                .gap(px(6.))
                 .child(
                     div()
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(p.text_secondary)
                         .child(if multi {
-                            format!("Common tags ({})", tags.len())
+                            format!("Common tags ({})", display_tags.len())
                         } else {
-                            format!("Tags ({})", tags.len())
+                            format!("Tags ({})", display_tags.len())
                         }),
                 )
-                .when(!shell.preview_add_tag_open, |d| {
-                    d.child(
-                        h_flex()
-                            .id("pv-expand-add-tag")
-                            .role(Role::Button)
-                            .h(px(24.))
-                            .px(px(8.))
-                            .gap(px(4.))
-                            .items_center()
-                            .rounded(radius::SMALL)
-                            .border(BORDER)
-                            .border_color(p.border)
-                            .bg(p.hover.opacity(0.65))
-                            .text_xs()
-                            .text_color(p.text)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(p.hover))
-                            .child(
-                                Icon::new(IconName::Plus)
-                                    .size(icon::XS)
-                                    .text_color(p.accent),
-                            )
-                            .child("Add tag")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.preview_add_tag_open = true;
-                                this.preview_tag_input
-                                    .update(cx, |s, cx| s.focus(window, cx));
-                                cx.notify();
-                            })),
-                    )
-                }),
+                .child(header_actions),
         );
 
-    if shell.preview_add_tag_open {
-        let add_ids = target_ids.clone();
-        let rm_ids = target_ids.clone();
-        let mut input_row = h_flex()
-            .gap(px(4.))
-            .items_center()
-            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" {
-                    this.preview_add_tag_open = false;
-                    this.preview_tag_suggestions.clear();
-                    cx.notify();
-                }
-            }))
-            .child(
+    if !edit_mode_enabled && shell.preview_add_tag_open {
+        box_div = box_div.child(render_tag_input_editor(
+            shell,
+            target_ids.clone(),
+            multi,
+            false,
+            p,
+            cx,
+        ));
+    }
+
+    box_div = box_div.child(div().h(px(1.)).bg(p.divider));
+
+    if edit_mode_enabled && is_editing {
+        if shell.preview_add_tag_open {
+            box_div = box_div.child(render_tag_input_editor(
+                shell,
+                target_ids.clone(),
+                multi,
+                true,
+                p,
+                cx,
+            ));
+        } else {
+            box_div = box_div.child(
                 h_flex()
-                    .id("pv-tag-cat-btn")
+                    .id("pv-dashed-add-tag")
+                    .role(Role::Button)
+                    .w_full()
                     .h(px(28.))
-                    .px(px(7.))
+                    .gap(px(5.))
                     .items_center()
+                    .justify_center()
                     .rounded(radius::SMALL)
                     .border(BORDER)
+                    .border_dashed()
                     .border_color(p.border)
-                    .bg(p.hover)
-                    .cursor_pointer()
+                    .bg(gpui::transparent_black())
                     .text_xs()
-                    .text_color(p.text)
-                    .tooltip(|_, cx| seiri_ui::tooltip::label("Switch tag category", cx))
-                    .child(match active_cat {
-                        TagCategory::General => "gen",
-                        TagCategory::Artist => "art",
-                        TagCategory::Copyright => "copy",
-                        TagCategory::Character => "char",
-                        TagCategory::Meta => "meta",
-                        TagCategory::Rating => "rate",
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(p.text_secondary)
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(p.hover)
+                            .border_color(p.accent.opacity(0.7))
+                            .text_color(p.text)
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.preview_tag_category = next_cat;
+                    .child(
+                        Icon::new(IconName::Plus)
+                            .size(icon::XS)
+                            .text_color(p.accent),
+                    )
+                    .child("Tag")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.preview_add_tag_open = true;
+                        this.preview_tag_input
+                            .update(cx, |s, cx| s.focus(window, cx));
                         cx.notify();
                     })),
-            )
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&shell.preview_tag_input, noop_ctx_menu)
-                        .filled(px(28.), p.hover)
-                        .clear_button("Clear tag"),
-                ),
-            )
-            .child(
-                div()
-                    .id("pv-tag-add-btn")
-                    .h(px(28.))
-                    .px(px(8.))
-                    .rounded(radius::SMALL)
-                    .bg(p.accent)
-                    .text_xs()
-                    .text_color(p.accent_text)
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .child("Add")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.submit_manual_tag_input(add_ids.clone(), window, cx);
-                    })),
             );
-
-        if multi {
-            input_row = input_row.child(
-                div()
-                    .id("pv-tag-rm-batch-btn")
-                    .h(px(28.))
-                    .px(px(7.))
-                    .rounded(radius::SMALL)
-                    .border(BORDER)
-                    .border_color(p.border)
-                    .text_xs()
-                    .text_color(p.danger)
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(p.hover))
-                    .child("Remove")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.remove_manual_tag_from_input(rm_ids.clone(), window, cx);
-                    })),
-            );
-        }
-
-        input_row = input_row.child(
-            div()
-                .id("pv-tag-collapse-btn")
-                .role(Role::Button)
-                .aria_label("Close add tag input")
-                .size(px(24.))
-                .rounded(radius::SMALL)
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|s| s.bg(p.hover))
-                .tooltip(|_, cx| seiri_ui::tooltip::label("Close (Esc)", cx))
-                .child(
-                    Icon::new(IconName::X)
-                        .size(icon::XS)
-                        .text_color(p.text_tertiary),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.preview_add_tag_open = false;
-                    this.preview_tag_suggestions.clear();
-                    cx.notify();
-                })),
-        );
-        box_div = box_div.child(input_row);
-
-        if !shell.preview_tag_suggestions.is_empty() {
-            let mut sug_wrap = h_flex().gap(px(4.)).flex_wrap();
-            for (ix, sug) in shell.preview_tag_suggestions.iter().enumerate() {
-                let sug_name = sug.name.clone();
-                let sug_cat = sug.category;
-                let ids = target_ids.clone();
-                let (tint_bg, tint_border, tint_fg) =
-                    chip_tint(sug_cat, &shell.settings.gallery, p);
-                sug_wrap = sug_wrap.child(
-                    h_flex()
-                        .id(("pv-tag-sug", ix))
-                        .h(px(22.))
-                        .px(px(8.))
-                        .items_center()
-                        .rounded(px(11.))
-                        .bg(tint_bg)
-                        .border(BORDER)
-                        .border_color(tint_border)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(p.selection).border_color(p.selection_border))
-                        .child(div().text_xs().text_color(tint_fg).child(sug.name.clone()))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.add_manual_tag_direct(ids.clone(), &sug_name, sug_cat, window, cx);
-                        })),
-                );
-            }
-            box_div = box_div.child(sug_wrap);
         }
     }
 
-    let rating_ids = target_ids.clone();
     box_div = box_div
-        .child(div().h(px(1.)).bg(p.divider))
-        .child(render_rating_bar(rating_ids, current_rating, p, cx))
+        .child(render_rating_bar_inner(
+            target_ids.clone(),
+            display_rating,
+            read_only,
+            is_editing,
+            p,
+            cx,
+        ))
         .child(div().h(px(1.)).bg(p.divider));
 
-    // Clean Legacy-style Danbooru tag chips (respecting configured category order & colors)
     let single_id = (!multi).then(|| target_ids.first().copied()).flatten();
 
-    if tags.is_empty() {
+    if display_tags.is_empty() {
         box_div = box_div.child(div().text_xs().text_color(p.text_tertiary).child(if multi {
             "No common tags shared by all selected items."
         } else {
@@ -2014,8 +2423,11 @@ pub(crate) fn render_tags_section(
     }
 
     for &cat in &shell.settings.gallery.inspector_tag_category_order {
+        if cat == TagCategory::Rating {
+            continue;
+        }
         let label = cat.label();
-        let group: Vec<&TagLink> = tags.iter().filter(|t| t.category == cat).collect();
+        let group: Vec<&TagLink> = display_tags.iter().filter(|t| t.category == cat).collect();
         if group.is_empty() {
             continue;
         }
@@ -2026,7 +2438,6 @@ pub(crate) fn render_tags_section(
             let search_name = tag.name.clone();
             let search_cat = tag.category;
             let remove_name = tag.name.clone();
-            let remove_source = tag.source;
             let remove_ids = target_ids.clone();
 
             chips = chips.child(
@@ -2034,7 +2445,7 @@ pub(crate) fn render_tags_section(
                     .id(("pv-chip", (cat as usize) * 10_000 + ix))
                     .h(px(24.))
                     .pl(px(9.))
-                    .pr(px(4.))
+                    .pr(if read_only { px(9.) } else { px(4.) })
                     .gap(px(4.))
                     .items_center()
                     .rounded(px(12.))
@@ -2063,41 +2474,43 @@ pub(crate) fn render_tags_section(
                                 );
                             })),
                     )
-                    .child(
-                        div()
-                            .id(("pv-chip-del", (cat as usize) * 10_000 + ix))
-                            .role(Role::Button)
-                            .aria_label("Remove tag")
-                            .size(px(16.))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(p.pressed))
-                            .tooltip(|_, cx| seiri_ui::tooltip::label("Remove tag", cx))
-                            .child(
-                                Icon::new(IconName::X)
-                                    .size(px(10.))
-                                    .text_color(p.text_secondary),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(mid) = single_id {
-                                    this.remove_single_tag(
-                                        mid,
-                                        remove_name.clone(),
-                                        Some(remove_source),
-                                        cx,
-                                    );
-                                } else {
-                                    this.batch_remove_common_tag(
-                                        remove_ids.clone(),
-                                        remove_name.clone(),
-                                        cx,
-                                    );
-                                }
-                            })),
-                    ),
+                    .when(!read_only, |d| {
+                        d.child(
+                            div()
+                                .id(("pv-chip-del", (cat as usize) * 10_000 + ix))
+                                .role(Role::Button)
+                                .aria_label("Remove tag")
+                                .size(px(16.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.pressed))
+                                .tooltip(|_, cx| seiri_ui::tooltip::label("Remove tag", cx))
+                                .child(
+                                    Icon::new(IconName::X)
+                                        .size(px(10.))
+                                        .text_color(p.text_secondary),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_editing {
+                                        if let Some(draft) = this.preview_tag_draft.as_mut() {
+                                            draft.remove_tag(&remove_name);
+                                            cx.notify();
+                                        }
+                                    } else if let Some(mid) = single_id {
+                                        this.remove_single_tag(mid, remove_name.clone(), None, cx);
+                                    } else {
+                                        this.batch_remove_common_tag(
+                                            remove_ids.clone(),
+                                            remove_name.clone(),
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                    }),
             );
         }
         box_div = box_div.child(
@@ -2307,4 +2720,73 @@ fn video_icon_btn(
             p.text
         }))
         .on_click(on_click)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_tag(name: &str, category: TagCategory, source: TagSource) -> TagLink {
+        TagLink {
+            name: name.to_string(),
+            category,
+            source,
+            model_id: None,
+            confidence: None,
+        }
+    }
+
+    #[test]
+    fn inspector_tag_draft_tracks_add_remove_rating_dirty_and_reset() {
+        let orig = vec![
+            mk_tag("solo", TagCategory::General, TagSource::Model),
+            mk_tag("original", TagCategory::Copyright, TagSource::Sidecar),
+        ];
+        let mut draft = InspectorTagDraft::new(vec![2, 1, 2], Some(Some("general")), &orig);
+        assert_eq!(draft.target_ids, vec![1, 2]);
+        assert!(!draft.is_dirty());
+
+        // Duplicate normalization prevents double entry.
+        assert!(!draft.add_tag("  SOLO ", TagCategory::General));
+        assert!(!draft.is_dirty());
+
+        assert!(draft.add_tag("Grey_Background", TagCategory::General));
+        assert!(draft.is_dirty());
+        draft.remove_tag("solo");
+        draft.set_rating(Some("sensitive".to_string()));
+
+        let diff = draft.diff();
+        assert_eq!(
+            diff.added,
+            vec![("grey background".to_string(), TagCategory::General)]
+        );
+        assert_eq!(diff.removed, vec!["solo".to_string()]);
+        assert_eq!(diff.rating_change, Some(Some("sensitive".to_string())));
+
+        draft.reset();
+        assert!(!draft.is_dirty());
+        assert_eq!(draft.tags.len(), 2);
+        assert_eq!(draft.rating, Some(Some("general".to_string())));
+    }
+
+    #[test]
+    fn default_settings_preview_tags_match_expected_demo_set() {
+        let tags = default_settings_preview_tags();
+        let names: Vec<(&str, TagCategory)> =
+            tags.iter().map(|t| (t.name.as_str(), t.category)).collect();
+        assert_eq!(
+            names,
+            vec![
+                ("original", TagCategory::Copyright),
+                ("Ako", TagCategory::Artist),
+                ("1other", TagCategory::General),
+                ("grey background", TagCategory::General),
+                ("looking up", TagCategory::General),
+                ("silhouette", TagCategory::General),
+                ("solo", TagCategory::General),
+                ("standing", TagCategory::General),
+                ("highres", TagCategory::Meta),
+            ]
+        );
+    }
 }

@@ -1528,11 +1528,237 @@ fn small_icon_step_btn(
         .into_any_element()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarQaZone {
+    Row(usize),
+    Overflow,
+    Hidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SidebarQaDrag {
+    action: QuickAction,
+    from: SidebarQaZone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FloatingBarQaZone {
+    Main,
+    Overflow,
+    Hidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FloatingBarQaDrag {
+    action: QuickAction,
+    from: FloatingBarQaZone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TagCategoryDrag {
+    category: TagCategory,
+    from_index: usize,
+}
+
+struct QaDragPreview {
+    action: QuickAction,
+    bg: gpui::Hsla,
+    border: gpui::Hsla,
+    fg: gpui::Hsla,
+    accent: gpui::Hsla,
+}
+
+impl gpui::Render for QaDragPreview {
+    fn render(&mut self, _window: &mut gpui::Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .h(px(28.))
+            .px(px(9.))
+            .gap(px(5.))
+            .items_center()
+            .rounded(radius::SMALL)
+            .bg(self.bg)
+            .border(BORDER)
+            .border_color(self.border)
+            .shadow_md()
+            .opacity(0.94)
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(self.fg)
+            .child(
+                Icon::new(crate::quick_actions::action_icon(self.action))
+                    .size(px(12.))
+                    .text_color(self.accent),
+            )
+            .child(self.action.label())
+    }
+}
+
+struct CatDragPreview {
+    label: &'static str,
+    color: gpui::Hsla,
+    bg: gpui::Hsla,
+    border: gpui::Hsla,
+    fg: gpui::Hsla,
+}
+
+impl gpui::Render for CatDragPreview {
+    fn render(&mut self, _window: &mut gpui::Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .h(px(30.))
+            .px(px(10.))
+            .gap(px(8.))
+            .items_center()
+            .rounded(radius::SMALL)
+            .bg(self.bg)
+            .border(BORDER)
+            .border_color(self.border)
+            .shadow_md()
+            .opacity(0.94)
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(self.fg)
+            .child(div().size(px(12.)).rounded_full().bg(self.color))
+            .child(self.label)
+    }
+}
+
+fn drag_handle_dots(color: gpui::Hsla) -> AnyElement {
+    let dot = move || div().size(px(2.5)).rounded_full().bg(color);
+    h_flex()
+        .gap(px(2.))
+        .flex_shrink_0()
+        .child(v_flex().gap(px(2.)).child(dot()).child(dot()).child(dot()))
+        .child(v_flex().gap(px(2.)).child(dot()).child(dot()).child(dot()))
+        .into_any_element()
+}
+
+fn move_sidebar_action(
+    gallery: &mut GallerySettings,
+    action: QuickAction,
+    from: SidebarQaZone,
+    to: SidebarQaZone,
+    insert_at: Option<usize>,
+) {
+    let mut prev_ix_in_target = None;
+    match from {
+        SidebarQaZone::Row(r) => {
+            if let Some(row) = gallery.inspector_action_rows.get(r) {
+                prev_ix_in_target = row.iter().position(|a| *a == action);
+            }
+        }
+        SidebarQaZone::Overflow => {
+            prev_ix_in_target = gallery
+                .inspector_overflow_actions
+                .iter()
+                .position(|a| *a == action);
+        }
+        SidebarQaZone::Hidden => {}
+    }
+
+    for row in &mut gallery.inspector_action_rows {
+        row.retain(|a| *a != action);
+    }
+    gallery.inspector_overflow_actions.retain(|a| *a != action);
+
+    let same_zone = from == to;
+    match to {
+        SidebarQaZone::Row(r) => {
+            while gallery.inspector_action_rows.len() <= r {
+                gallery.inspector_action_rows.push(Vec::new());
+            }
+            let dest = &mut gallery.inspector_action_rows[r];
+            match insert_at {
+                Some(mut idx) => {
+                    if same_zone
+                        && let Some(prev) = prev_ix_in_target
+                        && prev < idx
+                    {
+                        idx = idx.saturating_sub(1);
+                    }
+                    dest.insert(idx.min(dest.len()), action);
+                }
+                None => dest.push(action),
+            }
+        }
+        SidebarQaZone::Overflow => {
+            let dest = &mut gallery.inspector_overflow_actions;
+            match insert_at {
+                Some(mut idx) => {
+                    if same_zone
+                        && let Some(prev) = prev_ix_in_target
+                        && prev < idx
+                    {
+                        idx = idx.saturating_sub(1);
+                    }
+                    dest.insert(idx.min(dest.len()), action);
+                }
+                None => dest.push(action),
+            }
+        }
+        SidebarQaZone::Hidden => {}
+    }
+    gallery.sync_inspector_actions_flat();
+}
+
+fn move_floating_action(
+    gallery: &mut GallerySettings,
+    action: QuickAction,
+    from: FloatingBarQaZone,
+    to: FloatingBarQaZone,
+    insert_at: Option<usize>,
+) {
+    let prev_ix_in_target = match from {
+        FloatingBarQaZone::Main => gallery
+            .selection_bar_actions
+            .iter()
+            .position(|a| *a == action),
+        FloatingBarQaZone::Overflow => gallery
+            .selection_bar_overflow_actions
+            .iter()
+            .position(|a| *a == action),
+        FloatingBarQaZone::Hidden => None,
+    };
+
+    gallery.selection_bar_actions.retain(|a| *a != action);
+    gallery
+        .selection_bar_overflow_actions
+        .retain(|a| *a != action);
+
+    let same_zone = from == to;
+    let dest = match to {
+        FloatingBarQaZone::Main => &mut gallery.selection_bar_actions,
+        FloatingBarQaZone::Overflow => &mut gallery.selection_bar_overflow_actions,
+        FloatingBarQaZone::Hidden => return,
+    };
+    match insert_at {
+        Some(mut idx) => {
+            if same_zone
+                && let Some(prev) = prev_ix_in_target
+                && prev < idx
+            {
+                idx = idx.saturating_sub(1);
+            }
+            dest.insert(idx.min(dest.len()), action);
+        }
+        None => dest.push(action),
+    }
+}
+
+fn reorder_tag_category(order: &mut Vec<TagCategory>, from_index: usize, to_index: usize) {
+    if from_index >= order.len() || to_index >= order.len() || from_index == to_index {
+        return;
+    }
+    let cat = order.remove(from_index);
+    order.insert(to_index, cat);
+}
+
 fn render_inspector_live_preview(
-    gallery: &GallerySettings,
-    doodle: Option<std::sync::Arc<gpui::Image>>,
+    shell: &SeiriShell,
     p: &Palette,
+    cx: &mut Context<SeiriShell>,
 ) -> AnyElement {
+    let gallery = &shell.settings.gallery;
+    let doodle = shell.preview_doodle.clone();
     let is_fill = gallery.inspector_preview_scale == InspectorPreviewScaleMode::Fill;
     let max_h = gallery.inspector_preview_max_height_px();
     let preview_h = if is_fill {
@@ -1662,16 +1888,361 @@ fn render_inspector_live_preview(
         }
     }
 
-    let sample_tags_for = |cat: TagCategory| -> &[&str] {
-        match cat {
-            TagCategory::Copyright => &["original"],
-            TagCategory::Character => &["silhouette_figure"],
-            TagCategory::Artist => &["doodle_artist"],
-            TagCategory::General => &["1person", "moon", "yellow_moon", "minimalism"],
-            TagCategory::Meta => &["highres", "sketch"],
-            TagCategory::Rating => &["general"],
+    let edit_mode_enabled = gallery.inspector_edit_mode;
+    let active_draft = edit_mode_enabled
+        .then_some(shell.settings_preview_draft.as_ref())
+        .flatten();
+    let is_editing = active_draft.is_some();
+    let is_dirty = active_draft.is_some_and(crate::preview_pane::InspectorTagDraft::is_dirty);
+    let read_only = edit_mode_enabled && !is_editing;
+
+    let display_tags = active_draft.map_or(shell.settings_preview_tags.as_slice(), |d| {
+        d.tags.as_slice()
+    });
+    let display_rating: Option<&str> = active_draft
+        .map_or(shell.settings_preview_rating.as_deref(), |d| {
+            d.rating.as_ref().and_then(|r| r.as_deref())
+        });
+
+    let header_action: AnyElement = if !edit_mode_enabled {
+        if shell.settings_preview_add_tag_open {
+            div().into_any_element()
+        } else {
+            h_flex()
+                .id("sb-pv-add-tag-btn")
+                .role(Role::Button)
+                .px(px(7.))
+                .py(px(2.))
+                .gap(px(3.))
+                .items_center()
+                .rounded(radius::SMALL)
+                .bg(p.hover.opacity(0.65))
+                .border(BORDER)
+                .border_color(p.border)
+                .text_size(px(10.))
+                .text_color(p.text)
+                .cursor_pointer()
+                .hover(|s| s.bg(p.hover))
+                .child(Icon::new(IconName::Plus).size(px(10.)).text_color(p.accent))
+                .child("Add tag")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.settings_preview_add_tag_open = true;
+                    this.settings_preview_tag_input
+                        .update(cx, |s, cx| s.focus(window, cx));
+                    cx.notify();
+                }))
+                .into_any_element()
         }
+    } else if !is_editing {
+        h_flex()
+            .id("sb-pv-edit-btn")
+            .role(Role::Button)
+            .px(px(7.))
+            .py(px(2.))
+            .gap(px(3.))
+            .items_center()
+            .rounded(radius::SMALL)
+            .bg(p.hover.opacity(0.65))
+            .border(BORDER)
+            .border_color(p.border)
+            .text_size(px(10.))
+            .text_color(p.text)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover))
+            .child(
+                Icon::new(IconName::Pencil)
+                    .size(px(10.))
+                    .text_color(p.accent),
+            )
+            .child("Edit")
+            .on_click(cx.listener(|this, _, _, cx| {
+                let rating = this.settings_preview_rating.as_deref();
+                this.settings_preview_draft = Some(crate::preview_pane::InspectorTagDraft::new(
+                    vec![-1],
+                    Some(rating),
+                    &this.settings_preview_tags,
+                ));
+                this.settings_preview_add_tag_open = false;
+                cx.notify();
+            }))
+            .into_any_element()
+    } else if !is_dirty {
+        h_flex()
+            .gap(px(6.))
+            .items_center()
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(p.text_tertiary)
+                    .child("no changes"),
+            )
+            .child(
+                h_flex()
+                    .id("sb-pv-cancel-btn")
+                    .role(Role::Button)
+                    .px(px(7.))
+                    .py(px(2.))
+                    .items_center()
+                    .rounded(radius::SMALL)
+                    .bg(p.hover.opacity(0.65))
+                    .border(BORDER)
+                    .border_color(p.border)
+                    .text_size(px(10.))
+                    .text_color(p.text)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .child("Cancel")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_preview_draft = None;
+                        this.settings_preview_add_tag_open = false;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    } else {
+        h_flex()
+            .gap(px(5.))
+            .items_center()
+            .child(
+                h_flex()
+                    .id("sb-pv-reset-btn")
+                    .role(Role::Button)
+                    .px(px(6.))
+                    .py(px(2.))
+                    .gap(px(3.))
+                    .items_center()
+                    .rounded(radius::SMALL)
+                    .bg(p.hover.opacity(0.65))
+                    .border(BORDER)
+                    .border_color(p.border)
+                    .text_size(px(10.))
+                    .text_color(p.text)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .child(
+                        Icon::new(IconName::RotateCcw)
+                            .size(px(9.5))
+                            .text_color(p.text_secondary),
+                    )
+                    .child("Reset")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(d) = this.settings_preview_draft.as_mut() {
+                            d.reset();
+                        }
+                        this.settings_preview_add_tag_open = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                h_flex()
+                    .id("sb-pv-save-btn")
+                    .role(Role::Button)
+                    .px(px(7.))
+                    .py(px(2.))
+                    .gap(px(3.))
+                    .items_center()
+                    .rounded(radius::SMALL)
+                    .bg(p.accent)
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.accent_text)
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.92))
+                    .child(
+                        Icon::new(IconName::Save)
+                            .size(px(9.5))
+                            .text_color(p.accent_text),
+                    )
+                    .child("Save")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(d) = this.settings_preview_draft.take() {
+                            this.settings_preview_tags = d.tags;
+                            if d.rating_touched
+                                && let Some(r) = d.rating
+                            {
+                                this.settings_preview_rating = r;
+                            }
+                        }
+                        this.settings_preview_add_tag_open = false;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
     };
+
+    let render_preview_tag_input =
+        |shell: &SeiriShell, p: &Palette, cx: &mut Context<SeiriShell>| {
+            let cat_cycle = [
+                TagCategory::General,
+                TagCategory::Character,
+                TagCategory::Copyright,
+                TagCategory::Artist,
+                TagCategory::Meta,
+            ];
+            let active_cat = shell.settings_preview_tag_category;
+            let next_cat = cat_cycle
+                .iter()
+                .position(|&c| c == active_cat)
+                .map_or(TagCategory::General, |ix| {
+                    cat_cycle[(ix + 1) % cat_cycle.len()]
+                });
+            h_flex()
+                .gap(px(4.))
+                .items_center()
+                .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                    if ev.keystroke.key == "escape" {
+                        this.settings_preview_add_tag_open = false;
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    h_flex()
+                        .id("sb-pv-cat-btn")
+                        .h(px(24.))
+                        .px(px(6.))
+                        .items_center()
+                        .rounded(radius::SMALL)
+                        .border(BORDER)
+                        .border_color(p.border)
+                        .bg(p.hover)
+                        .cursor_pointer()
+                        .text_size(px(10.))
+                        .text_color(p.text)
+                        .child(match active_cat {
+                            TagCategory::General => "gen",
+                            TagCategory::Artist => "art",
+                            TagCategory::Copyright => "copy",
+                            TagCategory::Character => "char",
+                            TagCategory::Meta => "meta",
+                            TagCategory::Rating => "rate",
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings_preview_tag_category = next_cat;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(&shell.settings_preview_tag_input, accent_input_menu)
+                            .filled(px(24.), p.hover),
+                    ),
+                )
+                .child(
+                    div()
+                        .id("sb-pv-tag-submit")
+                        .h(px(24.))
+                        .px(px(7.))
+                        .rounded(radius::SMALL)
+                        .bg(p.accent)
+                        .text_size(px(10.))
+                        .text_color(p.accent_text)
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .child("Add")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_settings_preview_tag(window, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("sb-pv-tag-close")
+                        .role(Role::Button)
+                        .size(px(20.))
+                        .rounded(radius::SMALL)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.hover))
+                        .child(
+                            Icon::new(IconName::X)
+                                .size(px(10.))
+                                .text_color(p.text_tertiary),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_preview_add_tag_open = false;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element()
+        };
+
+    let rating_label_for = |val: Option<&str>| match val.and_then(seiri_core::Rating::parse) {
+        Some(seiri_core::Rating::General) => "General",
+        Some(seiri_core::Rating::Sensitive) => "Sensitive",
+        Some(seiri_core::Rating::Questionable) => "Questionable",
+        Some(seiri_core::Rating::Explicit) => "Explicit",
+        None => "None",
+    };
+
+    let mut rating_row = h_flex().gap(px(4.)).items_center().flex_wrap().child(
+        div()
+            .text_size(px(10.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(p.text_secondary)
+            .pr(px(3.))
+            .child("Rating"),
+    );
+
+    if read_only {
+        rating_row = rating_row.child(
+            div()
+                .h(px(20.))
+                .px(px(7.))
+                .rounded(radius::SMALL)
+                .border(BORDER)
+                .border_color(p.selection_border)
+                .bg(p.selection)
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.accent)
+                .flex()
+                .items_center()
+                .child(rating_label_for(display_rating)),
+        );
+    } else {
+        let rating_opts: &[(Option<&'static str>, &'static str, &'static str)] = &[
+            (Some("general"), "G", "General"),
+            (Some("sensitive"), "S", "Sensitive"),
+            (Some("questionable"), "Q", "Questionable"),
+            (Some("explicit"), "E", "Explicit"),
+            (None, "None", "None"),
+        ];
+        for (ix, &(val, short, full)) in rating_opts.iter().enumerate() {
+            let active = display_rating == val;
+            rating_row = rating_row.child(
+                div()
+                    .id(("sb-pv-rate", ix as u64))
+                    .role(Role::Button)
+                    .h(px(20.))
+                    .px(px(6.))
+                    .rounded(radius::SMALL)
+                    .border(BORDER)
+                    .border_color(if active { p.selection_border } else { p.border })
+                    .bg(if active { p.selection } else { p.card_bg })
+                    .text_size(px(10.))
+                    .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .text_color(if active { p.accent } else { p.text })
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .child(if active { full } else { short })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let next = val.map(str::to_string);
+                        if this.settings.gallery.inspector_edit_mode {
+                            if let Some(d) = this.settings_preview_draft.as_mut() {
+                                d.set_rating(next);
+                            }
+                        } else {
+                            this.settings_preview_rating = next;
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+    }
 
     let mut tags_preview = v_flex()
         .p(px(9.))
@@ -1684,72 +2255,82 @@ fn render_inspector_live_preview(
             h_flex()
                 .justify_between()
                 .items_center()
+                .gap(px(4.))
                 .child(
                     div()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_secondary)
-                        .child("Tags (69)"),
+                        .child(format!("Tags ({})", display_tags.len())),
                 )
-                .child(
-                    div()
-                        .px(px(7.))
-                        .py(px(2.))
-                        .rounded(radius::SMALL)
-                        .bg(p.hover.opacity(0.65))
-                        .border(BORDER)
-                        .border_color(p.border)
-                        .text_size(px(10.))
-                        .text_color(p.text)
-                        .child("+ Add tag"),
-                ),
+                .child(header_action),
         )
+        .when(
+            !edit_mode_enabled && shell.settings_preview_add_tag_open,
+            |d| d.child(render_preview_tag_input(shell, p, cx)),
+        )
+        .child(div().h(px(1.)).bg(p.divider));
+
+    if edit_mode_enabled && is_editing {
+        if shell.settings_preview_add_tag_open {
+            tags_preview = tags_preview.child(render_preview_tag_input(shell, p, cx));
+        } else {
+            tags_preview = tags_preview.child(
+                h_flex()
+                    .id("sb-pv-dashed-tag")
+                    .role(Role::Button)
+                    .w_full()
+                    .h(px(24.))
+                    .gap(px(4.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(radius::SMALL)
+                    .border(BORDER)
+                    .border_dashed()
+                    .border_color(p.border)
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_secondary)
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(p.hover)
+                            .border_color(p.accent.opacity(0.7))
+                            .text_color(p.text)
+                    })
+                    .child(Icon::new(IconName::Plus).size(px(10.)).text_color(p.accent))
+                    .child("Tag")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.settings_preview_add_tag_open = true;
+                        this.settings_preview_tag_input
+                            .update(cx, |s, cx| s.focus(window, cx));
+                        cx.notify();
+                    })),
+            );
+        }
+    }
+
+    tags_preview = tags_preview
+        .child(rating_row)
         .child(div().h(px(1.)).bg(p.divider));
 
     for &cat in &gallery.inspector_tag_category_order {
         if cat == TagCategory::Rating {
-            let rating_opts = ["General", "S", "Q", "E", "None"];
-            let mut rating_row = h_flex().gap(px(4.)).items_center().flex_wrap();
-            for (ix, label) in rating_opts.into_iter().enumerate() {
-                let active = ix == 0;
-                rating_row = rating_row.child(
-                    div()
-                        .h(px(20.))
-                        .px(px(6.))
-                        .rounded(radius::SMALL)
-                        .border(BORDER)
-                        .border_color(if active { p.selection_border } else { p.border })
-                        .bg(if active { p.selection } else { p.card_bg })
-                        .text_size(px(10.))
-                        .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
-                        .text_color(if active { p.accent } else { p.text })
-                        .flex()
-                        .items_center()
-                        .child(label),
-                );
-            }
-            tags_preview = tags_preview.child(
-                v_flex()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(p.text_tertiary)
-                            .child("Rating"),
-                    )
-                    .child(rating_row),
-            );
             continue;
         }
-
+        let group: Vec<&seiri_db::TagLink> =
+            display_tags.iter().filter(|t| t.category == cat).collect();
+        if group.is_empty() {
+            continue;
+        }
         let (tbg, tbd, tfg) = chip_tint(cat, gallery, p);
         let mut chips = h_flex().gap(px(4.)).flex_wrap();
-        for &tag_name in sample_tags_for(cat) {
+        for (ix, tag) in group.into_iter().enumerate() {
+            let rm_name = tag.name.clone();
             chips = chips.child(
                 h_flex()
                     .h(px(21.))
                     .pl(px(8.))
-                    .pr(px(5.))
+                    .pr(if read_only { px(8.) } else { px(4.) })
                     .gap(px(3.))
                     .items_center()
                     .rounded(px(11.))
@@ -1758,12 +2339,36 @@ fn render_inspector_live_preview(
                     .border_color(tbd)
                     .text_size(px(10.))
                     .text_color(tfg)
-                    .child(tag_name)
-                    .child(
-                        Icon::new(IconName::X)
-                            .size(px(8.5))
-                            .text_color(p.text_secondary),
-                    ),
+                    .child(tag.name.clone())
+                    .when(!read_only, |d| {
+                        d.child(
+                            div()
+                                .id(("sb-pv-chip-x", (cat as u64) * 1000 + ix as u64))
+                                .role(Role::Button)
+                                .size(px(14.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.pressed))
+                                .child(
+                                    Icon::new(IconName::X)
+                                        .size(px(8.5))
+                                        .text_color(p.text_secondary),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.settings.gallery.inspector_edit_mode {
+                                        if let Some(d) = this.settings_preview_draft.as_mut() {
+                                            d.remove_tag(&rm_name);
+                                        }
+                                    } else {
+                                        this.settings_preview_tags.retain(|t| t.name != rm_name);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             );
         }
         tags_preview = tags_preview.child(
@@ -1778,6 +2383,14 @@ fn render_inspector_live_preview(
                 .child(chips),
         );
     }
+
+    tags_preview = tags_preview.child(
+        div()
+            .pt(px(2.))
+            .text_size(px(9.5))
+            .text_color(p.text_tertiary)
+            .child("Demo preview — edits stay in this session only."),
+    );
 
     let sample_detail_value = |field: InspectorDetailField| -> (&'static str, &'static str) {
         match field {
@@ -2153,7 +2766,7 @@ fn render_sidebar_section(
                             div()
                                 .text_xs()
                                 .text_color(p.text_secondary)
-                                .child("Arrange actions across rows (auto-sized to width). Empty ⋯ menu hides automatically."),
+                                .child("Drag actions between rows, ⋯ menu, and Hidden actions. Empty ⋯ menu hides automatically."),
                         ),
                 )
                 .child(
@@ -2192,20 +2805,26 @@ fn render_sidebar_section(
                 ),
         );
 
+    let drag_accent = p.accent;
+    let drag_sel_bg = p.selection;
+    let drag_sel_border = p.selection_border;
+    let drag_card_bg = p.card_bg;
+    let drag_border = p.border;
+    let drag_fg = p.text;
+    let drag_handle_color = p.text_tertiary;
+
     for (row_ix, actions) in rows.iter().enumerate() {
-        let len = actions.len();
-        let mut chips = h_flex().flex_wrap().gap(px(5.));
+        let zone = SidebarQaZone::Row(row_ix);
+        let mut chips = h_flex().flex_wrap().gap(px(6.));
         for (col_ix, &action) in actions.iter().enumerate() {
-            let can_left = col_ix > 0;
-            let can_right = col_ix + 1 < len;
-            let can_up = row_ix > 0;
-            let can_down = row_ix + 1 < row_count;
             let key_base = (row_ix * 100 + col_ix) as u64;
+            let payload = SidebarQaDrag { action, from: zone };
             chips = chips.child(
                 h_flex()
-                    .h(px(26.))
-                    .px(px(6.))
-                    .gap(px(3.))
+                    .id(("sb-qa-chip", key_base))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .gap(px(5.))
                     .items_center()
                     .rounded(radius::SMALL)
                     .bg(p.selection)
@@ -2213,147 +2832,66 @@ fn render_sidebar_section(
                     .border_color(p.selection_border)
                     .text_xs()
                     .text_color(p.text)
+                    .cursor_grab()
+                    .hover(|s| s.bg(p.hover))
+                    .on_drag(payload, move |drag, _, _, cx| {
+                        cx.new(|_| QaDragPreview {
+                            action: drag.action,
+                            bg: drag_sel_bg,
+                            border: drag_sel_border,
+                            fg: drag_fg,
+                            accent: drag_accent,
+                        })
+                    })
+                    .drag_over::<SidebarQaDrag>(move |style, _, _, _| {
+                        style.border_l_2().border_color(drag_accent)
+                    })
+                    .on_drop(cx.listener(move |this, drag: &SidebarQaDrag, _, cx| {
+                        move_sidebar_action(
+                            &mut this.settings.gallery,
+                            drag.action,
+                            drag.from,
+                            zone,
+                            Some(col_ix),
+                        );
+                        this.persist_settings();
+                        cx.notify();
+                    }))
+                    .child(drag_handle_dots(drag_handle_color))
                     .child(
                         Icon::new(crate::quick_actions::action_icon(action))
-                            .size(px(11.))
+                            .size(px(12.))
                             .text_color(p.accent),
                     )
-                    .child(action.label())
-                    .when(can_left, |d| {
-                        d.child(small_icon_step_btn(
-                            ("sb-qa-l", key_base),
-                            IconName::ChevronLeft,
-                            "Move left",
-                            false,
-                            p,
-                            cx.listener(move |this, _, _, cx| {
-                                if let Some(row) =
-                                    this.settings.gallery.inspector_action_rows.get_mut(row_ix)
-                                    && col_ix > 0
-                                    && col_ix < row.len()
-                                {
-                                    row.swap(col_ix, col_ix - 1);
-                                    this.settings.gallery.sync_inspector_actions_flat();
-                                    this.persist_settings();
-                                    cx.notify();
-                                }
-                            }),
-                        ))
-                    })
-                    .when(can_right, |d| {
-                        d.child(small_icon_step_btn(
-                            ("sb-qa-r", key_base),
-                            IconName::ChevronRight,
-                            "Move right",
-                            false,
-                            p,
-                            cx.listener(move |this, _, _, cx| {
-                                if let Some(row) =
-                                    this.settings.gallery.inspector_action_rows.get_mut(row_ix)
-                                    && col_ix + 1 < row.len()
-                                {
-                                    row.swap(col_ix, col_ix + 1);
-                                    this.settings.gallery.sync_inspector_actions_flat();
-                                    this.persist_settings();
-                                    cx.notify();
-                                }
-                            }),
-                        ))
-                    })
-                    .when(can_up, |d| {
-                        d.child(small_icon_step_btn(
-                            ("sb-qa-u", key_base),
-                            IconName::ArrowUp,
-                            "Move to row above",
-                            false,
-                            p,
-                            cx.listener(move |this, _, _, cx| {
-                                let rows = &mut this.settings.gallery.inspector_action_rows;
-                                if row_ix > 0 && row_ix < rows.len() && col_ix < rows[row_ix].len()
-                                {
-                                    let item = rows[row_ix].remove(col_ix);
-                                    rows[row_ix - 1].push(item);
-                                    this.settings.gallery.sync_inspector_actions_flat();
-                                    this.persist_settings();
-                                    cx.notify();
-                                }
-                            }),
-                        ))
-                    })
-                    .when(can_down, |d| {
-                        d.child(small_icon_step_btn(
-                            ("sb-qa-d", key_base),
-                            IconName::ArrowDown,
-                            "Move to row below",
-                            false,
-                            p,
-                            cx.listener(move |this, _, _, cx| {
-                                let rows = &mut this.settings.gallery.inspector_action_rows;
-                                if row_ix + 1 < rows.len() && col_ix < rows[row_ix].len() {
-                                    let item = rows[row_ix].remove(col_ix);
-                                    rows[row_ix + 1].push(item);
-                                    this.settings.gallery.sync_inspector_actions_flat();
-                                    this.persist_settings();
-                                    cx.notify();
-                                }
-                            }),
-                        ))
-                    })
-                    .child(small_icon_step_btn(
-                        ("sb-qa-ov", key_base),
-                        IconName::Ellipsis,
-                        "Move to ⋯ menu",
-                        false,
-                        p,
-                        cx.listener(move |this, _, _, cx| {
-                            if let Some(row) =
-                                this.settings.gallery.inspector_action_rows.get_mut(row_ix)
-                                && col_ix < row.len()
-                            {
-                                let item = row.remove(col_ix);
-                                if !this
-                                    .settings
-                                    .gallery
-                                    .inspector_overflow_actions
-                                    .contains(&item)
-                                {
-                                    this.settings.gallery.inspector_overflow_actions.push(item);
-                                }
-                                this.settings.gallery.sync_inspector_actions_flat();
-                                this.persist_settings();
-                                cx.notify();
-                            }
-                        }),
-                    ))
-                    .child(small_icon_step_btn(
-                        ("sb-qa-hide", key_base),
-                        IconName::EyeOff,
-                        "Hide action",
-                        true,
-                        p,
-                        cx.listener(move |this, _, _, cx| {
-                            if let Some(row) =
-                                this.settings.gallery.inspector_action_rows.get_mut(row_ix)
-                                && col_ix < row.len()
-                            {
-                                row.remove(col_ix);
-                                this.settings.gallery.sync_inspector_actions_flat();
-                                this.persist_settings();
-                                cx.notify();
-                            }
-                        }),
-                    )),
+                    .child(action.label()),
             );
         }
 
         qa_card = qa_card.child(
             v_flex()
+                .id(("sb-qa-zone-row", row_ix as u64))
                 .p(px(9.))
                 .gap(px(6.))
                 .rounded(radius::SMALL)
                 .bg(p.tile_bg)
                 .border(BORDER)
                 .border_color(p.border)
+                .drag_over::<SidebarQaDrag>(move |style, _, _, _| {
+                    style
+                        .border_color(drag_accent)
+                        .bg(drag_sel_bg.opacity(0.45))
+                })
+                .on_drop(cx.listener(move |this, drag: &SidebarQaDrag, _, cx| {
+                    move_sidebar_action(
+                        &mut this.settings.gallery,
+                        drag.action,
+                        drag.from,
+                        zone,
+                        None,
+                    );
+                    this.persist_settings();
+                    cx.notify();
+                }))
                 .child(
                     h_flex()
                         .justify_between()
@@ -2409,9 +2947,10 @@ fn render_sidebar_section(
                 )
                 .child(if actions.is_empty() {
                     div()
+                        .py(px(4.))
                         .text_xs()
                         .text_color(p.text_tertiary)
-                        .child("Empty row — click + on hidden actions below or move actions down")
+                        .child("Empty row — drag actions here")
                         .into_any_element()
                 } else {
                     chips.into_any_element()
@@ -2419,16 +2958,18 @@ fn render_sidebar_section(
         );
     }
 
-    let ov_len = overflow.len();
-    let mut ov_chips = h_flex().flex_wrap().gap(px(5.));
+    let mut ov_chips = h_flex().flex_wrap().gap(px(6.));
     for (ix, &action) in overflow.iter().enumerate() {
-        let can_left = ix > 0;
-        let can_right = ix + 1 < ov_len;
+        let payload = SidebarQaDrag {
+            action,
+            from: SidebarQaZone::Overflow,
+        };
         ov_chips = ov_chips.child(
             h_flex()
-                .h(px(26.))
-                .px(px(6.))
-                .gap(px(3.))
+                .id(("sb-ov-chip", ix as u64))
+                .h(px(28.))
+                .px(px(8.))
+                .gap(px(5.))
                 .items_center()
                 .rounded(radius::SMALL)
                 .bg(p.card_bg)
@@ -2436,97 +2977,66 @@ fn render_sidebar_section(
                 .border_color(p.border)
                 .text_xs()
                 .text_color(p.text)
+                .cursor_grab()
+                .hover(|s| s.bg(p.hover))
+                .on_drag(payload, move |drag, _, _, cx| {
+                    cx.new(|_| QaDragPreview {
+                        action: drag.action,
+                        bg: drag_card_bg,
+                        border: drag_sel_border,
+                        fg: drag_fg,
+                        accent: drag_accent,
+                    })
+                })
+                .drag_over::<SidebarQaDrag>(move |style, _, _, _| {
+                    style.border_l_2().border_color(drag_accent)
+                })
+                .on_drop(cx.listener(move |this, drag: &SidebarQaDrag, _, cx| {
+                    move_sidebar_action(
+                        &mut this.settings.gallery,
+                        drag.action,
+                        drag.from,
+                        SidebarQaZone::Overflow,
+                        Some(ix),
+                    );
+                    this.persist_settings();
+                    cx.notify();
+                }))
+                .child(drag_handle_dots(drag_handle_color))
                 .child(
                     Icon::new(crate::quick_actions::action_icon(action))
-                        .size(px(11.))
+                        .size(px(12.))
                         .text_color(p.text_secondary),
                 )
-                .child(action.label())
-                .when(can_left, |d| {
-                    d.child(small_icon_step_btn(
-                        ("sb-ov-l", ix as u64),
-                        IconName::ChevronLeft,
-                        "Move left",
-                        false,
-                        p,
-                        cx.listener(move |this, _, _, cx| {
-                            let list = &mut this.settings.gallery.inspector_overflow_actions;
-                            if ix > 0 && ix < list.len() {
-                                list.swap(ix, ix - 1);
-                                this.persist_settings();
-                                cx.notify();
-                            }
-                        }),
-                    ))
-                })
-                .when(can_right, |d| {
-                    d.child(small_icon_step_btn(
-                        ("sb-ov-r", ix as u64),
-                        IconName::ChevronRight,
-                        "Move right",
-                        false,
-                        p,
-                        cx.listener(move |this, _, _, cx| {
-                            let list = &mut this.settings.gallery.inspector_overflow_actions;
-                            if ix + 1 < list.len() {
-                                list.swap(ix, ix + 1);
-                                this.persist_settings();
-                                cx.notify();
-                            }
-                        }),
-                    ))
-                })
-                .child(small_icon_step_btn(
-                    ("sb-ov-torow", ix as u64),
-                    IconName::ArrowUp,
-                    "Move to Row 1",
-                    false,
-                    p,
-                    cx.listener(move |this, _, _, cx| {
-                        let ov = &mut this.settings.gallery.inspector_overflow_actions;
-                        if ix < ov.len() {
-                            let item = ov.remove(ix);
-                            if this.settings.gallery.inspector_action_rows.is_empty() {
-                                this.settings.gallery.inspector_action_rows.push(Vec::new());
-                            }
-                            if let Some(first) =
-                                this.settings.gallery.inspector_action_rows.first_mut()
-                                && !first.contains(&item)
-                            {
-                                first.push(item);
-                            }
-                            this.settings.gallery.sync_inspector_actions_flat();
-                            this.persist_settings();
-                            cx.notify();
-                        }
-                    }),
-                ))
-                .child(small_icon_step_btn(
-                    ("sb-ov-hide", ix as u64),
-                    IconName::EyeOff,
-                    "Hide action",
-                    true,
-                    p,
-                    cx.listener(move |this, _, _, cx| {
-                        let ov = &mut this.settings.gallery.inspector_overflow_actions;
-                        if ix < ov.len() {
-                            ov.remove(ix);
-                            this.persist_settings();
-                            cx.notify();
-                        }
-                    }),
-                )),
+                .child(action.label()),
         );
     }
 
     qa_card = qa_card.child(
         v_flex()
+            .id("sb-qa-zone-overflow")
             .p(px(9.))
             .gap(px(6.))
             .rounded(radius::SMALL)
             .bg(p.tile_bg)
             .border(BORDER)
             .border_color(p.border)
+            .drag_over::<SidebarQaDrag>(move |style, _, _, _| {
+                style
+                    .border_color(drag_accent)
+                    .bg(drag_sel_bg.opacity(0.45))
+            })
+            .on_drop(cx.listener(|this, drag: &SidebarQaDrag, _, cx| {
+                move_sidebar_action(
+                    &mut this.settings.gallery,
+                    drag.action,
+                    drag.from,
+                    SidebarQaZone::Overflow,
+                    None,
+                );
+                this.persist_settings();
+                cx.notify();
+            }))
             .child(
                 div()
                     .text_xs()
@@ -2536,120 +3046,165 @@ fn render_sidebar_section(
             )
             .child(if overflow.is_empty() {
                 div()
+                    .py(px(4.))
                     .text_xs()
                     .text_color(p.text_tertiary)
-                    .child("Empty — ⋯ button is hidden in the Inspector")
+                    .child("Empty — drag actions here (⋯ button stays hidden when empty)")
                     .into_any_element()
             } else {
                 ov_chips.into_any_element()
             }),
     );
 
-    if !hidden_actions.is_empty() {
-        qa_card =
-            qa_card.child(
-                v_flex()
-                    .p(px(9.))
-                    .gap(px(6.))
-                    .rounded(radius::SMALL)
-                    .bg(p.tile_bg.opacity(0.65))
-                    .border(BORDER)
-                    .border_color(p.divider)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_secondary)
-                            .child("Hidden actions"),
-                    )
-                    .child(h_flex().flex_wrap().gap(px(5.)).children(
-                        hidden_actions.into_iter().map(|action| {
-                            h_flex()
-                                .h(px(26.))
-                                .px(px(6.))
-                                .gap(px(4.))
-                                .items_center()
-                                .rounded(radius::SMALL)
-                                .bg(p.card_bg)
-                                .border(BORDER)
-                                .border_color(p.border)
-                                .text_xs()
-                                .text_color(p.text_secondary)
-                                .child(
-                                    Icon::new(crate::quick_actions::action_icon(action))
-                                        .size(px(11.)),
-                                )
-                                .child(action.label())
-                                .child(small_icon_step_btn(
-                                    ("sb-hid-add", action as u64),
-                                    IconName::Plus,
-                                    "Add to last row",
-                                    false,
-                                    p,
-                                    cx.listener(move |this, _, _, cx| {
-                                        if this.settings.gallery.inspector_action_rows.is_empty() {
-                                            this.settings
-                                                .gallery
-                                                .inspector_action_rows
-                                                .push(Vec::new());
-                                        }
-                                        if let Some(last) =
-                                            this.settings.gallery.inspector_action_rows.last_mut()
-                                            && !last.contains(&action)
-                                        {
-                                            last.push(action);
-                                        }
-                                        this.settings.gallery.sync_inspector_actions_flat();
-                                        this.persist_settings();
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(small_icon_step_btn(
-                                    ("sb-hid-ov", action as u64),
-                                    IconName::Ellipsis,
-                                    "Add to ⋯ menu",
-                                    false,
-                                    p,
-                                    cx.listener(move |this, _, _, cx| {
-                                        if !this
-                                            .settings
-                                            .gallery
-                                            .inspector_overflow_actions
-                                            .contains(&action)
-                                        {
-                                            this.settings
-                                                .gallery
-                                                .inspector_overflow_actions
-                                                .push(action);
-                                            this.persist_settings();
-                                            cx.notify();
-                                        }
-                                    }),
-                                ))
-                        }),
-                    )),
-            );
+    let mut hidden_chips = h_flex().flex_wrap().gap(px(6.));
+    for action in &hidden_actions {
+        let action = *action;
+        let payload = SidebarQaDrag {
+            action,
+            from: SidebarQaZone::Hidden,
+        };
+        hidden_chips = hidden_chips.child(
+            h_flex()
+                .id(("sb-hid-chip", action as u64))
+                .h(px(28.))
+                .px(px(8.))
+                .gap(px(5.))
+                .items_center()
+                .rounded(radius::SMALL)
+                .bg(p.card_bg)
+                .border(BORDER)
+                .border_color(p.border)
+                .text_xs()
+                .text_color(p.text_secondary)
+                .cursor_grab()
+                .hover(|s| s.bg(p.hover).text_color(p.text))
+                .on_drag(payload, move |drag, _, _, cx| {
+                    cx.new(|_| QaDragPreview {
+                        action: drag.action,
+                        bg: drag_card_bg,
+                        border: drag_border,
+                        fg: drag_fg,
+                        accent: drag_accent,
+                    })
+                })
+                .child(drag_handle_dots(drag_handle_color))
+                .child(Icon::new(crate::quick_actions::action_icon(action)).size(px(12.)))
+                .child(action.label()),
+        );
     }
 
-    // Tags section: category order + category colors
+    qa_card = qa_card.child(
+        v_flex()
+            .id("sb-qa-zone-hidden")
+            .p(px(9.))
+            .gap(px(6.))
+            .rounded(radius::SMALL)
+            .bg(p.tile_bg.opacity(0.65))
+            .border(BORDER)
+            .border_dashed()
+            .border_color(p.border)
+            .drag_over::<SidebarQaDrag>(move |style, _, _, _| {
+                style
+                    .border_color(drag_accent)
+                    .bg(drag_sel_bg.opacity(0.45))
+            })
+            .on_drop(cx.listener(|this, drag: &SidebarQaDrag, _, cx| {
+                move_sidebar_action(
+                    &mut this.settings.gallery,
+                    drag.action,
+                    drag.from,
+                    SidebarQaZone::Hidden,
+                    None,
+                );
+                this.persist_settings();
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_secondary)
+                    .child("Hidden actions"),
+            )
+            .child(if hidden_actions.is_empty() {
+                div()
+                    .py(px(4.))
+                    .text_xs()
+                    .text_color(p.text_tertiary)
+                    .child("Drop actions here to hide them")
+                    .into_any_element()
+            } else {
+                hidden_chips.into_any_element()
+            }),
+    );
+
+    // Tags section: Edit Mode toggle + drag-and-drop category order + category colors
     let order = &gallery.inspector_tag_category_order;
-    let order_len = order.len();
     let editing_cat = shell.settings_tag_color_cat;
     let mut tags_card = section_card(
         "Tags Section",
-        Some("Reorder tag categories and customize each category's badge color".to_string()),
+        Some("Toggle Edit Mode, drag to reorder tag categories, and customize badge colors".to_string()),
         p,
+    )
+    .child(
+        h_flex()
+            .p(px(10.))
+            .justify_between()
+            .items_center()
+            .gap(px(12.))
+            .rounded(radius::SMALL)
+            .bg(p.tile_bg)
+            .border(BORDER)
+            .border_color(p.border)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("Edit Mode"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .child("Keep tags and rating read-only until you click Edit. Save writes changes to the .txt sidecar."),
+                    ),
+            )
+            .child(fluent_switch(
+                "sb-edit-mode-toggle",
+                gallery.inspector_edit_mode,
+                p,
+                cx.listener(|this, _, _, cx| {
+                    this.settings.gallery.inspector_edit_mode =
+                        !this.settings.gallery.inspector_edit_mode;
+                    this.preview_tag_draft = None;
+                    this.preview_add_tag_open = false;
+                    this.settings_preview_draft = None;
+                    this.settings_preview_add_tag_open = false;
+                    this.persist_settings();
+                    cx.notify();
+                }),
+            )),
     );
 
     for (ix, &cat) in order.iter().enumerate() {
-        let can_up = ix > 0;
-        let can_down = ix + 1 < order_len;
         let cat_color = configured_category_color(cat, gallery, p);
         let has_custom = gallery.tag_category_colors.contains_key(&cat);
         let is_picking = editing_cat == Some(cat);
+        let cat_drag = TagCategoryDrag {
+            category: cat,
+            from_index: ix,
+        };
+        let cat_label = cat.label();
 
         tags_card = tags_card.child(
             v_flex()
+                .id(("sb-tag-row", cat as u64))
                 .p(px(8.))
                 .gap(px(6.))
                 .rounded(radius::SMALL)
@@ -2660,6 +3215,28 @@ fn render_sidebar_section(
                 } else {
                     p.border
                 })
+                .cursor_grab()
+                .on_drag(cat_drag, move |_, _, _, cx| {
+                    cx.new(|_| CatDragPreview {
+                        label: cat_label,
+                        color: cat_color,
+                        bg: drag_card_bg,
+                        border: drag_sel_border,
+                        fg: drag_fg,
+                    })
+                })
+                .drag_over::<TagCategoryDrag>(move |style, _, _, _| {
+                    style.border_t_2().border_color(drag_accent)
+                })
+                .on_drop(cx.listener(move |this, drag: &TagCategoryDrag, _, cx| {
+                    reorder_tag_category(
+                        &mut this.settings.gallery.inspector_tag_category_order,
+                        drag.from_index,
+                        ix,
+                    );
+                    this.persist_settings();
+                    cx.notify();
+                }))
                 .child(
                     h_flex()
                         .justify_between()
@@ -2669,6 +3246,7 @@ fn render_sidebar_section(
                             h_flex()
                                 .gap(px(8.))
                                 .items_center()
+                                .child(drag_handle_dots(drag_handle_color))
                                 .child(
                                     div()
                                         .size(px(14.))
@@ -2682,53 +3260,13 @@ fn render_sidebar_section(
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.text)
-                                        .child(cat.label()),
+                                        .child(cat_label),
                                 ),
                         )
                         .child(
                             h_flex()
                                 .gap(px(4.))
                                 .items_center()
-                                .when(can_up, |d| {
-                                    d.child(small_icon_step_btn(
-                                        ("sb-tag-up", cat as u64),
-                                        IconName::ArrowUp,
-                                        "Move up",
-                                        false,
-                                        p,
-                                        cx.listener(move |this, _, _, cx| {
-                                            let ord = &mut this
-                                                .settings
-                                                .gallery
-                                                .inspector_tag_category_order;
-                                            if ix > 0 && ix < ord.len() {
-                                                ord.swap(ix, ix - 1);
-                                                this.persist_settings();
-                                                cx.notify();
-                                            }
-                                        }),
-                                    ))
-                                })
-                                .when(can_down, |d| {
-                                    d.child(small_icon_step_btn(
-                                        ("sb-tag-dn", cat as u64),
-                                        IconName::ArrowDown,
-                                        "Move down",
-                                        false,
-                                        p,
-                                        cx.listener(move |this, _, _, cx| {
-                                            let ord = &mut this
-                                                .settings
-                                                .gallery
-                                                .inspector_tag_category_order;
-                                            if ix + 1 < ord.len() {
-                                                ord.swap(ix, ix + 1);
-                                                this.persist_settings();
-                                                cx.notify();
-                                            }
-                                        }),
-                                    ))
-                                })
                                 .child(
                                     h_flex()
                                         .id(("sb-tag-col", cat as u64))
@@ -2922,11 +3460,7 @@ fn render_sidebar_section(
         .max_w(px(880.))
         .gap(px(18.))
         .items_start()
-        .child(render_inspector_live_preview(
-            gallery,
-            shell.preview_doodle.clone(),
-            p,
-        ))
+        .child(render_inspector_live_preview(shell, p, cx))
         .child(
             v_flex()
                 .flex_1()
@@ -3141,16 +3675,26 @@ fn render_floating_bar_section(
         }),
     ));
 
-    let main_len = main_actions.len();
-    let mut main_chips = h_flex().flex_wrap().gap(px(5.));
+    let fb_accent = p.accent;
+    let fb_sel_bg = p.selection;
+    let fb_sel_border = p.selection_border;
+    let fb_card_bg = p.card_bg;
+    let fb_border = p.border;
+    let fb_fg = p.text;
+    let fb_handle_color = p.text_tertiary;
+
+    let mut main_chips = h_flex().flex_wrap().gap(px(6.));
     for (ix, &action) in main_actions.iter().enumerate() {
-        let can_left = ix > 0;
-        let can_right = ix + 1 < main_len;
+        let payload = FloatingBarQaDrag {
+            action,
+            from: FloatingBarQaZone::Main,
+        };
         main_chips = main_chips.child(
             h_flex()
-                .h(px(26.))
-                .px(px(6.))
-                .gap(px(3.))
+                .id(("fb-main-chip", ix as u64))
+                .h(px(28.))
+                .px(px(8.))
+                .gap(px(5.))
                 .items_center()
                 .rounded(radius::SMALL)
                 .bg(p.selection)
@@ -3158,100 +3702,53 @@ fn render_floating_bar_section(
                 .border_color(p.selection_border)
                 .text_xs()
                 .text_color(p.text)
+                .cursor_grab()
+                .hover(|s| s.bg(p.hover))
+                .on_drag(payload, move |drag, _, _, cx| {
+                    cx.new(|_| QaDragPreview {
+                        action: drag.action,
+                        bg: fb_sel_bg,
+                        border: fb_sel_border,
+                        fg: fb_fg,
+                        accent: fb_accent,
+                    })
+                })
+                .drag_over::<FloatingBarQaDrag>(move |style, _, _, _| {
+                    style.border_l_2().border_color(fb_accent)
+                })
+                .on_drop(cx.listener(move |this, drag: &FloatingBarQaDrag, _, cx| {
+                    move_floating_action(
+                        &mut this.settings.gallery,
+                        drag.action,
+                        drag.from,
+                        FloatingBarQaZone::Main,
+                        Some(ix),
+                    );
+                    this.persist_settings();
+                    cx.notify();
+                }))
+                .child(drag_handle_dots(fb_handle_color))
                 .child(
                     Icon::new(crate::quick_actions::action_icon(action))
-                        .size(px(11.))
+                        .size(px(12.))
                         .text_color(p.accent),
                 )
-                .child(action.label())
-                .when(can_left, |d| {
-                    d.child(small_icon_step_btn(
-                        ("fb-main-l", ix as u64),
-                        IconName::ChevronLeft,
-                        "Move left",
-                        false,
-                        p,
-                        cx.listener(move |this, _, _, cx| {
-                            let list = &mut this.settings.gallery.selection_bar_actions;
-                            if ix > 0 && ix < list.len() {
-                                list.swap(ix, ix - 1);
-                                this.persist_settings();
-                                cx.notify();
-                            }
-                        }),
-                    ))
-                })
-                .when(can_right, |d| {
-                    d.child(small_icon_step_btn(
-                        ("fb-main-r", ix as u64),
-                        IconName::ChevronRight,
-                        "Move right",
-                        false,
-                        p,
-                        cx.listener(move |this, _, _, cx| {
-                            let list = &mut this.settings.gallery.selection_bar_actions;
-                            if ix + 1 < list.len() {
-                                list.swap(ix, ix + 1);
-                                this.persist_settings();
-                                cx.notify();
-                            }
-                        }),
-                    ))
-                })
-                .child(small_icon_step_btn(
-                    ("fb-main-ov", ix as u64),
-                    IconName::Ellipsis,
-                    "Move to ⋯ menu",
-                    false,
-                    p,
-                    cx.listener(move |this, _, _, cx| {
-                        let main = &mut this.settings.gallery.selection_bar_actions;
-                        if ix < main.len() {
-                            let item = main.remove(ix);
-                            if !this
-                                .settings
-                                .gallery
-                                .selection_bar_overflow_actions
-                                .contains(&item)
-                            {
-                                this.settings
-                                    .gallery
-                                    .selection_bar_overflow_actions
-                                    .push(item);
-                            }
-                            this.persist_settings();
-                            cx.notify();
-                        }
-                    }),
-                ))
-                .child(small_icon_step_btn(
-                    ("fb-main-hide", ix as u64),
-                    IconName::EyeOff,
-                    "Hide action",
-                    true,
-                    p,
-                    cx.listener(move |this, _, _, cx| {
-                        let main = &mut this.settings.gallery.selection_bar_actions;
-                        if ix < main.len() {
-                            main.remove(ix);
-                            this.persist_settings();
-                            cx.notify();
-                        }
-                    }),
-                )),
+                .child(action.label()),
         );
     }
 
-    let ov_len = overflow_actions.len();
-    let mut ov_chips = h_flex().flex_wrap().gap(px(5.));
+    let mut ov_chips = h_flex().flex_wrap().gap(px(6.));
     for (ix, &action) in overflow_actions.iter().enumerate() {
-        let can_left = ix > 0;
-        let can_right = ix + 1 < ov_len;
+        let payload = FloatingBarQaDrag {
+            action,
+            from: FloatingBarQaZone::Overflow,
+        };
         ov_chips = ov_chips.child(
             h_flex()
-                .h(px(26.))
-                .px(px(6.))
-                .gap(px(3.))
+                .id(("fb-ov-chip", ix as u64))
+                .h(px(28.))
+                .px(px(8.))
+                .gap(px(5.))
                 .items_center()
                 .rounded(radius::SMALL)
                 .bg(p.card_bg)
@@ -3259,83 +3756,79 @@ fn render_floating_bar_section(
                 .border_color(p.border)
                 .text_xs()
                 .text_color(p.text)
+                .cursor_grab()
+                .hover(|s| s.bg(p.hover))
+                .on_drag(payload, move |drag, _, _, cx| {
+                    cx.new(|_| QaDragPreview {
+                        action: drag.action,
+                        bg: fb_card_bg,
+                        border: fb_sel_border,
+                        fg: fb_fg,
+                        accent: fb_accent,
+                    })
+                })
+                .drag_over::<FloatingBarQaDrag>(move |style, _, _, _| {
+                    style.border_l_2().border_color(fb_accent)
+                })
+                .on_drop(cx.listener(move |this, drag: &FloatingBarQaDrag, _, cx| {
+                    move_floating_action(
+                        &mut this.settings.gallery,
+                        drag.action,
+                        drag.from,
+                        FloatingBarQaZone::Overflow,
+                        Some(ix),
+                    );
+                    this.persist_settings();
+                    cx.notify();
+                }))
+                .child(drag_handle_dots(fb_handle_color))
                 .child(
                     Icon::new(crate::quick_actions::action_icon(action))
-                        .size(px(11.))
+                        .size(px(12.))
                         .text_color(p.text_secondary),
                 )
-                .child(action.label())
-                .when(can_left, |d| {
-                    d.child(small_icon_step_btn(
-                        ("fb-ov-l", ix as u64),
-                        IconName::ChevronLeft,
-                        "Move left",
-                        false,
-                        p,
-                        cx.listener(move |this, _, _, cx| {
-                            let list = &mut this.settings.gallery.selection_bar_overflow_actions;
-                            if ix > 0 && ix < list.len() {
-                                list.swap(ix, ix - 1);
-                                this.persist_settings();
-                                cx.notify();
-                            }
-                        }),
-                    ))
-                })
-                .when(can_right, |d| {
-                    d.child(small_icon_step_btn(
-                        ("fb-ov-r", ix as u64),
-                        IconName::ChevronRight,
-                        "Move right",
-                        false,
-                        p,
-                        cx.listener(move |this, _, _, cx| {
-                            let list = &mut this.settings.gallery.selection_bar_overflow_actions;
-                            if ix + 1 < list.len() {
-                                list.swap(ix, ix + 1);
-                                this.persist_settings();
-                                cx.notify();
-                            }
-                        }),
-                    ))
-                })
-                .child(small_icon_step_btn(
-                    ("fb-ov-main", ix as u64),
-                    IconName::ArrowUp,
-                    "Move to Main bar",
-                    false,
-                    p,
-                    cx.listener(move |this, _, _, cx| {
-                        let ov = &mut this.settings.gallery.selection_bar_overflow_actions;
-                        if ix < ov.len() {
-                            let item = ov.remove(ix);
-                            if !this.settings.gallery.selection_bar_actions.contains(&item) {
-                                this.settings.gallery.selection_bar_actions.push(item);
-                            }
-                            this.persist_settings();
-                            cx.notify();
-                        }
-                    }),
-                ))
-                .child(small_icon_step_btn(
-                    ("fb-ov-hide", ix as u64),
-                    IconName::EyeOff,
-                    "Hide action",
-                    true,
-                    p,
-                    cx.listener(move |this, _, _, cx| {
-                        let ov = &mut this.settings.gallery.selection_bar_overflow_actions;
-                        if ix < ov.len() {
-                            ov.remove(ix);
-                            this.persist_settings();
-                            cx.notify();
-                        }
-                    }),
-                )),
+                .child(action.label()),
         );
     }
 
-    let mut actions_card = v_flex()
+    let mut hidden_chips = h_flex().flex_wrap().gap(px(6.));
+    for action in &hidden_actions {
+        let action = *action;
+        let payload = FloatingBarQaDrag {
+            action,
+            from: FloatingBarQaZone::Hidden,
+        };
+        hidden_chips = hidden_chips.child(
+            h_flex()
+                .id(("fb-hid-chip", action as u64))
+                .h(px(28.))
+                .px(px(8.))
+                .gap(px(5.))
+                .items_center()
+                .rounded(radius::SMALL)
+                .bg(p.card_bg)
+                .border(BORDER)
+                .border_color(p.border)
+                .text_xs()
+                .text_color(p.text_secondary)
+                .cursor_grab()
+                .hover(|s| s.bg(p.hover).text_color(p.text))
+                .on_drag(payload, move |drag, _, _, cx| {
+                    cx.new(|_| QaDragPreview {
+                        action: drag.action,
+                        bg: fb_card_bg,
+                        border: fb_border,
+                        fg: fb_fg,
+                        accent: fb_accent,
+                    })
+                })
+                .child(drag_handle_dots(fb_handle_color))
+                .child(Icon::new(crate::quick_actions::action_icon(action)).size(px(12.)))
+                .child(action.label()),
+        );
+    }
+
+    let actions_card = v_flex()
         .p(px(16.))
         .gap(px(10.))
         .rounded(radius::MEDIUM)
@@ -3360,7 +3853,7 @@ fn render_floating_bar_section(
                             div()
                                 .text_xs()
                                 .text_color(p.text_secondary)
-                                .child("Assign actions to the Main bar, ⋯ menu, or hide them. Empty ⋯ menu hides automatically."),
+                                .child("Drag actions between Main Bar, ⋯ menu, and Hidden actions. Empty ⋯ menu hides automatically."),
                         ),
                 )
                 .child(icon_action_btn(
@@ -3382,12 +3875,27 @@ fn render_floating_bar_section(
         )
         .child(
             v_flex()
+                .id("fb-qa-zone-main")
                 .p(px(10.))
                 .gap(px(6.))
                 .rounded(radius::SMALL)
                 .bg(p.tile_bg)
                 .border(BORDER)
                 .border_color(p.border)
+                .drag_over::<FloatingBarQaDrag>(move |style, _, _, _| {
+                    style.border_color(fb_accent).bg(fb_sel_bg.opacity(0.45))
+                })
+                .on_drop(cx.listener(|this, drag: &FloatingBarQaDrag, _, cx| {
+                    move_floating_action(
+                        &mut this.settings.gallery,
+                        drag.action,
+                        drag.from,
+                        FloatingBarQaZone::Main,
+                        None,
+                    );
+                    this.persist_settings();
+                    cx.notify();
+                }))
                 .child(
                     div()
                         .text_xs()
@@ -3397,9 +3905,10 @@ fn render_floating_bar_section(
                 )
                 .child(if main_actions.is_empty() {
                     div()
+                        .py(px(4.))
                         .text_xs()
                         .text_color(p.text_tertiary)
-                        .child("No actions on Main Bar")
+                        .child("Empty — drag actions here")
                         .into_any_element()
                 } else {
                     main_chips.into_any_element()
@@ -3407,12 +3916,27 @@ fn render_floating_bar_section(
         )
         .child(
             v_flex()
+                .id("fb-qa-zone-overflow")
                 .p(px(10.))
                 .gap(px(6.))
                 .rounded(radius::SMALL)
                 .bg(p.tile_bg)
                 .border(BORDER)
                 .border_color(p.border)
+                .drag_over::<FloatingBarQaDrag>(move |style, _, _, _| {
+                    style.border_color(fb_accent).bg(fb_sel_bg.opacity(0.45))
+                })
+                .on_drop(cx.listener(|this, drag: &FloatingBarQaDrag, _, cx| {
+                    move_floating_action(
+                        &mut this.settings.gallery,
+                        drag.action,
+                        drag.from,
+                        FloatingBarQaZone::Overflow,
+                        None,
+                    );
+                    this.persist_settings();
+                    cx.notify();
+                }))
                 .child(
                     div()
                         .text_xs()
@@ -3422,98 +3946,57 @@ fn render_floating_bar_section(
                 )
                 .child(if overflow_actions.is_empty() {
                     div()
+                        .py(px(4.))
                         .text_xs()
                         .text_color(p.text_tertiary)
-                        .child("Empty — ⋯ button is hidden on the Floating Bar")
+                        .child("Empty — drag actions here (⋯ button stays hidden when empty)")
                         .into_any_element()
                 } else {
                     ov_chips.into_any_element()
                 }),
+        )
+        .child(
+            v_flex()
+                .id("fb-qa-zone-hidden")
+                .p(px(10.))
+                .gap(px(6.))
+                .rounded(radius::SMALL)
+                .bg(p.tile_bg.opacity(0.65))
+                .border(BORDER)
+                .border_dashed()
+                .border_color(p.border)
+                .drag_over::<FloatingBarQaDrag>(move |style, _, _, _| {
+                    style.border_color(fb_accent).bg(fb_sel_bg.opacity(0.45))
+                })
+                .on_drop(cx.listener(|this, drag: &FloatingBarQaDrag, _, cx| {
+                    move_floating_action(
+                        &mut this.settings.gallery,
+                        drag.action,
+                        drag.from,
+                        FloatingBarQaZone::Hidden,
+                        None,
+                    );
+                    this.persist_settings();
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_secondary)
+                        .child("Hidden actions"),
+                )
+                .child(if hidden_actions.is_empty() {
+                    div()
+                        .py(px(4.))
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child("Drop actions here to hide them")
+                        .into_any_element()
+                } else {
+                    hidden_chips.into_any_element()
+                }),
         );
-
-    if !hidden_actions.is_empty() {
-        actions_card =
-            actions_card.child(
-                v_flex()
-                    .p(px(10.))
-                    .gap(px(6.))
-                    .rounded(radius::SMALL)
-                    .bg(p.tile_bg.opacity(0.65))
-                    .border(BORDER)
-                    .border_color(p.divider)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_secondary)
-                            .child("Hidden actions"),
-                    )
-                    .child(h_flex().flex_wrap().gap(px(5.)).children(
-                        hidden_actions.into_iter().map(|action| {
-                            h_flex()
-                                .h(px(26.))
-                                .px(px(6.))
-                                .gap(px(4.))
-                                .items_center()
-                                .rounded(radius::SMALL)
-                                .bg(p.card_bg)
-                                .border(BORDER)
-                                .border_color(p.border)
-                                .text_xs()
-                                .text_color(p.text_secondary)
-                                .child(
-                                    Icon::new(crate::quick_actions::action_icon(action))
-                                        .size(px(11.)),
-                                )
-                                .child(action.label())
-                                .child(small_icon_step_btn(
-                                    ("fb-hid-main", action as u64),
-                                    IconName::Plus,
-                                    "Add to Main bar",
-                                    false,
-                                    p,
-                                    cx.listener(move |this, _, _, cx| {
-                                        if !this
-                                            .settings
-                                            .gallery
-                                            .selection_bar_actions
-                                            .contains(&action)
-                                        {
-                                            this.settings
-                                                .gallery
-                                                .selection_bar_actions
-                                                .push(action);
-                                            this.persist_settings();
-                                            cx.notify();
-                                        }
-                                    }),
-                                ))
-                                .child(small_icon_step_btn(
-                                    ("fb-hid-ov", action as u64),
-                                    IconName::Ellipsis,
-                                    "Add to ⋯ menu",
-                                    false,
-                                    p,
-                                    cx.listener(move |this, _, _, cx| {
-                                        if !this
-                                            .settings
-                                            .gallery
-                                            .selection_bar_overflow_actions
-                                            .contains(&action)
-                                        {
-                                            this.settings
-                                                .gallery
-                                                .selection_bar_overflow_actions
-                                                .push(action);
-                                            this.persist_settings();
-                                            cx.notify();
-                                        }
-                                    }),
-                                ))
-                        }),
-                    )),
-            );
-    }
 
     let bg_card = section_card(
         "Bar Background & Icon Style",
@@ -6748,4 +7231,142 @@ pub(crate) fn seahash_str(s: &str) -> u64 {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_quick_action_drag_reorders_moves_zones_and_hides_without_dups() {
+        let mut g = GallerySettings {
+            inspector_action_rows: vec![
+                vec![
+                    QuickAction::Lightbox,
+                    QuickAction::Open,
+                    QuickAction::Favorite,
+                ],
+                vec![QuickAction::Copy],
+            ],
+            inspector_overflow_actions: vec![QuickAction::Reveal],
+            ..Default::default()
+        };
+
+        // Forward reorder inside Row 0: move Lightbox to index 3 (end)
+        move_sidebar_action(
+            &mut g,
+            QuickAction::Lightbox,
+            SidebarQaZone::Row(0),
+            SidebarQaZone::Row(0),
+            Some(3),
+        );
+        assert_eq!(
+            g.inspector_action_rows[0],
+            vec![
+                QuickAction::Open,
+                QuickAction::Favorite,
+                QuickAction::Lightbox
+            ]
+        );
+
+        // Cross-row move: Copy -> Row 0 at index 1
+        move_sidebar_action(
+            &mut g,
+            QuickAction::Copy,
+            SidebarQaZone::Row(1),
+            SidebarQaZone::Row(0),
+            Some(1),
+        );
+        assert_eq!(
+            g.inspector_action_rows[0],
+            vec![
+                QuickAction::Open,
+                QuickAction::Copy,
+                QuickAction::Favorite,
+                QuickAction::Lightbox
+            ]
+        );
+        assert!(g.inspector_action_rows[1].is_empty());
+
+        // Move to Hidden
+        move_sidebar_action(
+            &mut g,
+            QuickAction::Open,
+            SidebarQaZone::Row(0),
+            SidebarQaZone::Hidden,
+            None,
+        );
+        assert!(!g.inspector_actions.contains(&QuickAction::Open));
+        assert!(!g.inspector_overflow_actions.contains(&QuickAction::Open));
+
+        // Move from Hidden back to Overflow
+        move_sidebar_action(
+            &mut g,
+            QuickAction::Open,
+            SidebarQaZone::Hidden,
+            SidebarQaZone::Overflow,
+            Some(0),
+        );
+        assert_eq!(
+            g.inspector_overflow_actions,
+            vec![QuickAction::Open, QuickAction::Reveal]
+        );
+    }
+
+    #[test]
+    fn floating_bar_drag_and_category_reorder_work_cleanly() {
+        let mut g = GallerySettings {
+            selection_bar_actions: vec![
+                QuickAction::Favorite,
+                QuickAction::Copy,
+                QuickAction::Reveal,
+            ],
+            selection_bar_overflow_actions: vec![QuickAction::Open],
+            ..Default::default()
+        };
+
+        move_floating_action(
+            &mut g,
+            QuickAction::Reveal,
+            FloatingBarQaZone::Main,
+            FloatingBarQaZone::Main,
+            Some(0),
+        );
+        assert_eq!(
+            g.selection_bar_actions,
+            vec![
+                QuickAction::Reveal,
+                QuickAction::Favorite,
+                QuickAction::Copy
+            ]
+        );
+
+        move_floating_action(
+            &mut g,
+            QuickAction::Copy,
+            FloatingBarQaZone::Main,
+            FloatingBarQaZone::Hidden,
+            None,
+        );
+        assert!(!g.selection_bar_actions.contains(&QuickAction::Copy));
+        assert!(
+            !g.selection_bar_overflow_actions
+                .contains(&QuickAction::Copy)
+        );
+
+        let mut order = vec![
+            TagCategory::Copyright,
+            TagCategory::Character,
+            TagCategory::Artist,
+        ];
+        reorder_tag_category(&mut order, 2, 0);
+        assert_eq!(
+            order,
+            vec![
+                TagCategory::Artist,
+                TagCategory::Copyright,
+                TagCategory::Character,
+            ]
+        );
+    }
 }

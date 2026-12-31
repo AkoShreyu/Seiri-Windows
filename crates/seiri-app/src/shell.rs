@@ -47,11 +47,11 @@ use seiri_app::gallery_layout::{
 };
 use seiri_app::library::{
     InspectorData, LibrarySnapshot, SnapshotReuse, WatcherPool, abs_path_for, add_manual_tags,
-    batch_remove_all_tags, batch_remove_manual_tags, check_media_embedding, copy_media_paths,
-    copy_paths_as_text, delete_item_caption_or_transcript, delete_media_items,
-    ensure_clip_embedding_for_item, export_media_sidecar, load_common_tags, load_folder_trees,
-    load_item_inspector, normalize_root_key, open_media_file, query_snapshot, read_media_sidecar,
-    reconcile_roots_with_folders, remove_folder_from_db, remove_item_tag,
+    apply_inspector_tag_edits, batch_remove_all_tags, batch_remove_manual_tags,
+    check_media_embedding, copy_media_paths, copy_paths_as_text, delete_item_caption_or_transcript,
+    delete_media_items, ensure_clip_embedding_for_item, export_media_sidecar, load_common_tags,
+    load_folder_trees, load_item_inspector, normalize_root_key, open_media_file, query_snapshot,
+    read_media_sidecar, reconcile_roots_with_folders, remove_folder_from_db, remove_item_tag,
     rescan_roots_with_progress, reuse_snapshot, reveal_media_file, save_item_caption_or_transcript,
     set_items_rating, set_media_favorite, share_smart_albums, suggest_query_tags,
     sync_sidecars_for_media_ids,
@@ -286,6 +286,12 @@ pub struct SeiriShell {
     pub(crate) settings_tag_color_cat: Option<TagCategory>,
     pub(crate) settings_tag_color_input: Entity<InputState>,
     pub(crate) settings_floating_bg_input: Entity<InputState>,
+    pub(crate) settings_preview_tags: Vec<TagLink>,
+    pub(crate) settings_preview_rating: Option<String>,
+    pub(crate) settings_preview_draft: Option<preview_pane::InspectorTagDraft>,
+    pub(crate) settings_preview_add_tag_open: bool,
+    pub(crate) settings_preview_tag_category: TagCategory,
+    pub(crate) settings_preview_tag_input: Entity<InputState>,
     pub(crate) preview_doodle: Option<Arc<gpui::Image>>,
     pub(crate) tags_scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
@@ -322,6 +328,7 @@ pub struct SeiriShell {
     pub(crate) preview_tag_input: Entity<InputState>,
     pub(crate) preview_tag_category: TagCategory,
     pub(crate) preview_tag_suggestions: Vec<TagSuggestion>,
+    pub(crate) preview_tag_draft: Option<preview_pane::InspectorTagDraft>,
     pub(crate) preview_caption_editing: Option<(i64, String, CaptionKind)>,
     pub(crate) preview_caption_lang: Option<String>,
     pub(crate) preview_caption_input: Entity<InputState>,
@@ -380,6 +387,8 @@ impl SeiriShell {
         });
         let settings_tag_color_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("#RRGGBB (e.g. #4ADE80)"));
+        let settings_preview_tag_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Add preview tag (Enter)…"));
         let floating_bg_initial = match &settings.gallery.floating_bar_bg {
             seiri_core::FloatingBarBg::Custom(hex) => hex.clone(),
             _ => String::new(),
@@ -480,12 +489,22 @@ impl SeiriShell {
         let cache_dir = seiri_app::data_directory().join("thumbs");
         let mem_mb = settings.cache.memory_limit_mb;
         let disk_mb = settings.cache.disk_limit_mb;
+        let sub_settings_pv_tag = cx.subscribe_in(
+            &settings_preview_tag_input,
+            window,
+            |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_settings_preview_tag(window, cx);
+                }
+            },
+        );
         let mut subscriptions = vec![
             sub_search,
             sub_accent,
             sub_tag_search,
             sub_pv_tag,
             sub_pv_caption,
+            sub_settings_pv_tag,
         ];
         let mut thumb_error = None;
         let thumb_cache = match GpuThumbCache::new(db_path.clone(), cache_dir, mem_mb, disk_mb) {
@@ -620,6 +639,12 @@ impl SeiriShell {
             settings_tag_color_cat: None,
             settings_tag_color_input,
             settings_floating_bg_input,
+            settings_preview_tags: preview_pane::default_settings_preview_tags(),
+            settings_preview_rating: Some("general".to_string()),
+            settings_preview_draft: None,
+            settings_preview_add_tag_open: false,
+            settings_preview_tag_category: TagCategory::General,
+            settings_preview_tag_input,
             preview_doodle: Some(Arc::new(gpui::Image::from_bytes(
                 gpui::ImageFormat::PNG,
                 include_bytes!("../resources/preview_doodle.png").to_vec(),
@@ -659,6 +684,7 @@ impl SeiriShell {
             preview_tag_input,
             preview_tag_category: TagCategory::General,
             preview_tag_suggestions: Vec::new(),
+            preview_tag_draft: None,
             preview_caption_editing: None,
             preview_caption_lang: None,
             preview_caption_input,
@@ -1667,6 +1693,15 @@ impl SeiriShell {
         let data_dir = seiri_app::data_directory();
         let media_id = item.id;
         if self
+            .preview_tag_draft
+            .as_ref()
+            .is_some_and(|d| d.target_ids != vec![media_id])
+        {
+            self.preview_tag_draft = None;
+            self.preview_add_tag_open = false;
+            self.preview_tag_suggestions.clear();
+        }
+        if self
             .preview_caption_editing
             .as_ref()
             .is_some_and(|(id, _, _)| *id != media_id)
@@ -1962,6 +1997,8 @@ impl SeiriShell {
             self.preview_inspector = None;
             self.preview_common_tags = None;
             self.preview_add_tag_open = false;
+            self.preview_tag_draft = None;
+            self.preview_tag_suggestions.clear();
             self.preview_caption_editing = None;
             self.preview_caption_lang = None;
             self.drop_preview_image(cx);
@@ -1979,6 +2016,15 @@ impl SeiriShell {
             video_host::cancel_fallback();
             let mut ids: Vec<i64> = self.current_tab().selected_ids.iter().copied().collect();
             ids.sort_unstable();
+            if self
+                .preview_tag_draft
+                .as_ref()
+                .is_some_and(|d| d.target_ids != ids)
+            {
+                self.preview_tag_draft = None;
+                self.preview_add_tag_open = false;
+                self.preview_tag_suggestions.clear();
+            }
             let expected_ids = ids.clone();
             let db_path = self.db_path.clone();
             cx.spawn(async move |this, cx| {
@@ -2018,6 +2064,15 @@ impl SeiriShell {
             return;
         };
         let media_id = item.id;
+        if self
+            .preview_tag_draft
+            .as_ref()
+            .is_some_and(|d| d.target_ids != vec![media_id])
+        {
+            self.preview_tag_draft = None;
+            self.preview_add_tag_open = false;
+            self.preview_tag_suggestions.clear();
+        }
         if self
             .preview_caption_editing
             .as_ref()
@@ -2443,6 +2498,26 @@ impl SeiriShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut sorted_ids = media_ids.clone();
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
+        if self.settings.gallery.inspector_edit_mode
+            && let Some(draft) = self
+                .preview_tag_draft
+                .as_mut()
+                .filter(|d| d.target_ids == sorted_ids)
+        {
+            let added = draft.add_tag(name, category);
+            self.preview_tag_suggestions.clear();
+            self.preview_tag_input
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            if !added {
+                self.status_notice = Some("Tag already present".to_string());
+            }
+            cx.notify();
+            return;
+        }
+
         let db_path = self.db_path.clone();
         let tag_name = name.to_string();
         let count = media_ids.len();
@@ -2474,6 +2549,129 @@ impl SeiriShell {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn begin_inspector_tag_edit(
+        &mut self,
+        target_ids: Vec<i64>,
+        current_rating: Option<Option<&str>>,
+        tags: &[TagLink],
+        cx: &mut Context<Self>,
+    ) {
+        self.preview_tag_draft = Some(preview_pane::InspectorTagDraft::new(
+            target_ids,
+            current_rating,
+            tags,
+        ));
+        self.preview_add_tag_open = false;
+        self.preview_tag_suggestions.clear();
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_inspector_tag_edit(&mut self, cx: &mut Context<Self>) {
+        self.preview_tag_draft = None;
+        self.preview_add_tag_open = false;
+        self.preview_tag_suggestions.clear();
+        cx.notify();
+    }
+
+    pub(crate) fn reset_inspector_tag_edit(&mut self, cx: &mut Context<Self>) {
+        if let Some(draft) = self.preview_tag_draft.as_mut() {
+            draft.reset();
+        }
+        self.preview_add_tag_open = false;
+        self.preview_tag_suggestions.clear();
+        cx.notify();
+    }
+
+    pub(crate) fn save_inspector_tag_edits(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.preview_tag_draft.take() else {
+            return;
+        };
+        self.preview_add_tag_open = false;
+        self.preview_tag_suggestions.clear();
+        let diff = draft.diff();
+        if diff.is_empty() {
+            cx.notify();
+            return;
+        }
+        let target_ids = draft.target_ids;
+        let db_path = self.db_path.clone();
+        let write_sidecar = self.settings.tagger.write_sidecar;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let rating_ref = diff.rating_change.as_ref().map(|r| r.as_deref());
+                    apply_inspector_tag_edits(
+                        &db_path,
+                        &target_ids,
+                        &diff.added,
+                        &diff.removed,
+                        rating_ref,
+                        write_sidecar,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| match res {
+                Ok(()) => {
+                    shell.status_notice = Some("Saved tag changes".to_string());
+                    shell.reload_active_tab(cx);
+                }
+                Err(err) => {
+                    shell.status_notice = Some(format!("Failed to save tag changes: {err}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn submit_settings_preview_tag(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self.settings_preview_tag_input.read(cx).value().to_string();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let (cat, name) = if let Some((cat_raw, body)) = trimmed.split_once(':') {
+            if let Some(parsed) = TagCategory::parse(&cat_raw.to_ascii_lowercase()) {
+                (parsed, body.trim().to_string())
+            } else {
+                (self.settings_preview_tag_category, trimmed.to_string())
+            }
+        } else {
+            (self.settings_preview_tag_category, trimmed.to_string())
+        };
+        if name.is_empty() {
+            return;
+        }
+        if self.settings.gallery.inspector_edit_mode {
+            if let Some(draft) = self.settings_preview_draft.as_mut() {
+                draft.add_tag(&name, cat);
+            }
+        } else {
+            let canon = seiri_core::normalize_tag_name(&name);
+            if !canon.is_empty()
+                && !self
+                    .settings_preview_tags
+                    .iter()
+                    .any(|t| t.name.eq_ignore_ascii_case(&canon))
+            {
+                self.settings_preview_tags.push(TagLink {
+                    name: canon,
+                    category: cat,
+                    source: TagSource::Manual,
+                    model_id: None,
+                    confidence: None,
+                });
+            }
+        }
+        self.settings_preview_tag_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
     }
 
     pub(crate) fn remove_manual_tag_from_input(

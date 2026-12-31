@@ -729,6 +729,7 @@ pub struct GallerySettings {
     pub inspector_preview_scale: InspectorPreviewScaleMode,
     pub inspector_preview_max_height: u32,
     pub inspector_preview_corner_radius: u32,
+    pub inspector_edit_mode: bool,
     pub inspector_summary_fields: Vec<InspectorSummaryField>,
     pub inspector_tag_category_order: Vec<TagCategory>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -799,6 +800,7 @@ impl Default for GallerySettings {
             inspector_preview_scale: InspectorPreviewScaleMode::Fit,
             inspector_preview_max_height: default_inspector_preview_max_height(),
             inspector_preview_corner_radius: default_inspector_preview_corner_radius(),
+            inspector_edit_mode: true,
             inspector_summary_fields: InspectorSummaryField::defaults(),
             inspector_tag_category_order: TagCategory::default_inspector_order(),
             tag_category_colors: BTreeMap::new(),
@@ -854,6 +856,8 @@ struct RawGallerySettings {
     inspector_preview_max_height: u32,
     #[serde(default = "default_inspector_preview_corner_radius")]
     inspector_preview_corner_radius: u32,
+    #[serde(default = "default_true")]
+    inspector_edit_mode: bool,
     inspector_summary_fields: Vec<InspectorSummaryField>,
     inspector_tag_category_order: Vec<TagCategory>,
     tag_category_colors: BTreeMap<TagCategory, String>,
@@ -895,6 +899,7 @@ impl Default for RawGallerySettings {
             inspector_preview_scale: d.inspector_preview_scale,
             inspector_preview_max_height: d.inspector_preview_max_height,
             inspector_preview_corner_radius: d.inspector_preview_corner_radius,
+            inspector_edit_mode: d.inspector_edit_mode,
             inspector_summary_fields: d.inspector_summary_fields,
             inspector_tag_category_order: d.inspector_tag_category_order,
             tag_category_colors: d.tag_category_colors,
@@ -963,6 +968,7 @@ impl<'de> Deserialize<'de> for GallerySettings {
             inspector_preview_scale: raw.inspector_preview_scale,
             inspector_preview_max_height: raw.inspector_preview_max_height.clamp(160, 520),
             inspector_preview_corner_radius: raw.inspector_preview_corner_radius.min(24),
+            inspector_edit_mode: raw.inspector_edit_mode,
             inspector_summary_fields: raw.inspector_summary_fields,
             inspector_tag_category_order: normalize_category_order(
                 raw.inspector_tag_category_order,
@@ -1331,6 +1337,7 @@ mod tests {
             BadgeCorner::BottomRight
         );
         assert_eq!(legacy.gallery.inspector_preview_corner_radius, 8);
+        assert!(legacy.gallery.inspector_edit_mode);
         assert!(!legacy.gallery.gallery_topbar_accent);
 
         // Verify all legacy corner radius strings map to expected pixel values.
@@ -1359,6 +1366,7 @@ mod tests {
         custom.gallery.inspector_preview_scale = InspectorPreviewScaleMode::Fill;
         custom.gallery.inspector_preview_max_height = 380;
         custom.gallery.inspector_preview_corner_radius = 16;
+        custom.gallery.inspector_edit_mode = false;
         custom.gallery.inspector_summary_fields =
             vec![InspectorSummaryField::Format, InspectorSummaryField::Date];
         custom.gallery.inspector_action_rows = vec![

@@ -12,7 +12,7 @@ mod smart_albums;
 
 pub use crud::{
     CaptionKind, FolderRecord, FolderStats, LibraryCounts, MediaCaptionRecord, MediaStamp,
-    ScoredTag, TagLink,
+    ScoredTag, TagLink, dedup_tag_links,
 };
 pub use dashboard::{
     FolderCoverage, OlderModelItem, RatingDistribution, TagFailureRecord, TaggingDashboardItem,

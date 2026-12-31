@@ -113,6 +113,44 @@ pub struct TagLink {
     pub confidence: Option<f32>,
 }
 
+const fn tag_source_rank(source: TagSource) -> u8 {
+    match source {
+        TagSource::Manual => 3,
+        TagSource::Model => 2,
+        TagSource::Sidecar => 1,
+    }
+}
+
+/// Collapse duplicate tag rows that share the same canonical name across multiple
+/// `media_tags.source` entries (e.g. `'model'` + `'sidecar'` or `'manual'` + `'sidecar'`).
+///
+/// Precedence keeps `Manual > Model > Sidecar` so manual intent and model confidence
+/// metadata are preserved. Output is sorted alphabetically by `name`.
+#[must_use]
+pub fn dedup_tag_links(links: Vec<TagLink>) -> Vec<TagLink> {
+    let mut best: std::collections::BTreeMap<String, TagLink> = std::collections::BTreeMap::new();
+    for link in links {
+        match best.get_mut(&link.name) {
+            Some(existing) => {
+                let incoming_rank = tag_source_rank(link.source);
+                let existing_rank = tag_source_rank(existing.source);
+                let replace = if incoming_rank != existing_rank {
+                    incoming_rank > existing_rank
+                } else {
+                    link.confidence.unwrap_or(-1.0) > existing.confidence.unwrap_or(-1.0)
+                };
+                if replace {
+                    *existing = link;
+                }
+            }
+            None => {
+                best.insert(link.name.clone(), link);
+            }
+        }
+    }
+    best.into_values().collect()
+}
+
 const MEDIA_COLUMNS: &str = "id, folder_id, rel_path, file_name, ext, kind, byte_size, width, height, \
 duration_ms, content_hash, mtime_utc, taken_at, added_at, is_favorite, is_missing, sidecar_rel, \
 sidecar_mtime, tag_count, tagged_at, thumb_rel, rating, tag_error, color_bucket";

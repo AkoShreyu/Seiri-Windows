@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use seiri_core::{Settings, TagSource};
-use seiri_db::{LibraryDb, ScoredTag};
+use seiri_db::{LibraryDb, ScoredTag, dedup_tag_links};
 use seiri_media::{SidecarTag, sidecar_path_for, write_sidecar};
 
 use crate::catalog::{
@@ -869,7 +869,7 @@ pub(crate) fn persist_tag_output(
     db.set_tag_error(item.media_id, None)?;
 
     if export_sidecar {
-        let links = db.tags_for(item.media_id)?;
+        let links = dedup_tag_links(db.tags_for(item.media_id)?);
         let sidecar_tags: Vec<SidecarTag> = links
             .into_iter()
             .map(|l| SidecarTag {
