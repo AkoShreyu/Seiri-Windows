@@ -15,14 +15,15 @@ $CargoToml = Join-Path $RepoRoot "Cargo.toml"
 $Content = Get-Content -Path $CargoToml -Raw -Encoding UTF8
 
 $Pattern = '(?ms)(\[workspace\.package\].*?^version\s*=\s*")([^"]+)(")'
-if ($Content -notmatch $Pattern) {
+$Match = [regex]::Match($Content, $Pattern)
+if (-not $Match.Success) {
     Write-Error "Could not find [workspace.package] version in Cargo.toml"
     exit 1
 }
 
-$OldVersion = $Matches[2]
-$Updated = [regex]::Replace($Content, $Pattern, "${1}$NewVersion${3}", 1)
-Set-Content -Path $CargoToml -Value $Updated -NoNewline -Encoding UTF8
+$OldVersion = $Match.Groups[2].Value
+$Updated = $Content.Substring(0, $Match.Groups[2].Index) + $NewVersion + $Content.Substring($Match.Groups[2].Index + $Match.Groups[2].Length)
+[System.IO.File]::WriteAllText($CargoToml, $Updated, [System.Text.UTF8Encoding]::new($false))
 
 Write-Host "Updated workspace version: $OldVersion -> $NewVersion"
 Write-Host "Next steps:"

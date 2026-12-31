@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0-beta.7] - 2026-12-31
+
 ### Fixed
 - **Inspector Duplicate Tags (`seiri-db`, `seiri-tagger`, `seiri-app`):** Added `seiri_db::dedup_tag_links` (`Manual > Model > Sidecar` precedence, preserving model confidence) and applied it in `load_item_inspector`, `export_media_sidecar_with_db`, and `persist_tag_output` so overlapping `model`/`manual` + `sidecar` rows in `media_tags` no longer display twice or write duplicate entries to `<stem>.txt`. Retained raw distinct provenance in `InspectorData::tag_sources` for `Details → Tag Source`, and changed direct tag chip removal to clear all sources (`source = None`) so removed tags never reappear on reload.
 

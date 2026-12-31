@@ -1,7 +1,7 @@
 # STATUS.md — Live Multi-Agent Tracker
 
-> **Last Updated:** 2026-12-31 10:57 IST (2026-12-31 05:27 UTC)  
-> **Current Version:** `0.3.0-beta.6` (post-beta.6 tag dedup, Inspector Edit Mode, live preview & drag-and-drop under `[Unreleased]`)  
+> **Last Updated:** 2026-12-31 13:32 IST (2026-12-31 08:02 UTC)  
+> **Current Version:** `0.3.0-beta.7`  
 > **Current Milestone:** `M8 Complete — Packaging, Core Audit, Polish & v1.0 Release` (`M0`–`M8` complete)
 
 ---
@@ -81,7 +81,7 @@
 | `Settings-UI` | Redesign **Settings → Appearance** (`Themes` + `Gallery Card` 4-corner designer, numeric `0–24 px` corner roundness) and replace **Quick Actions** with dedicated **Sidebar** & **Floating Bar** pages wired end-to-end across `seiri-core`, `gallery_layout.rs`, `preview_pane.rs`, `quick_actions.rs`, `shell.rs`, and tag chip views | Antigravity | `198d60f` | 2026-12-29 | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (385 passed across all crates), live `seiri.exe` launch verified (no `crash.log`) |
 | `Settings-UI-2` | Port Figma (`143:686`) Appearance live preview, add 4-card Window Backdrops, move Themes folder icon & top bar accent toggle into Themes card, place Follow System theme/accent buttons below Accent Color, bundle preview doodle, increase Gallery Card corner-box spacing, fix gallery tile `img(...).rounded(...)` clipping, match real Inspector Tags/Rating layout in Sidebar preview, and add `inspector_preview_corner_radius` (`0–24 px`) | Antigravity | `9e6c1e5` | 2026-12-29 | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (385 passed across all crates) |
 | `Post-beta.5-QA` | Fix Lightbox video nav overlap (`64 px` video stage inset + vertical centering), Inspector video scroll escape (owned `WS_POPUP` clip container + `WS_CHILD` MFPlay HWND + `preview-scroll`/viewport clamping, ADR-013), Lightbox Prev/Next `320×240` flash (`stage_bounds` reuse + unmeasured guard + aspect-preserving swap), and `"Similar to"` clickable preview thumbnail (seed `MediaItem` cache + out-of-list Lightbox support) | Antigravity | `d7c80b6` | 2026-12-30 | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (388 passed across all crates) |
-| `Post-beta.6-Inspector` | Fix duplicate tag display via `dedup_tag_links` (`Manual > Model > Sidecar`) + all-source removal, add `inspector_edit_mode` (default `true`) with staged `Edit` / `no changes`+`Cancel` / `Reset`+`Save` & dashed full-width `+ Tag` button, make Settings → Sidebar preview live/interactive (session-only demo), and replace Quick Actions + Tag Category arrows with native GPUI drag-and-drop (incl. dedicated Hidden drop zones) | Antigravity | *(current)* | 2026-12-31 | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (394 passed across all crates) |
+| `Post-beta.6-Inspector` | Fix duplicate tag display via `dedup_tag_links` (`Manual > Model > Sidecar`) + all-source removal, add `inspector_edit_mode` (default `true`) with staged `Edit` / `no changes`+`Cancel` / `Reset`+`Save` & dashed full-width `+ Tag` button, make Settings → Sidebar preview live/interactive (session-only demo), and replace Quick Actions + Tag Category arrows with native GPUI drag-and-drop (incl. dedicated Hidden drop zones) | Antigravity | `c2ec7b5` | 2026-12-31 | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (394 passed across all crates) |
 
 ---
 
