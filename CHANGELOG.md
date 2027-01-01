@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0-beta.0] - 2027-01-01
+
 ### Fixed
 - **Tag Chip Confidence Bar Corner Clipping (`seiri-app`):** GPUI's `overflow_hidden()` clips to axis-aligned bounds rather than border radius, so rectangular fills and full-width bottom bars bled outside rounded tag chips. Inset interior fills inside `inset(px(1.))` with matching `rounded(px(11.))` (`9.5 px` in Settings preview) and inset the `2 px` bottom bar horizontally (`left/right 9 px`, `8 px` in Settings preview, `bottom 2 px`, `rounded_full`) in both `preview_pane.rs` and `settings_view.rs`.
 
