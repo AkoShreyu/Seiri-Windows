@@ -505,6 +505,35 @@ impl InspectorSummaryField {
     }
 }
 
+/// Ordering of tag chips inside each category section of the Inspector sidebar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TagSortOrder {
+    #[default]
+    Alpha,
+    Confidence,
+}
+
+impl TagSortOrder {
+    pub const ALL: &[Self] = &[Self::Alpha, Self::Confidence];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Alpha => "A–Z",
+            Self::Confidence => "Confidence",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Alpha => "A–Z",
+            Self::Confidence => "Conf",
+        }
+    }
+}
+
 /// Visual style for AI confidence bars drawn on Inspector tag chips.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -767,6 +796,7 @@ pub struct GallerySettings {
     pub inspector_edit_mode: bool,
     pub inspector_show_confidence_bars: bool,
     pub inspector_confidence_bar_style: TagConfidenceBarStyle,
+    pub inspector_tag_sort: TagSortOrder,
     pub inspector_summary_fields: Vec<InspectorSummaryField>,
     pub inspector_tag_category_order: Vec<TagCategory>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -840,6 +870,7 @@ impl Default for GallerySettings {
             inspector_edit_mode: true,
             inspector_show_confidence_bars: true,
             inspector_confidence_bar_style: TagConfidenceBarStyle::Fill,
+            inspector_tag_sort: TagSortOrder::Alpha,
             inspector_summary_fields: InspectorSummaryField::defaults(),
             inspector_tag_category_order: TagCategory::default_inspector_order(),
             tag_category_colors: BTreeMap::new(),
@@ -901,6 +932,8 @@ struct RawGallerySettings {
     inspector_show_confidence_bars: bool,
     #[serde(default)]
     inspector_confidence_bar_style: TagConfidenceBarStyle,
+    #[serde(default)]
+    inspector_tag_sort: TagSortOrder,
     inspector_summary_fields: Vec<InspectorSummaryField>,
     inspector_tag_category_order: Vec<TagCategory>,
     tag_category_colors: BTreeMap<TagCategory, String>,
@@ -945,6 +978,7 @@ impl Default for RawGallerySettings {
             inspector_edit_mode: d.inspector_edit_mode,
             inspector_show_confidence_bars: d.inspector_show_confidence_bars,
             inspector_confidence_bar_style: d.inspector_confidence_bar_style,
+            inspector_tag_sort: d.inspector_tag_sort,
             inspector_summary_fields: d.inspector_summary_fields,
             inspector_tag_category_order: d.inspector_tag_category_order,
             tag_category_colors: d.tag_category_colors,
@@ -1016,6 +1050,7 @@ impl<'de> Deserialize<'de> for GallerySettings {
             inspector_edit_mode: raw.inspector_edit_mode,
             inspector_show_confidence_bars: raw.inspector_show_confidence_bars,
             inspector_confidence_bar_style: raw.inspector_confidence_bar_style,
+            inspector_tag_sort: raw.inspector_tag_sort,
             inspector_summary_fields: raw.inspector_summary_fields,
             inspector_tag_category_order: normalize_category_order(
                 raw.inspector_tag_category_order,
@@ -1149,6 +1184,7 @@ pub struct TaggerSettings {
     pub franchise_threshold: f32,
     pub artist_threshold: f32,
     pub meta_threshold: f32,
+    /// Maximum AI tags kept per item (`0` = uncapped).
     pub max_tags: u32,
     pub overwrite_existing: bool,
     #[serde(default = "default_true")]
@@ -1175,7 +1211,7 @@ impl Default for TaggerSettings {
             franchise_threshold: 0.35,
             artist_threshold: 0.35,
             meta_threshold: 0.35,
-            max_tags: 128,
+            max_tags: 0,
             overwrite_existing: false,
             write_sidecar: true,
             save_tag_confidences: true,

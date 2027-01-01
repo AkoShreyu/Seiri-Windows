@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Tag Chip Confidence Bar Corner Clipping (`seiri-app`):** GPUI's `overflow_hidden()` clips to axis-aligned bounds rather than border radius, so rectangular fills and full-width bottom bars bled outside rounded tag chips. Inset interior fills inside `inset(px(1.))` with matching `rounded(px(11.))` (`9.5 px` in Settings preview) and inset the `2 px` bottom bar horizontally (`left/right 9 px`, `8 px` in Settings preview, `bottom 2 px`, `rounded_full`) in both `preview_pane.rs` and `settings_view.rs`.
+
+### Added
+- **Sidebar Tag Sort Order (`seiri-core`, `seiri-app`):** Added backwards-compatible `gallery.inspector_tag_sort` (`TagSortOrder`: `A–Z` default, `Confidence` highest-first with manual `None` tags sorted A–Z after scored tags). Added a compact **`A–Z` / `Conf`** toggle pill in the Inspector/Lightbox Tags header and a **Tag Sort Order** control under **Settings → Sidebar → Tags Section** (reflected live in the Settings preview).
+- **Configurable `Max tags per item` — Uncapped by Default (`seiri-core`, `seiri-tagger`, `seiri-tagger-worker`, `seiri-bridge`, `seiri-app`):** Removed the hardcoded `128` tag cap across `TaggerSettings::default()`, `labels.rs`, `queue.rs`, `seiri-tagger-worker`, and `seiri-bridge` (`0` = uncapped). Added a **Max tags per item** selector (`Uncapped`, `64`, `128`, `256`, `512`) under **Settings → Tagging & Models → Options & Advanced**.
+
 ## [0.3.0-beta.9] - 2026-12-31
 
 ### Added

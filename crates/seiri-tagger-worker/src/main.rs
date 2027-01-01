@@ -577,7 +577,7 @@ fn main() {
     let mut out = BufWriter::new(stdout.lock());
 
     let mut loaded: Vec<LoadedModel> = Vec::new();
-    let mut max_tags = 128usize;
+    let mut max_tags = 0usize;
     let mut decode_edge = 448u32;
     let mut video_keyframes = 8u32;
     let mut saw_hello = false;
@@ -628,7 +628,7 @@ fn main() {
                         );
                         std::process::exit(1);
                     }
-                    max_tags = mt.clamp(1, 128);
+                    max_tags = mt;
                     video_keyframes = vk.clamp(1, 16);
                     loaded.clear();
                     let mut ready_models = Vec::with_capacity(models.len());
@@ -691,8 +691,12 @@ fn main() {
                 min_confidence_override,
                 max_tags_override,
             } => {
-                let effective_max_tags = max_tags_override.map_or(max_tags, |m| m.clamp(1, 512));
-                let hard_cap = effective_max_tags.max(128);
+                let effective_max_tags = max_tags_override.unwrap_or(max_tags);
+                let hard_cap = if effective_max_tags == 0 {
+                    usize::MAX
+                } else {
+                    effective_max_tags
+                };
                 let file_name = path
                     .file_name()
                     .and_then(|s| s.to_str())

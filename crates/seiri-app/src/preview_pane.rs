@@ -10,7 +10,7 @@ use gpui::{
 use seiri_core::{
     GallerySettings, InspectorActionBarMode, InspectorDetailField, InspectorPreviewScaleMode,
     InspectorSummaryField, MediaItem, MediaKind, QuickAction, Rating, TagCategory,
-    TagConfidenceBarStyle, TagSource,
+    TagConfidenceBarStyle, TagSortOrder, TagSource,
 };
 use seiri_db::{CaptionKind, MediaCaptionRecord, TagLink};
 use seiri_tagger::catalog::{TagMediaKind, is_model_installed, merged_catalog};
@@ -1845,6 +1845,35 @@ impl InspectorTagDraft {
     }
 }
 
+/// Sort tag chips inside a category section according to `order`.
+pub(crate) fn sort_tag_group(group: &mut [&TagLink], order: TagSortOrder) {
+    match order {
+        TagSortOrder::Alpha => {
+            group.sort_by(|a, b| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+        }
+        TagSortOrder::Confidence => {
+            group.sort_by(|a, b| match (a.confidence, b.confidence) {
+                (Some(ca), Some(cb)) => cb.total_cmp(&ca).then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                }),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase()),
+            });
+        }
+    }
+}
+
 /// Default demo tags for the **Settings → Sidebar** live preview.
 #[must_use]
 pub(crate) fn default_settings_preview_tags() -> Vec<TagLink> {
@@ -2364,6 +2393,48 @@ pub(crate) fn render_tags_section(
                     h_flex()
                         .gap(px(5.))
                         .items_center()
+                        .child({
+                            let cur_sort = shell.settings.gallery.inspector_tag_sort;
+                            let next_sort = match cur_sort {
+                                TagSortOrder::Alpha => TagSortOrder::Confidence,
+                                TagSortOrder::Confidence => TagSortOrder::Alpha,
+                            };
+                            h_flex()
+                                .id("pv-toggle-tag-sort")
+                                .role(Role::Button)
+                                .aria_label("Toggle tag sort order")
+                                .h(px(24.))
+                                .px(px(7.))
+                                .items_center()
+                                .rounded(radius::SMALL)
+                                .border(BORDER)
+                                .border_color(p.border)
+                                .bg(p.hover.opacity(0.65))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(p.text_secondary)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.hover).text_color(p.text))
+                                .tooltip(move |_, cx| {
+                                    seiri_ui::tooltip::label(
+                                        match cur_sort {
+                                            TagSortOrder::Alpha => {
+                                                "Sorted A–Z (click for Confidence)"
+                                            }
+                                            TagSortOrder::Confidence => {
+                                                "Sorted by Confidence (click for A–Z)"
+                                            }
+                                        },
+                                        cx,
+                                    )
+                                })
+                                .child(cur_sort.short_label())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.gallery.inspector_tag_sort = next_sort;
+                                    this.persist_settings();
+                                    cx.notify();
+                                }))
+                        })
                         .when(!multi, |d| {
                             let pct_on = shell.preview_show_confidence_pct;
                             d.child(
@@ -2498,10 +2569,11 @@ pub(crate) fn render_tags_section(
             continue;
         }
         let label = cat.label();
-        let group: Vec<&TagLink> = display_tags.iter().filter(|t| t.category == cat).collect();
+        let mut group: Vec<&TagLink> = display_tags.iter().filter(|t| t.category == cat).collect();
         if group.is_empty() {
             continue;
         }
+        sort_tag_group(&mut group, shell.settings.gallery.inspector_tag_sort);
         let show_bars = !multi && shell.settings.gallery.inspector_show_confidence_bars;
         let bar_style = shell.settings.gallery.inspector_confidence_bar_style;
         let show_pct_btn = !multi && shell.preview_show_confidence_pct;
@@ -2558,13 +2630,13 @@ pub(crate) fn render_tags_section(
                     .when(show_fill, |d| {
                         let frac = conf.unwrap_or(0.0);
                         d.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .left_0()
-                                .w(gpui::relative(frac))
-                                .bg(base_color.opacity(if p.dark { 0.28 } else { 0.24 })),
+                            div().absolute().inset(px(1.)).rounded(px(11.)).child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(frac))
+                                    .rounded(px(11.))
+                                    .bg(base_color.opacity(if p.dark { 0.28 } else { 0.24 })),
+                            ),
                         )
                     })
                     .when(show_bottom_bar, |d| {
@@ -2572,16 +2644,18 @@ pub(crate) fn render_tags_section(
                         d.child(
                             div()
                                 .absolute()
-                                .bottom_0()
-                                .left_0()
-                                .right_0()
+                                .bottom(px(2.))
+                                .left(px(9.))
+                                .right(px(9.))
                                 .h(px(2.))
+                                .rounded_full()
                                 .bg(base_color.opacity(0.18))
                                 .child(
                                     div()
                                         .h_full()
                                         .w(gpui::relative(frac))
-                                        .bg(base_color.opacity(0.88)),
+                                        .rounded_full()
+                                        .bg(base_color.opacity(0.90)),
                                 ),
                         )
                     })
@@ -2931,6 +3005,43 @@ mod tests {
                 ("standing", TagCategory::General),
                 ("highres", TagCategory::Meta),
             ]
+        );
+    }
+
+    #[test]
+    fn sort_tag_group_orders_alpha_and_confidence() {
+        let mk = |name: &str, conf: Option<f32>| TagLink {
+            name: name.to_string(),
+            category: TagCategory::General,
+            source: if conf.is_some() {
+                TagSource::Model
+            } else {
+                TagSource::Manual
+            },
+            model_id: None,
+            confidence: conf,
+        };
+        let all = [
+            mk("zebra", Some(0.50)),
+            mk("alpha", Some(0.95)),
+            mk("manual_b", None),
+            mk("mid", Some(0.75)),
+            mk("manual_a", None),
+        ];
+        let mut refs: Vec<&TagLink> = all.iter().collect();
+
+        sort_tag_group(&mut refs, TagSortOrder::Alpha);
+        let alpha_names: Vec<&str> = refs.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            alpha_names,
+            vec!["alpha", "manual_a", "manual_b", "mid", "zebra"]
+        );
+
+        sort_tag_group(&mut refs, TagSortOrder::Confidence);
+        let conf_names: Vec<&str> = refs.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            conf_names,
+            vec!["alpha", "mid", "zebra", "manual_a", "manual_b"]
         );
     }
 }

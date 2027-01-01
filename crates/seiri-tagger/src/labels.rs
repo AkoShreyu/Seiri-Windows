@@ -39,7 +39,7 @@ impl Default for TagThresholdConfig {
             franchise: 0.35,
             artist: 0.35,
             meta: 0.35,
-            max_tags: 128,
+            max_tags: 0,
         }
     }
 }
@@ -337,7 +337,7 @@ pub fn scores_to_tag_result(
     vocabulary: &[ModelTag],
     thresholds: TagThresholdConfig,
 ) -> TagResult {
-    scores_to_tag_result_with_cap(model_id, scores, vocabulary, thresholds, 128)
+    scores_to_tag_result_with_cap(model_id, scores, vocabulary, thresholds, usize::MAX)
 }
 
 /// Like [`scores_to_tag_result`], but allows a higher hard cap (e.g. Testing Lab sweeps up to `512`).
@@ -425,7 +425,7 @@ pub fn union_max_tag_results(results: &[TagResult], max_tags: usize) -> TagResul
         };
     }
     if results.len() == 1 {
-        return cap_tag_result(results[0].clone(), max_tags);
+        return cap_tag_result_with_cap(results[0].clone(), max_tags, usize::MAX);
     }
 
     let mut best_rating: Option<RatingScore> = None;
@@ -468,7 +468,7 @@ pub fn union_max_tag_results(results: &[TagResult], max_tags: usize) -> TagResul
             tags: by_name.into_values().collect(),
         },
         max_tags,
-        max_tags.max(128),
+        usize::MAX,
     )
 }
 
@@ -529,31 +529,35 @@ pub fn merge_video_frame_results(frame_results: &[TagResult], max_tags: usize) -
             tags,
         },
         max_tags,
-        max_tags.max(128),
+        usize::MAX,
     )
 }
 
-/// Sort tags descending by score (breaking ties deterministically by name) and clamp to `[1, 128]`.
+/// Sort tags descending by score (breaking ties deterministically by name).
+/// `max_tags == 0` keeps every tag above threshold (uncapped).
 #[must_use]
 pub fn cap_tag_result(result: TagResult, max_tags: usize) -> TagResult {
-    cap_tag_result_with_cap(result, max_tags, 128)
+    cap_tag_result_with_cap(result, max_tags, usize::MAX)
 }
 
-/// Sort tags descending by score (breaking ties deterministically by name) and clamp to `[1, hard_cap]`.
+/// Sort tags descending by score (breaking ties deterministically by name).
+/// `max_tags == 0` keeps every tag above threshold (uncapped); otherwise truncates to `[1, hard_cap]`.
 #[must_use]
 pub fn cap_tag_result_with_cap(
     mut result: TagResult,
     max_tags: usize,
     hard_cap: usize,
 ) -> TagResult {
-    let cap = max_tags.clamp(1, hard_cap.max(1));
     result.tags.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.name.cmp(&b.name))
     });
-    result.tags.truncate(cap);
+    if max_tags > 0 {
+        let cap = max_tags.clamp(1, hard_cap.max(1));
+        result.tags.truncate(cap);
+    }
     result
 }
 
@@ -706,5 +710,25 @@ mod tests {
         assert!(names.contains(&"1girl"));
         assert!(names.contains(&"solo"));
         assert!(!names.contains(&"blurry_noise"));
+    }
+
+    #[test]
+    fn max_tags_zero_is_uncapped_and_values_above_128_are_preserved() {
+        let tags: Vec<ModelScoredTag> = (0..220)
+            .map(|i| ModelScoredTag {
+                name: format!("tag_{i:03}"),
+                category: TagCategory::General,
+                score: 0.99 - (i as f32) * 0.001,
+                model_id: Some("wd".to_string()),
+            })
+            .collect();
+        let res = TagResult {
+            model_id: "wd".to_string(),
+            rating: None,
+            tags,
+        };
+        assert_eq!(cap_tag_result(res.clone(), 0).tags.len(), 220);
+        assert_eq!(cap_tag_result(res.clone(), 180).tags.len(), 180);
+        assert_eq!(cap_tag_result(res, 64).tags.len(), 64);
     }
 }

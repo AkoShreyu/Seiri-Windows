@@ -10,7 +10,8 @@ use gpui::{
 use seiri_core::{
     BadgeCorner, CustomThresholdPreset, ExecutionProvider, FloatingBarBg, GallerySettings,
     InspectorActionBarMode, InspectorDetailField, InspectorPreviewScaleMode, InspectorSummaryField,
-    QuickAction, SelectionIndicatorStyle, TagCategory, TagConfidenceBarStyle, UpdateChannel,
+    QuickAction, SelectionIndicatorStyle, TagCategory, TagConfidenceBarStyle, TagSortOrder,
+    UpdateChannel,
 };
 use seiri_tagger::catalog::{
     ModelCatalogEntry, ModelRole, PreprocessKind, ThresholdPreset, is_model_installed,
@@ -2351,11 +2352,12 @@ fn render_inspector_live_preview(
         if cat == TagCategory::Rating {
             continue;
         }
-        let group: Vec<&seiri_db::TagLink> =
+        let mut group: Vec<&seiri_db::TagLink> =
             display_tags.iter().filter(|t| t.category == cat).collect();
         if group.is_empty() {
             continue;
         }
+        crate::preview_pane::sort_tag_group(&mut group, gallery.inspector_tag_sort);
         let (tbg, tbd, tfg) = chip_tint(cat, gallery, p);
         let base_color = configured_category_color(cat, gallery, p);
         let show_bars = gallery.inspector_show_confidence_bars;
@@ -2400,13 +2402,13 @@ fn render_inspector_live_preview(
                     .when(show_fill, |d| {
                         let frac = conf.unwrap_or(0.0);
                         d.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .left_0()
-                                .w(gpui::relative(frac))
-                                .bg(base_color.opacity(if p.dark { 0.28 } else { 0.24 })),
+                            div().absolute().inset(px(1.)).rounded(px(9.5)).child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(frac))
+                                    .rounded(px(9.5))
+                                    .bg(base_color.opacity(if p.dark { 0.28 } else { 0.24 })),
+                            ),
                         )
                     })
                     .when(show_bottom_bar, |d| {
@@ -2414,16 +2416,18 @@ fn render_inspector_live_preview(
                         d.child(
                             div()
                                 .absolute()
-                                .bottom_0()
-                                .left_0()
-                                .right_0()
+                                .bottom(px(2.))
+                                .left(px(8.))
+                                .right(px(8.))
                                 .h(px(2.))
+                                .rounded_full()
                                 .bg(base_color.opacity(0.18))
                                 .child(
                                     div()
                                         .h_full()
                                         .w(gpui::relative(frac))
-                                        .bg(base_color.opacity(0.88)),
+                                        .rounded_full()
+                                        .bg(base_color.opacity(0.90)),
                                 ),
                         )
                     })
@@ -3416,6 +3420,52 @@ fn render_sidebar_section(
                         }),
                     )),
             ),
+    );
+
+    tags_card = tags_card.child(
+        h_flex()
+            .p(px(10.))
+            .justify_between()
+            .items_center()
+            .gap(px(12.))
+            .rounded(radius::SMALL)
+            .bg(p.tile_bg)
+            .border(BORDER)
+            .border_color(p.border)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("Tag Sort Order"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .child("Sort chips inside each category alphabetically or by highest AI confidence."),
+                    ),
+            )
+            .child(h_flex().gap(px(6.)).flex_shrink_0().children(
+                TagSortOrder::ALL.iter().copied().map(|order| {
+                    choice_pill(
+                        ("sb-tag-sort", order as u64),
+                        order.label(),
+                        gallery.inspector_tag_sort == order,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.settings.gallery.inspector_tag_sort = order;
+                            this.persist_settings();
+                            cx.notify();
+                        }),
+                    )
+                }),
+            )),
     );
 
     for (ix, &cat) in order.iter().enumerate() {
@@ -5925,6 +5975,58 @@ fn render_tagging_section(
                         |s, v| s.settings.tagger.meta_threshold = v,
                         cx,
                     )),
+            )
+            .child(div().h(px(1.)).my(px(2.)).bg(p.divider))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .py(px(2.))
+                    .child(
+                        v_flex()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .child("Max tags per item"),
+                            )
+                            .child(div().text_xs().text_color(p.text_tertiary).child(
+                                if ts.max_tags == 0 {
+                                    "Uncapped (keeps every tag above threshold)".to_string()
+                                } else {
+                                    format!("Capped at {} highest-confidence tags", ts.max_tags)
+                                },
+                            )),
+                    )
+                    .child(
+                        h_flex().gap(px(6.)).flex_wrap().children(
+                            [
+                                (0u32, "Uncapped"),
+                                (64, "64"),
+                                (128, "128"),
+                                (256, "256"),
+                                (512, "512"),
+                            ]
+                            .into_iter()
+                            .map(|(val, label)| {
+                                choice_pill(
+                                    ("st-max-tags", u64::from(val)),
+                                    label,
+                                    ts.max_tags == val,
+                                    p,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.settings.tagger.max_tags = val;
+                                        this.persist_settings();
+                                        cx.notify();
+                                    }),
+                                )
+                            }),
+                        ),
+                    ),
             )
             .child(div().h(px(1.)).my(px(2.)).bg(p.divider))
             .child(render_testing_lab(shell, &catalog, &models_dir, p, cx))

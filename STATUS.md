@@ -1,6 +1,6 @@
 # STATUS.md — Live Multi-Agent Tracker
 
-> **Last Updated:** 2026-12-31 20:57 IST (2026-12-31 15:27 UTC)  
+> **Last Updated:** 2027-01-01 13:03 IST (2027-01-01 07:33 UTC)  
 > **Current Version:** `0.3.0-beta.9`  
 > **Current Milestone:** `M8 Complete — Packaging, Core Audit, Polish & v1.0 Release` (`M0`–`M8` complete)
 
@@ -84,6 +84,7 @@
 | `Post-beta.6-Inspector` | Fix duplicate tag display via `dedup_tag_links` (`Manual > Model > Sidecar`) + all-source removal, add `inspector_edit_mode` (default `true`) with staged `Edit` / `no changes`+`Cancel` / `Reset`+`Save` & dashed full-width `+ Tag` button, make Settings → Sidebar preview live/interactive (session-only demo), and replace Quick Actions + Tag Category arrows with native GPUI drag-and-drop (incl. dedicated Hidden drop zones) | Antigravity | `c2ec7b5` | 2026-12-31 | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (394 passed across all crates) |
 | `Post-beta.7-Sidecar-Lab` | Migrate completely to unified `<stem>.seiri.json` sidecars (no `.txt`, no `version`, `manual_tags` + `manual_tags.rating`, optional 4-decimal confidences, watcher verbatim-path fix), rename `Copyright` → `Franchise` across all crates & `seiri-bridge`, map PixAI v1.0 `"style"` → `Artist`, replace `Export .txt` with `Copy JSON` / `Open JSON` / `Clear tags` (confirmed), revamp Tagging & Models (collapsed defaults + compact 2-col cards), rename presets (`Model default` / `More accurate` / `More tags` + custom presets), add Testing Lab, and update `AGENTS.md`/`ISSUES.md` (ADR-014)/`CHANGELOG.md` | Antigravity | `d2660e2` | 2026-12-31 | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (392 passed across all crates) |
 | `Post-beta.8-Conf-Anim-Rng` | Add Inspector tag confidence bar styles (`Fill`, `Bottom bar`, `Fill + %` dropdown + toggle) & session-only `%` toggle button, add `Model Used` & `Last Tagged` Details fields (friendly names, default ON), bump SQLite v8 `is_animated` with magic-byte GIF/WebP sniffers (fixing static WebP in Animated filter & mislabeled `.jpg` GIFs with 160 MiB decode budget), and switch `SortKey::Random` to OS-entropy seeding (Policy B) | Antigravity | `306e425` | 2026-12-31 | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (397 passed across all crates) |
+| `Post-beta.9-Chip-Sort-Cap` | Fix GPUI rounded tag chip confidence bar corner overflow (inset rounded fill + inset bottom bar), add `inspector_tag_sort` (`A–Z` / `Confidence`) in Inspector header & Settings → Sidebar, and remove hardcoded `128` max-tag cap across all crates with `Max tags per item` setting (`0` = uncapped default) | Antigravity | *(current)* | 2027-01-01 | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (399 passed across all crates) |
 
 ---
 

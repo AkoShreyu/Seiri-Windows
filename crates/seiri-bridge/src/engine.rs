@@ -176,7 +176,7 @@ impl BridgeTaggerBackend for WorkerTaggerBackend {
                 character_threshold: settings.tagger.character_threshold,
             })
             .collect();
-        let max_tags = i32::try_from(settings.tagger.max_tags.clamp(1, 128)).unwrap_or(128);
+        let max_tags = i32::try_from(settings.tagger.max_tags).unwrap_or(0).max(0);
         let model_sig = compute_model_sig(&models, max_tags, "UnionMax");
         let provider = match settings.tagger.execution_provider {
             seiri_core::ExecutionProvider::Auto => "Auto",
@@ -236,7 +236,7 @@ impl BridgeTaggerBackend for WorkerTaggerBackend {
             })?,
         };
         let active = self.installed_models_for(&settings);
-        let max_tags = settings.tagger.max_tags.clamp(1, 128) as usize;
+        let max_tags = settings.tagger.max_tags as usize;
         let thresholds = TagThresholdConfig {
             general: settings.tagger.general_threshold,
             character: settings.tagger.character_threshold,
@@ -299,12 +299,16 @@ impl BridgeTaggerBackend for WorkerTaggerBackend {
             }
         };
 
+        let tags_iter = output.tags.into_iter();
+        let tags = if max_tags > 0 {
+            tags_iter.take(max_tags).collect::<Vec<_>>()
+        } else {
+            tags_iter.collect::<Vec<_>>()
+        };
         Ok(BridgeTagOutput {
             rating: output.rating.map(|r| r.name),
-            tags: output
-                .tags
+            tags: tags
                 .into_iter()
-                .take(max_tags)
                 .map(|t| CachedTagEntry {
                     confidence: t.score,
                     name: t.name,
@@ -372,7 +376,7 @@ pub fn compute_model_sig(
             )
         })
         .collect();
-    let clamped = max_tags.clamp(1, 128);
+    let clamped = max_tags.max(0);
     let strategy = if merge_strategy.trim().is_empty() {
         "UnionMax"
     } else {

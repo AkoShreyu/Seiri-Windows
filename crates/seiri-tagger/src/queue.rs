@@ -366,7 +366,7 @@ pub fn run_tagging_batch(
         franchise: cfg.settings.tagger.franchise_threshold,
         artist: cfg.settings.tagger.artist_threshold,
         meta: cfg.settings.tagger.meta_threshold,
-        max_tags: cfg.settings.tagger.max_tags.clamp(1, 128) as usize,
+        max_tags: cfg.settings.tagger.max_tags as usize,
     };
 
     let model_ids_used: Vec<String> = routed.iter().map(|(m, _)| m.id.clone()).collect();
